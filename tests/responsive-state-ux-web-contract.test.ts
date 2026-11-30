@@ -17,6 +17,15 @@ test("board state UX includes explicit loading, empty, and retryable error surfa
   assert.match(app, /board-error-retry/);
 });
 
+test("Loading board spinner stays animated when reduced-motion is enabled", () => {
+  assert.match(html, /id="board-loading"[^>]*>[\s\S]*class="state-spinner"/);
+  assert.match(css, /\.state-spinner \{[^}]*animation: spin \.8s linear infinite/);
+  assert.match(css, /@keyframes spin \{ to \{ transform: rotate\(360deg\); \} \}/);
+  const reducedMotion = css.slice(css.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
+  assert.match(reducedMotion, /\.spinning \{ animation: none; \}/);
+  assert.doesNotMatch(reducedMotion, /\.state-spinner[^\n]*animation: none/);
+});
+
 test("responsive layout protects iPad and narrow-screen scrolling", () => {
   assert.match(css, /@media \(max-width: 1024px\) and \(min-width: 721px\)/);
   assert.match(css, /@media \(max-width: 720px\)[\s\S]*\.kanban-board[\s\S]*overflow-x: auto/);

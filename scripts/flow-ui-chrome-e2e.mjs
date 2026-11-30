@@ -96,6 +96,21 @@ try {
   await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
   await cdp.wait("state.viewMode==='investigation' && document.querySelectorAll('.investigation-graph-node').length===2 && document.querySelector('.flow-work-group-actions button')","Flow fixture render");
   await sleep(200);
+  const spinnerModes=[];
+  for (const mode of ["no-preference","reduce"]) {
+    await cdp.call("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:mode}]});
+    const before=await cdp.eval("(()=>{const card=document.querySelector('#board-loading');card.classList.remove('hidden');"+
+      "const spinner=card.querySelector('.state-spinner');const style=getComputedStyle(spinner);"+
+      "return {name:style.animationName,playState:style.animationPlayState,transform:style.transform};})()");
+    await sleep(180);
+    const after=await cdp.eval("getComputedStyle(document.querySelector('#board-loading .state-spinner')).transform");
+    assert.equal(before.name,"spin","Loading board spinner animation must remain enabled for "+mode);
+    assert.equal(before.playState,"running");
+    assert.notEqual(after,before.transform,"Loading board spinner must visibly rotate for "+mode);
+    spinnerModes.push(mode);
+    await cdp.eval("document.querySelector('#board-loading').classList.add('hidden')");
+  }
+  await cdp.call("Emulation.setEmulatedMedia",{features:[]});
   const result=await cdp.eval("(()=>{const c=[...document.querySelectorAll('.investigation-graph-node')];"+
     "const rich=c.find(e=>e.textContent.includes('First very long item'));const small=c.find(e=>e!==rich);"+
     "const title=rich.querySelector('.investigation-item-title');"+
@@ -259,7 +274,7 @@ try {
   assert.equal(touch.visibility,"visible");
   assert.equal(touch.pointerEvents,"auto");
   assert.equal(touch.opacity,"1");
-  console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",result,locked,moved,
+  console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",spinnerModes,result,locked,moved,
     resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
     afterWheel,readability,scrolled,touch,disposableFixture:true},null,2));
 } finally {

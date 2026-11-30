@@ -1187,5 +1187,6 @@ main { min-height: 0; overflow: hidden; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .state-spinner, .spinning { animation: none; }
+  /* Keep the explicit board-loading progress indicator active; other motion is reduced. */
+  .spinning { animation: none; }
 }
