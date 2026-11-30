@@ -64,9 +64,12 @@ const project=service.createProject({name:"Flow Chrome fixture"},actor);
 const group=service.createFlowWorkGroup({projectId:project.id,title:"Draggable group",x:620,y:90,width:570,height:420},actor);
 const compact=service.createInvestigationNode({projectId:project.id,title:"Short"},actor);
 const rich=service.createInvestigationNode({projectId:project.id,title:"Long graph node title that needs to wrap into multiple lines",description:"Node details belong in the inspector."},actor);
-service.createInvestigationItem({nodeId:rich.id,title:"First very long item title that should wrap instead of being cropped off at the right edge",description:"Item details must be readable in the inspector, not on the card."},actor);
+const linkedItem=service.createInvestigationItem({nodeId:rich.id,title:"First very long item title that should wrap instead of being cropped off at the right edge",description:"Item details must be readable in the inspector, not on the card."},actor);
 service.createInvestigationItem({nodeId:rich.id,title:"Second item content with another long title and a description",description:"More item details only in the scrollable side inspector."},actor);
 for(let i=2;i<13;i++)service.createInvestigationItem({nodeId:rich.id,title:"Additional linked item "+i,description:"Long item detail ".repeat(12)},actor);
+const returnItem=service.createInvestigationItem({nodeId:compact.id,title:"Return to main flow"},actor);
+service.createInvestigationItemLink({fromItemId:linkedItem.id,toNodeId:compact.id,label:"next"},actor);
+service.createInvestigationItemLink({fromItemId:returnItem.id,toNodeId:rich.id,label:"back"},actor);
 let server,chrome,ws;
 try {
   server=createQuestBoardHttpServer(service,{webRoot:join(process.cwd(),"web")});
@@ -99,6 +102,8 @@ try {
     "const r=b.getBoundingClientRect();return {richHeight:rich.offsetHeight,smallHeight:small.offsetHeight,"+
     "richWidth:rich.offsetWidth,smallWidth:small.offsetWidth,nodeLayer:getComputedStyle(document.querySelector('.investigation-nodes')).pointerEvents,"+
     "descriptionInCard:Boolean(rich.querySelector('.investigation-item-description')),"+
+    "nodeDescriptionInCard:Boolean(rich.querySelector('.investigation-graph-description')),"+
+    "linkJumpCount:rich.querySelectorAll('.investigation-item-link-jump').length,"+
     "previewItemCount:rich.querySelectorAll('.investigation-item').length,moreItems:Boolean(rich.querySelector('.investigation-item-more')),"+
     "itemWhiteSpace:getComputedStyle(title).whiteSpace,itemHeight:title.offsetHeight,"+
     "itemLineHeight:parseFloat(getComputedStyle(title).lineHeight),"+
@@ -106,6 +111,8 @@ try {
   assert.ok(result.richHeight>result.smallHeight+60,"rich card did not grow with its content");
   assert.ok(result.richWidth<=330 && result.smallWidth>=270,"card width was not bounded");
   assert.equal(result.descriptionInCard,false);
+  assert.equal(result.nodeDescriptionInCard,false);
+  assert.equal(result.linkJumpCount,1);
   assert.equal(result.previewItemCount,4);
   assert.equal(result.moreItems,true);
   assert.equal(result.itemWhiteSpace,"normal");
@@ -183,6 +190,16 @@ try {
   const scrolled=await cdp.eval("({top:document.querySelector('#investigation-inspector-body').scrollTop,zoom:state.investigationZoom})");
   assert.ok(scrolled.top>0,"wheel over inspector must scroll item details");
   assert.equal(scrolled.zoom,inspect.zoom,"inspector wheel must never zoom Flow");
+
+  assert.equal(await cdp.eval("document.querySelector('.investigation-inspector-description').textContent"),"Node details belong in the inspector.");
+  await cdp.eval("document.querySelector('.investigation-inspector-item-targets .investigation-target-jump').click()");
+  assert.equal(await cdp.eval("state.selectedInvestigationNodeId"),compact.id,"inspector outgoing connection must navigate to destination");
+  assert.equal(await cdp.eval("document.querySelector('#investigation-inspector-title').textContent"),"Short");
+  await cdp.eval("(()=>{const button=[...document.querySelectorAll('.investigation-inspector-section button')].find(b=>b.title.startsWith('Go to source item:'));if(!button)throw Error('Missing source item navigation');button.click();})()");
+  assert.equal(await cdp.eval("state.selectedInvestigationNodeId"),rich.id,"incoming connection must navigate to source node");
+  assert.equal(await cdp.eval("(()=>{const row=document.querySelector('[data-inspector-item-id="+JSON.stringify(linkedItem.id)+"]');return Boolean(row?.classList.contains('inspector-focus'));})()"),true,"source item must be highlighted in inspector");
+  await cdp.eval("document.querySelector('.investigation-graph-node.selected .investigation-item-link-jump').click()");
+  assert.equal(await cdp.eval("state.selectedInvestigationNodeId"),compact.id,"card item connection button must navigate");
 
   await cdp.call("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:1});
   await cdp.wait("matchMedia('(pointer: coarse)').matches","touch pointer emulation");

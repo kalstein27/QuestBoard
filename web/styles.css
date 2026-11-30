@@ -652,8 +652,14 @@ main { min-height: 0; overflow: hidden; }
 .investigation-inspector-description { margin: 0; color: #9099a5; font-size: 10px; line-height: 1.55; user-select: text; }
 .investigation-inspector-actions { display: flex; gap: 6px; }
 .investigation-inspector-section { display: grid; gap: 5px; padding-top: 2px; }
-.investigation-inspector-item { width: 100%; padding: 8px; display: grid; gap: 3px; text-align: left; border: 1px solid #242b34; border-radius: 6px; background: #11151a; cursor: pointer; }
+.investigation-inspector-item { width: 100%; padding: 8px; display: grid; gap: 5px; text-align: left; border: 1px solid #242b34; border-radius: 6px; background: #11151a; }
 .investigation-inspector-item:hover { border-color: #394352; background: #151a20; }
+.investigation-inspector-item.inspector-focus { border-color: #7889ed; background: #1a2236; }
+.investigation-inspector-item-main { padding: 0; width: 100%; display: grid; gap: 3px; text-align: left; border: 0; background: transparent; cursor: pointer; }
+.investigation-inspector-item-main:hover .investigation-inspector-item-title { color: #bbc6ff; }
+.investigation-inspector-item-targets { display: grid; gap: 4px; }
+.investigation-target-jump { min-width: 0; width: 100%; padding: 5px 7px; border: 1px solid #303c5b; border-radius: 5px; background: #172033; color: #b5c3ff; font-size: 9px; line-height: 1.4; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.investigation-target-jump:hover, .investigation-target-jump:focus-visible { background: #222f4b; border-color: #7186db; outline: none; }
 .investigation-inspector-item-title { overflow-wrap: anywhere; font-size: 10px; }
 .investigation-inspector-item-description { color: #7f8996; font-size: 9px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 .investigation-inspector-item-meta, .investigation-inspector-empty { color: #65707d; font-size: 8px; }
@@ -988,6 +994,9 @@ main { min-height: 0; overflow: hidden; }
 .investigation-graph-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .investigation-item-description { display: none; }
 .investigation-item-links { display: grid; }
+.investigation-item-link-jump { min-width: 0; flex: 1; padding: 3px 5px; border: 0; border-radius: 4px; background: rgba(116,134,255,.09); color: #b5c3ff; font-size: 9px; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
+.investigation-item-link-jump:hover, .investigation-item-link-jump:focus-visible { background: rgba(116,134,255,.2); outline: 1px solid rgba(116,134,255,.45); }
+.investigation-item-link-jump:disabled { opacity: .55; cursor: default; }
 .investigation-item { padding: 6px 10px; }
 .investigation-item-head {
   position: relative; top: auto; right: auto; z-index: 3;

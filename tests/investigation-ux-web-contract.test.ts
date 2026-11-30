@@ -61,3 +61,16 @@ test("Flow layout changes require an explicit edit mode while wheel zoom and ins
   assert.match(css, /\.investigation-inspector-body \{[^}]*overflow-y: auto;[^}]*touch-action: pan-y/);
   assert.match(css, /\.investigation-inspector-item-description \{[^}]*white-space: pre-wrap/);
 });
+
+test("Flow cards hide node descriptions while linked items expose destination navigation", () => {
+  assert.doesNotMatch(app, /if \(graphNode\.description\) card\.append\(node\("p", "investigation-graph-description"/);
+  assert.match(app, /node\("p", "investigation-inspector-description", graphNode\.description/);
+  assert.match(app, /function navigateToInvestigationNode\(nodeId, itemId = null\)/);
+  assert.match(app, /const go = node\("button", "investigation-target-jump"/);
+  assert.match(app, /navigateToInvestigationNode\(target\.id\)/);
+  assert.match(app, /navigateToInvestigationNode\(sourceNode\.id, sourceItem\.id\)/);
+  assert.match(app, /"investigation-item-link-jump"/);
+  assert.match(app, /outgoing\.slice\(0, 2\)/);
+  assert.match(app, /inspectorBody\.scrollTop \+= itemRect\.top - bodyRect\.top/);
+  assert.match(css, /\.investigation-target-jump \{/);
+});

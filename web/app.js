@@ -3450,7 +3450,6 @@ function investigationGraphNode(graphNode, position) {
   });
   head.append(identity, edit);
   card.append(head);
-  if (graphNode.description) card.append(node("p", "investigation-graph-description", graphNode.description));
 
   const items = state.investigationGraphItems
     .filter((item) => item.nodeId === graphNode.id)
@@ -3491,6 +3490,32 @@ function selectInvestigationNode(nodeId) {
     card.classList.toggle("selected", card.dataset.entityId === nodeId);
   });
   renderInvestigationInspector();
+}
+
+function navigateToInvestigationNode(nodeId, itemId = null) {
+  if (!state.investigationGraphNodes.some((candidate) => candidate.id === nodeId)) {
+    toast("Connected node is no longer available.");
+    return;
+  }
+  selectInvestigationNode(nodeId);
+  focusInvestigationNode(nodeId);
+  if (!itemId) return;
+  const cardItem = [...el["investigation-nodes"].querySelectorAll("[data-investigation-item-id]")]
+    .find((candidate) => candidate.dataset.investigationItemId === itemId);
+  const inspectorItem = [...el["investigation-inspector-body"].querySelectorAll("[data-inspector-item-id]")]
+    .find((candidate) => candidate.dataset.inspectorItemId === itemId);
+  // Scroll the inspector itself, never the Flow canvas.
+  const inspectorBody = el["investigation-inspector-body"];
+  if (inspectorItem) {
+    const itemRect = inspectorItem.getBoundingClientRect();
+    const bodyRect = inspectorBody.getBoundingClientRect();
+    inspectorBody.scrollTop += itemRect.top - bodyRect.top - 12;
+  }
+  for (const element of [cardItem, inspectorItem]) {
+    if (!element) continue;
+    element.classList.add("inspector-focus");
+    window.setTimeout(() => element.classList.remove("inspector-focus"), 1400);
+  }
 }
 
 function clearInvestigationSelection() {
@@ -3545,20 +3570,60 @@ function renderInvestigationInspector() {
     itemSection.append(node("span", "investigation-inspector-empty", "No items in this node."));
   } else {
     items.forEach((item) => {
-      const row = node("button", "investigation-inspector-item");
-      row.type = "button";
-      row.append(node("strong", "investigation-inspector-item-title", item.title));
-      if (item.description) row.append(node("span", "investigation-inspector-item-description", item.description));
+      const row = node("div", "investigation-inspector-item");
+      row.dataset.inspectorItemId = item.id;
+      const main = node("button", "investigation-inspector-item-main");
+      main.type = "button";
+      main.append(node("strong", "investigation-inspector-item-title", item.title));
+      if (item.description) main.append(node("span", "investigation-inspector-item-description", item.description));
       const linkedTasks = state.investigationItemTaskLinks.filter((link) => link.itemId === item.id).length;
-      const flows = state.investigationItemLinks.filter((link) => link.fromItemId === item.id).length;
-      if (linkedTasks || flows) row.append(node("span", "investigation-inspector-item-meta", `${linkedTasks} tasks · ${flows} flows`));
-      row.addEventListener("click", () => {
+      const itemFlows = outgoing.filter((link) => link.fromItemId === item.id);
+      if (linkedTasks || itemFlows.length) main.append(node("span", "investigation-inspector-item-meta", `${linkedTasks} tasks · ${itemFlows.length} flows`));
+      main.addEventListener("click", () => {
         const itemElement = el["investigation-nodes"].querySelector(`[data-investigation-item-id="${CSS.escape(item.id)}"]`);
         itemElement?.classList.add("inspector-focus");
         window.setTimeout(() => itemElement?.classList.remove("inspector-focus"), 1200);
       });
+      row.append(main);
+      const targets = node("div", "investigation-inspector-item-targets");
+      itemFlows.forEach((link) => {
+        const target = state.investigationGraphNodes.find((candidate) => candidate.id === link.toNodeId);
+        if (!target) return;
+        const go = node("button", "investigation-target-jump",
+          `→ ${link.label ? `${link.label}: ` : ""}${target.title}`);
+        go.type = "button";
+        go.title = `Go to connected Node: ${target.title}`;
+        go.addEventListener("click", () => navigateToInvestigationNode(target.id));
+        targets.append(go);
+      });
+      state.investigationItemTaskLinks.filter((link) => link.itemId === item.id).forEach((link) => {
+        const task = state.tasks.find((candidate) => candidate.id === link.taskId);
+        if (!task) return;
+        const go = node("button", "investigation-target-jump", `↗ Task: ${task.title}`);
+        go.type = "button";
+        go.addEventListener("click", () => void openTask(task.id));
+        targets.append(go);
+      });
+      if (targets.childElementCount) row.append(targets);
       itemSection.append(row);
     });
+  }
+
+  if (incoming.length) {
+    const sourceSection = node("div", "investigation-inspector-section");
+    sourceSection.append(node("span", "investigation-inspector-section-title", "Incoming connections"));
+    incoming.forEach((link) => {
+      const sourceItem = state.investigationGraphItems.find((candidate) => candidate.id === link.fromItemId);
+      const sourceNode = state.investigationGraphNodes.find((candidate) => candidate.id === sourceItem?.nodeId);
+      if (!sourceItem || !sourceNode) return;
+      const go = node("button", "investigation-target-jump",
+        `← ${sourceNode.title} / ${sourceItem.title}`);
+      go.type = "button";
+      go.title = `Go to source item: ${sourceItem.title}`;
+      go.addEventListener("click", () => navigateToInvestigationNode(sourceNode.id, sourceItem.id));
+      sourceSection.append(go);
+    });
+    if (sourceSection.childElementCount > 1) itemSection.append(sourceSection);
   }
 
   body.replaceChildren(summary, description, actions);
@@ -3710,14 +3775,21 @@ function investigationGraphItem(item) {
   const outgoing = state.investigationItemLinks.filter((link) => link.fromItemId === item.id);
   if (outgoing.length > 0) {
     const links = node("div", "investigation-item-links");
-    outgoing.forEach((link) => {
+    outgoing.slice(0, 2).forEach((link) => {
       const target = state.investigationGraphNodes.find((candidate) => candidate.id === link.toNodeId);
       const row = node("div", "investigation-item-link-row");
-      const copy = node(
-        "span",
-        "investigation-item-link-copy",
+      const go = node(
+        "button",
+        "investigation-item-link-jump",
         `${link.label ? `${link.label} → ` : "→ "}${target?.title || "Connected node"}`,
       );
+      go.type = "button";
+      go.disabled = !target;
+      go.title = target ? `Go to connected Node: ${target.title}` : "Connected node unavailable";
+      go.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (target) navigateToInvestigationNode(target.id);
+      });
       const remove = node("button", "investigation-link-remove", "×");
       remove.type = "button";
       remove.title = `Remove connection to ${target?.title || "node"}`;
@@ -3725,9 +3797,18 @@ function investigationGraphItem(item) {
         event.stopPropagation();
         void removeInvestigationItemConnection(link.id);
       });
-      row.append(copy, remove);
+      row.append(go, remove);
       links.append(row);
     });
+    if (outgoing.length > 2) {
+      const more = node("button", "investigation-item-more", `+${outgoing.length - 2} connections · View details`);
+      more.type = "button";
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        selectInvestigationNode(item.nodeId);
+      });
+      links.append(more);
+    }
     wrapper.append(links);
   }
   return wrapper;

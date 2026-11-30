@@ -9,6 +9,7 @@ import {
 } from "../src/index.js";
 import type { ActorRef } from "../src/index.js";
 import type { FlowLayoutChange, FlowLayoutElement } from "../src/application/flow-visual-layout.js";
+import { flowLayoutScene } from "../src/application/flow-visual-layout.js";
 
 const actor: ActorRef = { id: "agent:layout", provider: "test-agent" };
 type VisualRead = {
@@ -26,6 +27,24 @@ type Plan = {
 };
 const run = (service: QuestBoardService, name: string, args: object) =>
   executeQuestBoardAgentTool(service, name, args);
+
+test("MCP estimated card height ignores descriptions hidden from Flow cards", () => {
+  const f = fixture();
+  try {
+    const graph = f.service.getInvestigationGraph(f.project.id);
+    const original = flowLayoutScene(f.project.id, graph);
+    const withDescription = flowLayoutScene(f.project.id, {
+      ...graph,
+      nodes: graph.nodes.map(n => n.id === f.capture.id
+        ? { ...n, description: "Details visible only in the inspector" }
+        : n),
+    });
+    const originalCard = original.elements.find(e => e.entityId === f.capture.id);
+    const describedCard = withDescription.elements.find(e => e.entityId === f.capture.id);
+    assert.equal(describedCard?.height, originalCard?.height);
+    assert.equal(describedCard?.descriptionPreview, "Details visible only in the inspector");
+  } finally { f.repo.close(); }
+});
 
 function fixture() {
   const repo = new SqliteQuestBoardRepository();

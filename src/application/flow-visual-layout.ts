@@ -125,7 +125,7 @@ export function flowLayoutScene(
           entityType: "investigation_node" as const, entityId: n.id,
           title: label(n.title), descriptionPreview: label(n.description, 240), width: 330,
           height: 70 + Math.min(3, lines(n.title, 40)) * 16 +
-            (n.description ? 34 : 0) + itemHeight + (items.length > 4 ? 28 : 0),
+            itemHeight + (items.length > 4 ? 28 : 0),
           itemCount: items.length,
           previewItems: visible.map(i => ({ id: i.id, title: label(i.title) })),
         };
