@@ -51,7 +51,8 @@ function fixture() {
   const service = new QuestBoardService(repo);
   const project = service.createProject({ name: "Agent visual layout" }, actor);
   const group = service.createFlowWorkGroup({
-    projectId: project.id, title: "Video", width: 400, height: 180, x: 20, y: 30,
+    projectId: project.id, title: "Video", goal: "Process video smoothly. ".repeat(18),
+    width: 400, height: 180, x: 20, y: 30,
   }, actor);
   const capture = service.createInvestigationNode({ projectId: project.id, title: "Capture" }, actor);
   const encode = service.createInvestigationNode({ projectId: project.id, title: "Encode" }, actor);
@@ -92,6 +93,13 @@ test("MCP exposes a paginated browser-free visual scene with geometry, topology 
     assert.equal(first.connectionPage.nextOffset, 1);
     assert.equal(first.geometry.groupDimensions, "persisted");
     assert.equal(first.geometry.cardDimensions, "estimated");
+    const groupElement = first.elements.find(e => e.entityId === f.group.id);
+    assert.equal(groupElement?.goal, f.group.goal, "MCP must expose the full group goal");
+    assert.equal(groupElement?.goalPreview?.length, 240, "preview remains intentionally short");
+    assert.deepEqual(groupElement?.canvasHeader, {
+      label: "Video", indicator: "Goal", action: "select_group",
+      goalInline: false, position: "collision_avoiding",
+    });
     const second = run(f.service, "questboard_get_flow_visual_layout", {
       projectId: f.project.id, limit: 5, offset: 2, connectionOffset: 1,
     }) as VisualRead;

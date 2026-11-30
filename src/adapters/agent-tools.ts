@@ -595,7 +595,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_get_flow_visual_layout",
-    description: "Read the Flow canvas as a paginated, browser-free spatial scene: persisted group geometry and card positions, estimated card size, titles, item previews, directed connections, overlap hints and layout digest. Page both elements and connections until nextOffset is null. Never treats estimated card dimensions as exact DOM measurements.",
+    description: "Read the Flow canvas as a paginated, browser-free spatial scene: persisted group geometry, complete group goal text (goal), selectable collision-avoiding canvasHeader metadata, card positions and estimated sizes, item previews, directed connections, overlaps and layout digest. The full goal is read from the selected group's details, not displayed inline over cards. Page both elements and connections until nextOffset is null. Never treat estimated card dimensions or the auto-placed browser header as exact DOM measurements.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {

@@ -38,13 +38,26 @@ test("Investigation inspector preserves node data ownership and only changes vie
   assert.match(app, /state\.investigationItemLinks\.filter/);
 });
 
-test("Investigation inspector stays lightweight on desktop and becomes a bottom sheet on mobile", () => {
+test("Investigation inspector stays readable on desktop and becomes a bottom sheet on mobile", () => {
   assert.match(css, /\.investigation-graph-node\.selected/);
   assert.match(css, /\.investigation-inspector \{/);
-  assert.match(css, /width: 292px/);
+  assert.match(css, /width: min\(370px, calc\(100vw - 24px\)\)/);
   assert.match(css, /@media \(max-width: 720px\)[\s\S]*\.investigation-inspector \{[\s\S]*top: auto; left: 8px; right: 8px; bottom: 8px/);
   assert.match(css, /\.investigation-item-title \{[^}]*font-size: 11px/);
   assert.match(css, /\.investigation-item-description \{[^}]*font-size: 10px/);
+});
+
+test("Selected Node inspector prioritizes readable item titles and links over repeated metadata", () => {
+  assert.match(app, /body\.replaceChildren\(actions\)/);
+  assert.match(app, /"Items \(" \+ items\.length \+ "\)"/);
+  assert.doesNotMatch(app, /inspectorMetric\(/);
+  assert.doesNotMatch(app, /"investigation-inspector-item-meta"/);
+  assert.match(app, /node\("details", "investigation-inspector-node-detail"\)/);
+  assert.match(app, /node\("details", "investigation-inspector-item-detail"\)/);
+  assert.match(app, /node\("details", "investigation-inspector-extra"\)/);
+  assert.match(css, /#investigation-inspector-title \{[^}]*font-size: 17px/);
+  assert.match(css, /\.investigation-inspector-item-title \{[^}]*font-size: 14px/);
+  assert.match(css, /\.investigation-target-jump \{[^}]*font-size: 12px/);
 });
 
 test("Flow layout changes require an explicit edit mode while wheel zoom and inspector scrolling are independent", () => {

@@ -18,7 +18,15 @@ export interface FlowLayoutElement {
   entityId: string;
   title: string;
   descriptionPreview?: string;
+  goal?: string;
   goalPreview?: string;
+  canvasHeader?: {
+    label: string;
+    indicator: string | null;
+    action: "select_group";
+    goalInline: false;
+    position: "collision_avoiding";
+  };
   status?: string;
   priority?: string;
   memberTaskCount?: number;
@@ -103,7 +111,12 @@ export function flowLayoutScene(
   }
   const elements: FlowLayoutElement[] = graph.flowWorkGroups.map(g => ({
     entityType: "flow_work_group", entityId: g.id, title: label(g.title),
+    goal: g.goal,
     goalPreview: label(g.goal, 240),
+    canvasHeader: {
+      label: label(g.title), indicator: g.goal ? "Goal" : null,
+      action: "select_group", goalInline: false, position: "collision_avoiding",
+    },
     memberTaskCount: (tasksByGroup.get(g.id) ?? []).length,
     memberTasks: (tasksByGroup.get(g.id) ?? []).slice(0, 20).flatMap(id => {
       const task = tasksById.get(id);

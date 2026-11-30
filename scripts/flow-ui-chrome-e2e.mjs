@@ -46,10 +46,10 @@ class CDP {
   }
   async click(selector) {
     const xy=await this.eval("(()=>{const e=document.querySelector("+JSON.stringify(selector)+");if(!e)throw Error('Missing '+"
-      +JSON.stringify(selector)+");const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,hit:document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===e}})()");
+      +JSON.stringify(selector)+");const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,hit:e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))}})()");
     await this.mouse("mouseMoved",xy.x,xy.y);
     await sleep(160); // CSS hover reveals desktop item actions.
-    const hit=await this.eval("(()=>{const e=document.querySelector("+JSON.stringify(selector)+");const r=e.getBoundingClientRect();return document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===e;})()");
+    const hit=await this.eval("(()=>{const e=document.querySelector("+JSON.stringify(selector)+");const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));})()");
     assert.equal(hit,true,"target hit intercepted: "+selector);
     await this.mouse("mousePressed",xy.x,xy.y,1);
     await this.mouse("mouseReleased",xy.x,xy.y);
@@ -61,7 +61,8 @@ const repository=new SqliteQuestBoardRepository(join(directory,"isolated.sqlite"
 const service=new QuestBoardService(repository);
 const actor={id:"human:flow-ui-fixture",provider:"human"};
 const project=service.createProject({name:"Flow Chrome fixture"},actor);
-const group=service.createFlowWorkGroup({projectId:project.id,title:"Draggable group",x:620,y:90,width:570,height:420},actor);
+const groupGoal="Keep video capture, encoding, and delivery synchronized.\nInvestigate frame stalls before changing transport.";
+const group=service.createFlowWorkGroup({projectId:project.id,title:"Draggable group",goal:groupGoal,x:620,y:90,width:570,height:420},actor);
 const compact=service.createInvestigationNode({projectId:project.id,title:"Short"},actor);
 const rich=service.createInvestigationNode({projectId:project.id,title:"Long graph node title that needs to wrap into multiple lines",description:"Node details belong in the inspector."},actor);
 const linkedItem=service.createInvestigationItem({nodeId:rich.id,title:"First very long item title that should wrap instead of being cropped off at the right edge",description:"Item details must be readable in the inspector, not on the card."},actor);
@@ -119,6 +120,41 @@ try {
   assert.ok(result.itemHeight>result.itemLineHeight*1.75,"item title did not wrap");
   assert.equal(result.nodeLayer,"none");
   assert.equal(result.groupButtonHit,true,"work group button intercepted by node layer");
+  const groupHeader=await cdp.eval("(()=>{const h=document.querySelector('.investigation-group-head');"+
+    "return {text:h.textContent,goalText:h.querySelector('.investigation-group-goal')?.textContent,"+
+    "titleFont:parseFloat(getComputedStyle(h.querySelector('.investigation-group-title')).fontSize),"+
+    "goalDisplayed:!h.textContent.includes('synchronized.')};})()");
+  assert.equal(groupHeader.goalText,"Goal");
+  assert.ok(groupHeader.goalDisplayed && groupHeader.titleFont>=13,
+    "group header must be concise and legible instead of showing the full goal inline");
+  await cdp.click(".investigation-group-head");
+  assert.equal(await cdp.eval("state.selectedFlowGroupId"),group.id,
+    "clicking the group heading should select that group");
+  assert.equal(await cdp.eval("document.querySelector('#investigation-inspector-title').textContent"),group.title);
+  const goalView=await cdp.eval("(()=>{const p=document.querySelector('.flow-group-goal-text');"+
+    "return {text:p?.textContent,font:parseFloat(getComputedStyle(p).fontSize),"+
+    "select:getComputedStyle(p).userSelect,kicker:document.querySelector('.investigation-inspector-kicker').textContent};})()");
+  assert.equal(goalView.text,groupGoal,"group goal must be readable in full");
+  assert.ok(goalView.font>=14 && goalView.select==="text","goal must be legible and selectable");
+  assert.equal(goalView.kicker,"Selected group");
+  await cdp.eval("window.__groupGoalPrompts=[];window.prompt=(text)=>{window.__groupGoalPrompts.push(text);return null;}");
+  await cdp.click(".investigation-inspector-actions button:nth-child(2)");
+  assert.ok((await cdp.eval("window.__groupGoalPrompts")).some(text=>text.includes("Flow group title")),
+    "selected group inspector must provide a working edit action");
+  await cdp.click("#investigation-inspector-close");
+  const groupCollision=await cdp.eval("(()=>{const g=state.flowWorkGroups[0];"+
+    "const shell=document.querySelector('.flow-work-group');const card=document.querySelector('.investigation-graph-node');"+
+    "const old={x:g.x,y:g.y};g.x=parseFloat(card.style.left);g.y=parseFloat(card.style.top);"+
+    "shell.style.left=g.x+'px';shell.style.top=g.y+'px';placeFlowGroupHeaders();"+
+    "const head=shell.querySelector('.investigation-group-head');const h=head.getBoundingClientRect();"+
+    "const cards=[...document.querySelectorAll('.investigation-graph-node')];"+
+    "const overlaps=cards.some(c=>{const r=c.getBoundingClientRect();"+
+    "return h.left<r.right&&h.right>r.left&&h.top<r.bottom&&h.bottom>r.top;});"+
+    "const hit=head.contains(document.elementFromPoint(h.left+h.width/2,h.top+h.height/2));"+
+    "g.x=old.x;g.y=old.y;shell.style.left=g.x+'px';shell.style.top=g.y+'px';placeFlowGroupHeaders();"+
+    "return {overlaps,hit,placement:head.dataset.placement};})()");
+  assert.equal(groupCollision.overlaps,false,"group header must avoid covering node cards");
+  assert.equal(groupCollision.hit,true,"repositioned group header must remain clickable");
 
   await cdp.eval("window.__flowPrompts=[];window.prompt=(text)=>{window.__flowPrompts.push(text);return null;}");
   await cdp.click(".flow-work-group-actions button[title='Edit visual group']");
@@ -182,6 +218,20 @@ try {
 
   await cdp.eval("(()=>{const c=[...document.querySelectorAll('.investigation-graph-node')].find(e=>e.textContent.includes('First very long item'));c.querySelector('.investigation-node-title').click();})()");
   await cdp.wait("!document.querySelector('#investigation-inspector').classList.contains('hidden')","inspector open");
+  const readability=await cdp.eval("(()=>{const inspector=document.querySelector('#investigation-inspector');"+
+    "const font=s=>parseFloat(getComputedStyle(document.querySelector(s)).fontSize);"+
+    "return {width:inspector.getBoundingClientRect().width,title:font('#investigation-inspector-title'),"+
+    "item:font('.investigation-inspector-item-title'),jump:font('.investigation-target-jump'),"+
+    "metrics:inspector.querySelectorAll('.investigation-inspector-metric').length,"+
+    "descriptionClosed:!inspector.querySelector('.investigation-inspector-node-detail').open,"+
+    "itemDescriptionClosed:!inspector.querySelector('.investigation-inspector-item-detail').open,"+
+    "additionalClosed:!inspector.querySelector('.investigation-inspector-extra').open};})()");
+  assert.ok(readability.width>=350,"inspector should provide room for readable text");
+  assert.ok(readability.title>=17 && readability.item>=14 && readability.jump>=12,
+    "selected node content must have readable text sizes");
+  assert.equal(readability.metrics,0,"repeated summary metrics should be removed");
+  assert.ok(readability.descriptionClosed && readability.itemDescriptionClosed && readability.additionalClosed,
+    "supplementary details should start collapsed");
   const inspect=await cdp.eval("(()=>{const b=document.querySelector('#investigation-inspector-body');const r=b.getBoundingClientRect();"+
     "return {x:r.left+r.width/2,y:r.top+r.height/2,scrollHeight:b.scrollHeight,clientHeight:b.clientHeight,zoom:state.investigationZoom};})()");
   assert.ok(inspect.scrollHeight>inspect.clientHeight,"many item details should overflow the inspector");
@@ -210,7 +260,8 @@ try {
   assert.equal(touch.pointerEvents,"auto");
   assert.equal(touch.opacity,"1");
   console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",result,locked,moved,
-    resized:{width:resized.width,height:resized.height},afterWheel,scrolled,touch,disposableFixture:true},null,2));
+    resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
+    afterWheel,readability,scrolled,touch,disposableFixture:true},null,2));
 } finally {
   if(ws)try{ws.close()}catch{}
   if(chrome?.pid)try{process.kill(-chrome.pid,"SIGKILL")}catch{try{chrome.kill("SIGKILL")}catch{}}

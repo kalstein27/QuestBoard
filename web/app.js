@@ -48,6 +48,7 @@ const state = {
   investigationHistoryBusy: false,
   flowEditMode: false,
   selectedInvestigationNodeId: null,
+  selectedFlowGroupId: null,
   flowCodeLensEnabled: false,
   flowCodeFocus: { groupId: null, taskId: null, codeNodeId: null },
   agentFocus: null,
@@ -3034,10 +3035,12 @@ function renderInvestigationGroups() {
     shell.style.height = `${group.collapsed ? 56 : group.height}px`;
     shell.style.zIndex = String(depth + 1);
     shell.classList.toggle("collapsed", Boolean(group.collapsed));
+    shell.classList.toggle("selected", state.selectedFlowGroupId === group.id);
 
     const head = node("button", "investigation-group-head");
     head.type = "button";
-    head.title = group.linkedTaskId ? "Open linked Task (drag in Edit layout)" : "Drag in Edit layout";
+    head.title = "Select group to read its goal (drag in Edit layout)";
+    head.setAttribute("aria-label", "View group details: " + group.title);
     const summary = node("span", "investigation-group-summary");
     summary.append(
       node("span", "investigation-group-kicker", depth ? `Group · L${depth + 1}` : "Group"),
@@ -3048,14 +3051,14 @@ function renderInvestigationGroups() {
     const childCount = state.flowWorkGroups.filter((candidate) => candidate.parentGroupId === group.id).length;
     if (childCount) summary.append(node("span", "investigation-group-progress", `${childCount} sub`));
     head.append(summary);
-    if (group.goal) head.append(node("span", "investigation-group-goal", group.goal));
+    if (group.goal) summary.append(node("span", "investigation-group-goal", "Goal"));
     attachInvestigationGroupDrag(head, shell, group);
     head.addEventListener("click", () => {
       if (head._suppressClick) {
         head._suppressClick = false;
         return;
       }
-      if (group.linkedTaskId) void openTask(group.linkedTaskId);
+      selectFlowWorkGroup(group.id);
     });
     shell.append(head);
 
@@ -3129,7 +3132,76 @@ function renderInvestigationGroups() {
     return shell;
   });
   layer.replaceChildren(...shells);
+  placeFlowGroupHeaders();
   applyFlowCodeFocus();
+}
+
+function placeFlowGroupHeaders() {
+  const cards = [...el["investigation-nodes"].children].filter((card) => card.dataset.entityId);
+  const obstacles = cards.map((card) => ({
+    x: Number.parseFloat(card.style.left) || 0,
+    y: Number.parseFloat(card.style.top) || 0,
+    width: card.offsetWidth,
+    height: card.offsetHeight,
+  }));
+  const overlapArea = (a, b) =>
+    Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
+    Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  for (const group of state.flowWorkGroups) {
+    const shell = flowWorkGroupShell(group.id);
+    const head = shell?.querySelector(".investigation-group-head");
+    if (!shell || !head) continue;
+    const width = head.offsetWidth;
+    const height = head.offsetHeight;
+    const groupHeight = group.collapsed ? 56 : group.height;
+    const placements = [
+      { x: 12, y: 8 }, { x: Math.max(12, group.width - width - 12), y: 8 },
+      { x: 12, y: Math.max(8, groupHeight - height - 8) },
+      { x: Math.max(12, group.width - width - 12), y: Math.max(8, groupHeight - height - 8) },
+      { x: 12, y: -height - 8 }, { x: Math.max(12, group.width - width - 12), y: -height - 8 },
+      { x: -width - 10, y: 8 }, { x: group.width + 10, y: 8 },
+      { x: 12, y: groupHeight + 8 }, { x: group.width + 10, y: groupHeight + 8 },
+    ];
+    // Dense scenes may fill every group corner. Search further along the
+    // perimeter rather than covering another node or a previously placed label.
+    for (let ring = 1; ring <= 12; ring++) {
+      const offset = ring * (height + 14) + 8;
+      placements.push(
+        { x: 12, y: -height - offset },
+        { x: group.width + offset, y: 8 },
+        { x: 12, y: groupHeight + offset },
+        { x: -width - offset, y: 8 },
+      );
+    }
+    const actions = shell.querySelector(".flow-work-group-actions");
+    const controls = actions ? [{
+      x: group.x + actions.offsetLeft, y: group.y + actions.offsetTop,
+      width: actions.offsetWidth, height: actions.offsetHeight,
+    }] : [];
+    const taskRail = shell.querySelector(".flow-work-group-task-rail");
+    if (taskRail) controls.push({
+      x: group.x + taskRail.offsetLeft, y: group.y + taskRail.offsetTop,
+      width: taskRail.offsetWidth, height: taskRail.offsetHeight,
+    });
+    const codeLens = shell.querySelector(".flow-code-lens");
+    if (codeLens) controls.push({
+      x: group.x + codeLens.offsetLeft, y: group.y + codeLens.offsetTop,
+      width: codeLens.offsetWidth, height: codeLens.offsetHeight,
+    });
+    const sorted = placements.map((position, index) => {
+      const rect = { x: group.x + position.x, y: group.y + position.y, width, height };
+      const collision = [...obstacles, ...controls].reduce((sum, obstacle) =>
+        sum + overlapArea(rect, obstacle), 0);
+      const outsideCanvas = rect.x < 8 || rect.y < 8 ? 1e9 : 0;
+      return { position, rect, index, penalty: collision + outsideCanvas };
+    }).sort((a, b) => a.penalty - b.penalty || a.index - b.index);
+    const best = sorted[0];
+    if (!best) continue;
+    head.style.left = best.position.x + "px";
+    head.style.top = best.position.y + "px";
+    head.dataset.placement = best.index < 4 ? "inside" : "outside";
+    obstacles.push(best.rect);
+  }
 }
 
 function attachInvestigationGroupDrag(head, shell, group) {
@@ -3385,6 +3457,11 @@ function syncInvestigationCanvasBounds() {
   state.flowWorkGroups.forEach((group) => {
     maxX = Math.max(maxX, group.x + group.width);
     maxY = Math.max(maxY, group.y + (group.collapsed ? 56 : group.height));
+    const head = flowWorkGroupShell(group.id)?.querySelector(".investigation-group-head");
+    if (head) {
+      maxX = Math.max(maxX, group.x + (Number.parseFloat(head.style.left) || 0) + head.offsetWidth);
+      maxY = Math.max(maxY, group.y + (Number.parseFloat(head.style.top) || 0) + head.offsetHeight);
+    }
   });
   el["investigation-canvas"].style.width = `${Math.max(1000, boardWidth, Math.ceil(maxX + 80))}px`;
   el["investigation-canvas"].style.height = `${Math.max(1000, Math.ceil(maxY + 80))}px`;
@@ -3485,11 +3562,61 @@ function investigationGraphNode(graphNode, position) {
 }
 
 function selectInvestigationNode(nodeId) {
+  state.selectedFlowGroupId = null;
+  [...el["investigation-groups"].children].forEach((shell) => shell.classList.remove("selected"));
   state.selectedInvestigationNodeId = nodeId;
   [...el["investigation-nodes"].children].forEach((card) => {
     card.classList.toggle("selected", card.dataset.entityId === nodeId);
   });
   renderInvestigationInspector();
+}
+
+function selectFlowWorkGroup(groupId) {
+  if (!state.flowWorkGroups.some((group) => group.id === groupId)) return;
+  state.selectedFlowGroupId = groupId;
+  state.selectedInvestigationNodeId = null;
+  [...el["investigation-nodes"].children].forEach((card) => card.classList.remove("selected"));
+  [...el["investigation-groups"].children].forEach((shell) =>
+    shell.classList.toggle("selected", shell.dataset.flowWorkGroupId === groupId));
+  renderInvestigationInspector();
+}
+
+function focusFlowWorkGroup(group) {
+  const board = el["investigation-board"];
+  const reserve = board.clientWidth > 720 ? 380 : 0;
+  const height = group.collapsed ? 56 : group.height;
+  state.investigationPan.x = Math.max(240, board.clientWidth - reserve) / 2
+    - (group.x + group.width / 2) * state.investigationZoom;
+  state.investigationPan.y = board.clientHeight / 2
+    - (group.y + height / 2) * state.investigationZoom;
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+}
+
+function renderFlowWorkGroupInspector(group) {
+  const inspector = el["investigation-inspector"];
+  inspector.classList.remove("hidden");
+  inspector.querySelector(".investigation-inspector-kicker").textContent = "Selected group";
+  el["investigation-inspector-title"].textContent = group.title;
+  const body = el["investigation-inspector-body"];
+  const goal = node("section", "flow-group-goal-detail");
+  goal.append(node("strong", "flow-group-goal-heading", "Group goal"),
+    node("p", "flow-group-goal-text", group.goal || "No goal has been set for this group."));
+  const actions = node("div", "investigation-inspector-actions");
+  const focus = node("button", "button compact secondary", "Focus group");
+  focus.type = "button";
+  focus.addEventListener("click", () => focusFlowWorkGroup(group));
+  const edit = node("button", "button compact secondary", "Edit group");
+  edit.type = "button";
+  edit.addEventListener("click", () => void editFlowWorkGroupFromPrompt(group));
+  actions.append(focus, edit);
+  body.replaceChildren(goal, actions);
+  if (group.linkedTaskId) {
+    const open = node("button", "investigation-target-jump", "Open linked Task");
+    open.type = "button";
+    open.addEventListener("click", () => void openTask(group.linkedTaskId));
+    body.append(open);
+  }
 }
 
 function navigateToInvestigationNode(nodeId, itemId = null) {
@@ -3520,13 +3647,21 @@ function navigateToInvestigationNode(nodeId, itemId = null) {
 
 function clearInvestigationSelection() {
   state.selectedInvestigationNodeId = null;
+  state.selectedFlowGroupId = null;
   [...el["investigation-nodes"].children].forEach((card) => card.classList.remove("selected"));
+  [...el["investigation-groups"].children].forEach((shell) => shell.classList.remove("selected"));
   renderInvestigationInspector();
 }
 
 function renderInvestigationInspector() {
   const inspector = el["investigation-inspector"];
   if (!inspector) return;
+  const group = state.flowWorkGroups.find((candidate) => candidate.id === state.selectedFlowGroupId);
+  if (group) {
+    renderFlowWorkGroupInspector(group);
+    return;
+  }
+  state.selectedFlowGroupId = null;
   const graphNode = state.investigationGraphNodes.find((candidate) => candidate.id === state.selectedInvestigationNodeId);
   if (!graphNode) {
     if (state.selectedInvestigationNodeId) state.selectedInvestigationNodeId = null;
@@ -3536,6 +3671,7 @@ function renderInvestigationInspector() {
   }
 
   inspector.classList.remove("hidden");
+  inspector.querySelector(".investigation-inspector-kicker").textContent = "Selected node";
   el["investigation-inspector-title"].textContent = graphNode.title;
   const body = el["investigation-inspector-body"];
   const items = state.investigationGraphItems
@@ -3544,17 +3680,13 @@ function renderInvestigationInspector() {
   const itemIds = new Set(items.map((item) => item.id));
   const outgoing = state.investigationItemLinks.filter((link) => itemIds.has(link.fromItemId));
   const incoming = state.investigationItemLinks.filter((link) => link.toNodeId === graphNode.id);
-  const taskLinks = state.investigationItemTaskLinks.filter((link) => itemIds.has(link.itemId));
   const binding = state.codeMapSyncPreview?.nodes?.find((entry) => entry.investigationNodeId === graphNode.id) || null;
 
-  const summary = node("div", "investigation-inspector-summary");
-  summary.append(
-    inspectorMetric(String(items.length), "Items"),
-    inspectorMetric(String(outgoing.length + incoming.length), "Flows"),
-    inspectorMetric(String(taskLinks.length), "Tasks"),
+  const description = graphNode.description ? node("details", "investigation-inspector-node-detail") : null;
+  if (description) description.append(
+    node("summary", "", "Node description"),
+    node("p", "investigation-inspector-description", graphNode.description),
   );
-
-  const description = node("p", "investigation-inspector-description", graphNode.description || "No description yet.");
   const actions = node("div", "investigation-inspector-actions");
   const focus = node("button", "button compact secondary", "Focus");
   focus.type = "button";
@@ -3565,7 +3697,7 @@ function renderInvestigationInspector() {
   actions.append(focus, edit);
 
   const itemSection = node("div", "investigation-inspector-section");
-  itemSection.append(node("span", "investigation-inspector-section-title", "Items"));
+  itemSection.append(node("span", "investigation-inspector-section-title", "Items (" + items.length + ")"));
   if (items.length === 0) {
     itemSection.append(node("span", "investigation-inspector-empty", "No items in this node."));
   } else {
@@ -3574,17 +3706,21 @@ function renderInvestigationInspector() {
       row.dataset.inspectorItemId = item.id;
       const main = node("button", "investigation-inspector-item-main");
       main.type = "button";
+      main.title = "Highlight item in Flow";
       main.append(node("strong", "investigation-inspector-item-title", item.title));
-      if (item.description) main.append(node("span", "investigation-inspector-item-description", item.description));
-      const linkedTasks = state.investigationItemTaskLinks.filter((link) => link.itemId === item.id).length;
       const itemFlows = outgoing.filter((link) => link.fromItemId === item.id);
-      if (linkedTasks || itemFlows.length) main.append(node("span", "investigation-inspector-item-meta", `${linkedTasks} tasks · ${itemFlows.length} flows`));
       main.addEventListener("click", () => {
         const itemElement = el["investigation-nodes"].querySelector(`[data-investigation-item-id="${CSS.escape(item.id)}"]`);
         itemElement?.classList.add("inspector-focus");
         window.setTimeout(() => itemElement?.classList.remove("inspector-focus"), 1200);
       });
       row.append(main);
+      if (item.description) {
+        const details = node("details", "investigation-inspector-item-detail");
+        details.append(node("summary", "", "Show description"),
+          node("p", "investigation-inspector-item-description", item.description));
+        row.append(details);
+      }
       const targets = node("div", "investigation-inspector-item-targets");
       itemFlows.forEach((link) => {
         const target = state.investigationGraphNodes.find((candidate) => candidate.id === link.toNodeId);
@@ -3626,16 +3762,16 @@ function renderInvestigationInspector() {
     if (sourceSection.childElementCount > 1) itemSection.append(sourceSection);
   }
 
-  body.replaceChildren(summary, description, actions);
-  if (binding) body.append(codeMapBindingBadges(binding.state));
-  body.append(renderFlowWorkGroupMembershipSection("investigation_node", graphNode.id));
+  body.replaceChildren(actions);
+  if (description) body.append(description);
   body.append(itemSection);
-}
-
-function inspectorMetric(value, label) {
-  const metric = node("span", "investigation-inspector-metric");
-  metric.append(node("strong", "", value), node("span", "", label));
-  return metric;
+  const extra = node("details", "investigation-inspector-extra");
+  extra.append(node("summary", "", "Additional details"));
+  if (binding) extra.append(codeMapBindingBadges(binding.state));
+  body.append(renderFlowWorkGroupMembershipSection("investigation_node", graphNode.id));
+  const related = body.lastElementChild;
+  if (related && related !== itemSection) extra.append(related);
+  body.append(extra);
 }
 
 function focusInvestigationNode(nodeId) {
@@ -3643,7 +3779,7 @@ function focusInvestigationNode(nodeId) {
   const card = [...el["investigation-nodes"].children].find((candidate) => candidate.dataset.entityId === nodeId);
   if (!position || !card) return;
   const board = el["investigation-board"];
-  const inspectorReserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 300 : 0;
+  const inspectorReserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
   const viewportWidth = Math.max(240, board.clientWidth - inspectorReserve);
   const centerX = position.x + card.offsetWidth / 2;
   const centerY = position.y + card.offsetHeight / 2;
@@ -3676,7 +3812,7 @@ function fitInvestigationContent() {
   });
   if (!Number.isFinite(bounds.minX)) return;
   const board = el["investigation-board"];
-  const inspectorReserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 300 : 0;
+  const inspectorReserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
   const viewportWidth = Math.max(240, board.clientWidth - inspectorReserve);
   const contentWidth = Math.max(1, bounds.maxX - bounds.minX);
   const contentHeight = Math.max(1, bounds.maxY - bounds.minY);
