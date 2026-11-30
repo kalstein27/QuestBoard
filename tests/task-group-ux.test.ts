@@ -21,7 +21,7 @@ test("Quest stays flat while Flow Work Groups are an explicit nested visual hier
   assert.match(html, /id="investigation-groups"/);
   assert.match(html, /id="investigation-add-group"/);
   assert.doesNotMatch(html, /id="investigation-groups"[^>]*aria-hidden/);
-  assert.match(app, /api\(`\/projects\/\$\{encodeURIComponent\(state\.projectId\)\}\/task-hierarchy`\)/);
+  assert.match(app, /api\(`\/projects\/\$\{encodeURIComponent\((?:state\.)?projectId\)\}\/task-hierarchy`\)/);
   assert.doesNotMatch(app, /questScopeTaskId/);
   assert.doesNotMatch(app, /function renderQuestScopeBar\(\)/);
   assert.match(app, /const statusTasks = state\.tasks\.filter\(\(task\) => task\.status === status\)/);

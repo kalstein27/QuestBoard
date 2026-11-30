@@ -91,6 +91,8 @@ const state = {
   actor: loadActor(),
   busy: false,
   boardError: null,
+  boardLoadedProjectId: null,
+  boardLoadVersion: 0,
 };
 
 const el = {};
@@ -474,7 +476,10 @@ function renderProjectSelect() {
 }
 
 async function loadBoard() {
+  const projectId = state.projectId;
+  const loadVersion = ++state.boardLoadVersion;
   if (!state.projectId) {
+    state.boardLoadedProjectId = null;
     state.boardError = null;
     state.taskHierarchy = null;
     state.tasks = [];
@@ -501,12 +506,16 @@ async function loadBoard() {
     renderBoard();
     return;
   }
-  showBoardLoading(true);
+  if (state.boardLoadedProjectId !== projectId || state.boardError) {
+    showBoardLoading(true);
+    state.codeMapSyncPreview = null;
+  }
   try {
     const [graph, hierarchyResponse] = await Promise.all([
-      api(`/projects/${encodeURIComponent(state.projectId)}/investigation/graph`),
-      api(`/projects/${encodeURIComponent(state.projectId)}/task-hierarchy`),
+      api(`/projects/${encodeURIComponent(projectId)}/investigation/graph`),
+      api(`/projects/${encodeURIComponent(projectId)}/task-hierarchy`),
     ]);
+    if (state.projectId !== projectId || state.boardLoadVersion !== loadVersion) return;
     const { tasks, claims, artifacts, relations, positions, nodes, items, itemLinks, itemTaskLinks, flowWorkGroups, flowWorkGroupMemberships } = graph;
     state.tasks = tasks;
     state.taskHierarchy = hierarchyResponse.hierarchy;
@@ -523,12 +532,14 @@ async function loadBoard() {
     resetInvestigationHistory();
     state.claims = new Map(claims.map((claim) => [claim.taskId, claim]));
     state.boardError = null;
+    state.boardLoadedProjectId = projectId;
     void refreshAgentFocus();
-    if (state.viewMode === "code-map" || state.viewMode === "investigation") {
-      await loadCodeMapContext();
-    }
     renderBoard();
+    if (state.viewMode === "code-map" || state.viewMode === "investigation") {
+      void loadCodeMapContext().catch(fail);
+    }
   } catch (error) {
+    if (state.projectId !== projectId || state.boardLoadVersion !== loadVersion) return;
     state.boardError = error instanceof Error ? error.message : String(error);
     renderBoard();
     throw error;
@@ -814,11 +825,12 @@ async function loadCodeMapSubsystems() {
     state.codeMapSubsystems = null;
     return null;
   }
+  const projectId = state.projectId;
   try {
-    const result = await api(`/projects/${encodeURIComponent(state.projectId)}/code-map/subsystems`);
-    state.codeMapSubsystems = result.subsystems || null;
+    const result = await api(`/projects/${encodeURIComponent(projectId)}/code-map/subsystems`);
+    if (state.projectId === projectId) state.codeMapSubsystems = result.subsystems || null;
   } catch {
-    state.codeMapSubsystems = null;
+    if (state.projectId === projectId) state.codeMapSubsystems = null;
   }
   return state.codeMapSubsystems;
 }
@@ -868,27 +880,42 @@ async function loadMoreCodeMapSubsystems(operation) {
 }
 
 async function loadCodeMapContext() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const requestVersion = state.codeMapRequestVersion + 1;
+  const previousPreview = state.codeMapSyncPreview;
   await loadCodeMap();
+  if (state.projectId !== projectId || state.codeMapRequestVersion !== requestVersion) return;
   if (!state.codeMap.indexed || !state.codeMap.projection) {
     state.codeMapSyncPreview = null;
-    renderBoard();
-    return;
+  } else {
+    try {
+      await loadCodeMapSyncPreview();
+    } catch {
+      if (state.projectId === projectId && state.codeMapRequestVersion === requestVersion) {
+        state.codeMapSyncPreview = null;
+      }
+    }
   }
-  try {
-    await loadCodeMapSyncPreview();
-  } catch {
-    state.codeMapSyncPreview = null;
+  if (state.projectId !== projectId || state.codeMapRequestVersion !== requestVersion) return;
+  if (state.viewMode === "investigation" && state.codeMapSyncPreview !== previousPreview) {
+    renderInvestigationBoard();
+  } else if (state.viewMode === "code-map") {
+    renderCodeMapBoard();
   }
-  renderBoard();
 }
 
 async function loadCodeMapSyncPreview(selection = {}) {
   if (!state.projectId || !state.codeMap.indexed) return null;
+  const projectId = state.projectId;
+  const requestVersion = state.codeMapRequestVersion;
   const { preview } = await api(
-    `/projects/${encodeURIComponent(state.projectId)}/code-map/investigation-sync/preview`,
+    `/projects/${encodeURIComponent(projectId)}/code-map/investigation-sync/preview`,
     { method: "POST", body: selection },
   );
-  state.codeMapSyncPreview = preview;
+  if (state.projectId === projectId && state.codeMapRequestVersion === requestVersion) {
+    state.codeMapSyncPreview = preview;
+  }
   return preview;
 }
 

@@ -93,8 +93,28 @@ try {
   await new Promise((resolve,reject)=>{ws.addEventListener("open",resolve,{once:true});ws.addEventListener("error",reject,{once:true})});
   const cdp=new CDP(ws);
   await cdp.call("Page.enable");await cdp.call("Runtime.enable");
+  await cdp.call("Page.addScriptToEvaluateOnNewDocument",{source:`(() => {
+    const originalFetch=window.fetch;
+    window.fetch=(...args)=>String(args[0]).includes('/code-map')
+      ? new Promise(resolve=>setTimeout(resolve,800)).then(()=>originalFetch(...args))
+      : originalFetch(...args);
+  })();`});
   await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
   await cdp.wait("state.viewMode==='investigation' && document.querySelectorAll('.investigation-graph-node').length===2 && document.querySelector('.flow-work-group-actions button')","Flow fixture render");
+  const initialFlowVisibleMs=await cdp.eval("Math.round(performance.now())");
+  const firstVisibleWhileCodeMapLoading=await cdp.eval("state.codeMapLoading");
+  assert.equal(firstVisibleWhileCodeMapLoading,true,"Flow must appear before delayed Code Map response");
+  const refreshVisible=await cdp.eval(`(async()=>{
+    const visible=()=>!document.querySelector('#investigation-board').classList.contains('hidden');
+    const before=visible();
+    const refresh=loadBoard();
+    const during=visible();
+    await refresh;
+    return {before,during,after:visible()};
+  })()`);
+  assert.deepEqual(refreshVisible,{before:true,during:true,after:true},
+    "refresh must preserve the already visible Flow board");
+  console.log("FLOW_LOADING_FIRST_VISIBLE_MS="+initialFlowVisibleMs);
   await sleep(200);
   const spinnerModes=[];
   for (const mode of ["no-preference","reduce"]) {
@@ -274,7 +294,7 @@ try {
   assert.equal(touch.visibility,"visible");
   assert.equal(touch.pointerEvents,"auto");
   assert.equal(touch.opacity,"1");
-  console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",spinnerModes,result,locked,moved,
+  console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",initialFlowVisibleMs,firstVisibleWhileCodeMapLoading,refreshVisible,spinnerModes,result,locked,moved,
     resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
     afterWheel,readability,scrolled,touch,disposableFixture:true},null,2));
 } finally {
