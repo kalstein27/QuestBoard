@@ -53,6 +53,7 @@ import {
   type CodeMapProviderCapabilityReport,
 } from "../application/code-map-provider-registry.js";
 import { recommendCodeMapNextAction } from "../application/code-map-next-action.js";
+import { flowLayoutScene, planFlowArrangement, type FlowLayoutChange } from "../application/flow-visual-layout.js";
 import { AGENT_FOCUS_SURFACES, AGENT_NAVIGATION_INTENTS, type AgentFocusService } from "../application/agent-focus.js";
 import {
   CODE_MAP_HIERARCHY_DIRECTIONS,
@@ -590,6 +591,67 @@ export const QUESTBOARD_AGENT_TOOLS = [
       additionalProperties: false,
       properties: { groupId: { type: "string", minLength: 1 } },
       required: ["groupId"],
+    },
+  },
+  {
+    name: "questboard_get_flow_visual_layout",
+    description: "Read the Flow canvas as a paginated, browser-free spatial scene: persisted group geometry and card positions, estimated card size, titles, item previews, directed connections, overlap hints and layout digest. Page both elements and connections until nextOffset is null. Never treats estimated card dimensions as exact DOM measurements.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        viewportWidth: { type: "integer", minimum: 320, maximum: 3840 },
+        limit: { type: "integer", minimum: 1, maximum: 80 },
+        offset: { type: "integer", minimum: 0 },
+        connectionLimit: { type: "integer", minimum: 1, maximum: 100 },
+        connectionOffset: { type: "integer", minimum: 0 },
+      },
+      required: ["projectId"],
+    },
+  },
+  {
+    name: "questboard_arrange_flow_visual_layout",
+    description: "Preview a deterministic browser-free Flow arrangement without modifying data. grid balances cards into columns; flow places linked source-to-target nodes left-to-right. Group-scoped planning leaves unrelated content fixed. Pass returned changes and layoutDigest to questboard_apply_flow_visual_layout to persist the layout.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        mode: { type: "string", enum: ["grid", "flow"] },
+        groupId: { type: "string", minLength: 1 },
+        columns: { type: "integer", minimum: 1, maximum: 8 },
+        resizeGroup: { type: "boolean" },
+      },
+      required: ["projectId", "mode"],
+    },
+  },
+  {
+    name: "questboard_apply_flow_visual_layout",
+    description: "Atomically apply up to 100 explicit Flow card positions and group positions/sizes over MCP without a browser. Validate all IDs, ownership and revisions first. Set expectedLayoutDigest from get_flow_visual_layout to reject stale layout. Never changes semantic relationships.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        expectedLayoutDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        changes: {
+          type: "array", minItems: 1, maxItems: 100,
+          items: {
+            type: "object", additionalProperties: false,
+            properties: {
+              entityType: { type: "string", enum: ["task", "artifact", "investigation_node", "flow_work_group"] },
+              entityId: { type: "string", minLength: 1 },
+              x: { type: "number", minimum: 0, maximum: 20000 },
+              y: { type: "number", minimum: 0, maximum: 20000 },
+              width: { type: "number", minimum: 220, maximum: 20000 },
+              height: { type: "number", minimum: 140, maximum: 20000 },
+              expectedRevision: { type: "integer", minimum: 1 },
+            },
+            required: ["entityType", "entityId", "x", "y"],
+          },
+        },
+        actor: actorSchema,
+        requestId: { type: "string", minLength: 8, maxLength: 128 },
+      },
+      required: ["projectId", "changes", "actor"],
     },
   },
   {
@@ -1540,6 +1602,55 @@ export function executeQuestBoardAgentTool(
       })), args);
     case "questboard_get_flow_work_group_graph":
       return service.getFlowWorkGroupGraph(requireString(args, "groupId"));
+    case "questboard_get_flow_visual_layout": {
+      const projectId = requireString(args, "projectId");
+      const viewportWidth = args.viewportWidth === undefined ? 1440 : requirePositiveInteger(args, "viewportWidth");
+      if (viewportWidth < 320 || viewportWidth > 3840) throw new TypeError("viewportWidth must be within 320..3840");
+      const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId), viewportWidth);
+      const elementArgs = { limit: args.limit ?? 30, offset: args.offset ?? 0 };
+      const connectionArgs = { limit: args.connectionLimit ?? 60, offset: args.connectionOffset ?? 0 };
+      const elements = agentListPage("elements", scene.elements, elementArgs);
+      const connections = agentListPage("connections", scene.connections, connectionArgs);
+      return {
+        projectId, layoutDigest: scene.digest, graphMode: scene.graphMode,
+        geometry: { unit: "unscaled_canvas_css_px", cardDimensions: "estimated",
+          groupDimensions: "persisted", viewportWidthAssumption: viewportWidth },
+        bounds: scene.bounds, overlapCount: scene.overlaps.length, overlaps: scene.overlaps.slice(0, 30),
+        ...elements, connectionPage: connections.page, connections: connections.connections,
+      };
+    }
+    case "questboard_arrange_flow_visual_layout": {
+      const projectId = requireString(args, "projectId");
+      const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId));
+      const mode = requireEnum(args, "mode", ["grid", "flow"] as const);
+      const options = {
+        mode,
+        ...optionalStringProperty(args, "groupId"),
+        ...optionalPositiveIntegerProperty(args, "columns"),
+        ...optionalBooleanProperty(args, "resizeGroup"),
+      };
+      const plan = planFlowArrangement(scene, options);
+      return { preview: true, mode, layoutDigest: scene.digest, ...plan };
+    }
+    case "questboard_apply_flow_visual_layout": {
+      const projectId = requireString(args, "projectId");
+      if (!Array.isArray(args.changes)) throw new TypeError("changes must be an array");
+      const changes: FlowLayoutChange[] = args.changes.map(value => {
+        const change = requireObject(value, "Flow layout change");
+        return {
+          entityType: requireEnum(change, "entityType",
+            ["task", "artifact", "investigation_node", "flow_work_group"] as const),
+          entityId: requireString(change, "entityId"),
+          x: requireFiniteNumber(change, "x"),
+          y: requireFiniteNumber(change, "y"),
+          ...optionalFiniteNumberProperty(change, "width"),
+          ...optionalFiniteNumberProperty(change, "height"),
+          ...optionalPositiveIntegerProperty(change, "expectedRevision"),
+        };
+      });
+      return service.applyFlowLayout(projectId, changes, requireActor(args),
+        mutationOptions(args), optionalString(args, "expectedLayoutDigest"));
+    }
     case "questboard_create_flow_work_group": {
       const inputValue = {
         projectId: requireString(args, "projectId"),
@@ -2406,6 +2517,14 @@ function parseMigrationOperation(value: unknown, index: number): MigrationBatchO
 function requireString(value: Record<string, unknown>, key: string): string {
   const item = value[key];
   if (typeof item !== "string" || !item.trim()) throw new TypeError(`${key} must be a non-empty string`);
+  return item;
+}
+
+function requireFiniteNumber(value: Record<string, unknown>, key: string): number {
+  const item = value[key];
+  if (typeof item !== "number" || !Number.isFinite(item)) {
+    throw new TypeError(key + " must be a finite number");
+  }
   return item;
 }
 

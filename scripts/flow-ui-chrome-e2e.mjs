@@ -61,11 +61,12 @@ const repository=new SqliteQuestBoardRepository(join(directory,"isolated.sqlite"
 const service=new QuestBoardService(repository);
 const actor={id:"human:flow-ui-fixture",provider:"human"};
 const project=service.createProject({name:"Flow Chrome fixture"},actor);
-service.createFlowWorkGroup({projectId:project.id,title:"Draggable group",x:620,y:90,width:570,height:420},actor);
+const group=service.createFlowWorkGroup({projectId:project.id,title:"Draggable group",x:620,y:90,width:570,height:420},actor);
 const compact=service.createInvestigationNode({projectId:project.id,title:"Short"},actor);
-const rich=service.createInvestigationNode({projectId:project.id,title:"Long graph node title that needs to wrap into multiple lines",description:"Node details should remain visible and contribute to the card height."},actor);
-service.createInvestigationItem({nodeId:rich.id,title:"First very long item title that should wrap instead of being cropped off at the right edge",description:"Item details must be displayed and included in card height."},actor);
-service.createInvestigationItem({nodeId:rich.id,title:"Second item content with another long title and a description",description:"More card content means a taller Flow node."},actor);
+const rich=service.createInvestigationNode({projectId:project.id,title:"Long graph node title that needs to wrap into multiple lines",description:"Node details belong in the inspector."},actor);
+service.createInvestigationItem({nodeId:rich.id,title:"First very long item title that should wrap instead of being cropped off at the right edge",description:"Item details must be readable in the inspector, not on the card."},actor);
+service.createInvestigationItem({nodeId:rich.id,title:"Second item content with another long title and a description",description:"More item details only in the scrollable side inspector."},actor);
+for(let i=2;i<13;i++)service.createInvestigationItem({nodeId:rich.id,title:"Additional linked item "+i,description:"Long item detail ".repeat(12)},actor);
 let server,chrome,ws;
 try {
   server=createQuestBoardHttpServer(service,{webRoot:join(process.cwd(),"web")});
@@ -97,13 +98,16 @@ try {
     "const b=document.querySelector('.flow-work-group-actions button[title=\"Edit visual group\"]');"+
     "const r=b.getBoundingClientRect();return {richHeight:rich.offsetHeight,smallHeight:small.offsetHeight,"+
     "richWidth:rich.offsetWidth,smallWidth:small.offsetWidth,nodeLayer:getComputedStyle(document.querySelector('.investigation-nodes')).pointerEvents,"+
-    "descriptionDisplay:getComputedStyle(rich.querySelector('.investigation-item-description')).display,"+
+    "descriptionInCard:Boolean(rich.querySelector('.investigation-item-description')),"+
+    "previewItemCount:rich.querySelectorAll('.investigation-item').length,moreItems:Boolean(rich.querySelector('.investigation-item-more')),"+
     "itemWhiteSpace:getComputedStyle(title).whiteSpace,itemHeight:title.offsetHeight,"+
     "itemLineHeight:parseFloat(getComputedStyle(title).lineHeight),"+
     "groupButtonHit:document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===b};})()");
   assert.ok(result.richHeight>result.smallHeight+60,"rich card did not grow with its content");
   assert.ok(result.richWidth<=330 && result.smallWidth>=270,"card width was not bounded");
-  assert.equal(result.descriptionDisplay,"block");
+  assert.equal(result.descriptionInCard,false);
+  assert.equal(result.previewItemCount,4);
+  assert.equal(result.moreItems,true);
   assert.equal(result.itemWhiteSpace,"normal");
   assert.ok(result.itemHeight>result.itemLineHeight*1.75,"item title did not wrap");
   assert.equal(result.nodeLayer,"none");
@@ -121,14 +125,64 @@ try {
 
   const drag=await cdp.eval("(()=>{const c=[...document.querySelectorAll('.investigation-graph-node')].find(e=>e.textContent.includes('First very long item'));"+
     "const r=c.querySelector('.investigation-item-title').getBoundingClientRect();return {x:r.left+25,y:r.top+7,left:parseFloat(c.style.left)};})()");
+  assert.equal(await cdp.eval("state.flowEditMode"),false,"default layout must be locked");
+  await cdp.mouse("mouseMoved",drag.x,drag.y);
+  await cdp.mouse("mousePressed",drag.x,drag.y,1);
+  await cdp.mouse("mouseMoved",drag.x+95,drag.y+54,1);
+  await cdp.mouse("mouseReleased",drag.x+95,drag.y+54);
+  const locked=await cdp.eval("(()=>{const c=[...document.querySelectorAll('.investigation-graph-node')].find(e=>e.textContent.includes('First very long item'));"+
+    "return {left:parseFloat(c.style.left),selection:getSelection().toString()};})()");
+  assert.equal(locked.left,drag.left,"normal mode must never move a card by dragging");
+  await cdp.click("#investigation-edit-mode");
+  assert.equal(await cdp.eval("state.flowEditMode"),true);
   await cdp.mouse("mouseMoved",drag.x,drag.y);
   await cdp.mouse("mousePressed",drag.x,drag.y,1);
   await cdp.mouse("mouseMoved",drag.x+95,drag.y+54,1);
   await cdp.mouse("mouseReleased",drag.x+95,drag.y+54);
   const moved=await cdp.eval("(()=>{const c=[...document.querySelectorAll('.investigation-graph-node')].find(e=>e.textContent.includes('First very long item'));"+
     "return {left:parseFloat(c.style.left),selection:getSelection().toString()};})()");
-  assert.ok(moved.left>drag.left+10,"drag from item title did not move the card");
+  assert.ok(moved.left>drag.left+10,"Edit layout must enable node dragging");
   assert.equal(moved.selection,"","drag selected text");
+
+  if (await cdp.eval("!document.querySelector('#investigation-inspector').classList.contains('hidden')")) {
+    await cdp.click("#investigation-inspector-close");
+  }
+  await cdp.wait("state.investigationHistoryBusy===false","previous node drag saved");
+  await cdp.eval("state.investigationPan.x -= 200; applyInvestigationViewport()");
+  const handle=await cdp.eval("(()=>{const e=document.querySelector('.flow-work-group-resize');const r=e.getBoundingClientRect();"+
+    "return {x:r.left+r.width/2,y:r.top+r.height/2,display:getComputedStyle(e).display,hit:document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===e};})()");
+  assert.equal(handle.display,"block");
+  assert.equal(handle.hit,true,"group resize handle must be usable in edit mode");
+  await cdp.mouse("mouseMoved",handle.x,handle.y);
+  await cdp.mouse("mousePressed",handle.x,handle.y,1);
+  await cdp.mouse("mouseMoved",handle.x+75,handle.y+55,1);
+  await cdp.mouse("mouseReleased",handle.x+75,handle.y+55);
+  await sleep(180);
+  const resized=service.getFlowWorkGroup(group.id);
+  assert.ok(resized.width>group.width && resized.height>group.height,"group dimensions must persist in edit mode");
+  await cdp.click("#investigation-edit-mode");
+  assert.equal(await cdp.eval("state.flowEditMode"),false);
+  assert.equal(await cdp.eval("getComputedStyle(document.querySelector('.flow-work-group-resize')).display"),"none");
+
+  const wheelPoint=await cdp.eval("(()=>{const r=document.querySelector('#investigation-board').getBoundingClientRect();"+
+    "return {x:r.left+r.width*.45,y:r.top+r.height*.5};})()");
+  const beforeWheel=await cdp.eval("({zoom:state.investigationZoom,scroll:document.querySelector('#investigation-board').scrollTop})");
+  await cdp.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:wheelPoint.x,y:wheelPoint.y,deltaX:0,deltaY:160});
+  await sleep(160);
+  const afterWheel=await cdp.eval("({zoom:state.investigationZoom,scroll:document.querySelector('#investigation-board').scrollTop})");
+  assert.ok(afterWheel.zoom<beforeWheel.zoom,"Flow wheel must zoom rather than pan");
+  assert.equal(afterWheel.scroll,beforeWheel.scroll);
+
+  await cdp.eval("(()=>{const c=[...document.querySelectorAll('.investigation-graph-node')].find(e=>e.textContent.includes('First very long item'));c.querySelector('.investigation-node-title').click();})()");
+  await cdp.wait("!document.querySelector('#investigation-inspector').classList.contains('hidden')","inspector open");
+  const inspect=await cdp.eval("(()=>{const b=document.querySelector('#investigation-inspector-body');const r=b.getBoundingClientRect();"+
+    "return {x:r.left+r.width/2,y:r.top+r.height/2,scrollHeight:b.scrollHeight,clientHeight:b.clientHeight,zoom:state.investigationZoom};})()");
+  assert.ok(inspect.scrollHeight>inspect.clientHeight,"many item details should overflow the inspector");
+  await cdp.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:inspect.x,y:inspect.y,deltaX:0,deltaY:300});
+  await sleep(160);
+  const scrolled=await cdp.eval("({top:document.querySelector('#investigation-inspector-body').scrollTop,zoom:state.investigationZoom})");
+  assert.ok(scrolled.top>0,"wheel over inspector must scroll item details");
+  assert.equal(scrolled.zoom,inspect.zoom,"inspector wheel must never zoom Flow");
 
   await cdp.call("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:1});
   await cdp.wait("matchMedia('(pointer: coarse)').matches","touch pointer emulation");
@@ -138,7 +192,8 @@ try {
   assert.equal(touch.visibility,"visible");
   assert.equal(touch.pointerEvents,"auto");
   assert.equal(touch.opacity,"1");
-  console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",result,moved,touch,disposableFixture:true},null,2));
+  console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",result,locked,moved,
+    resized:{width:resized.width,height:resized.height},afterWheel,scrolled,touch,disposableFixture:true},null,2));
 } finally {
   if(ws)try{ws.close()}catch{}
   if(chrome?.pid)try{process.kill(-chrome.pid,"SIGKILL")}catch{try{chrome.kill("SIGKILL")}catch{}}

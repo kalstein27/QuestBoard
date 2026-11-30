@@ -22,6 +22,7 @@ const MUTATING_TOOLS = new Set([
   "questboard_delete_artifact",
   "questboard_add_relation",
   "questboard_delete_relation",
+  "questboard_apply_flow_visual_layout",
   "questboard_create_flow_work_group",
   "questboard_update_flow_work_group",
   "questboard_delete_flow_work_group",

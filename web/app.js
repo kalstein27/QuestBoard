@@ -46,6 +46,7 @@ const state = {
   investigationUndo: [],
   investigationRedo: [],
   investigationHistoryBusy: false,
+  flowEditMode: false,
   selectedInvestigationNodeId: null,
   flowCodeLensEnabled: false,
   flowCodeFocus: { groupId: null, taskId: null, codeNodeId: null },
@@ -107,7 +108,7 @@ function collectElements() {
     "actor-id", "actor-provider", "save-actor-button", "board-loading", "board-empty", "board-error", "board-error-message", "board-error-retry",
     "project-empty", "quest-board", "kanban-board", "empty-new-task-button", "empty-new-project-button",
     "investigation-board", "investigation-canvas", "investigation-groups", "investigation-edges", "investigation-nodes",
-    "investigation-controls", "investigation-undo", "investigation-redo", "investigation-zoom-out", "investigation-code-lens",
+    "investigation-controls", "investigation-edit-mode", "investigation-undo", "investigation-redo", "investigation-zoom-out", "investigation-code-lens",
     "investigation-zoom-reset", "investigation-zoom-in", "investigation-fit", "investigation-add-node", "investigation-add-group",
     "investigation-inspector", "investigation-inspector-title", "investigation-inspector-body", "investigation-inspector-close",
     "code-map-board", "code-map-status", "code-map-refresh", "code-map-scope", "code-map-scope-dialog", "code-map-scope-form", "code-map-excluded-paths", "code-map-sync", "source-structure-open", "code-map-content",
@@ -137,6 +138,7 @@ function bindEvents() {
   el["project-select"].addEventListener("change", () => {
     pauseAgentFollow("project-change");
     state.projectId = el["project-select"].value || null;
+    state.flowEditMode = false;
     localStorage.setItem("questboard.projectId", state.projectId ?? "");
     closeDrawer();
     resetCodeMapExplorerState();
@@ -199,6 +201,11 @@ function bindEvents() {
       setViewMode(button.dataset.boardView);
     });
   });
+  el["investigation-edit-mode"].addEventListener("click", () => {
+    if (state.investigationHistoryBusy) return;
+    state.flowEditMode = !state.flowEditMode;
+    renderInvestigationControls();
+  });
   el["investigation-undo"].addEventListener("click", () => void undoInvestigationMove());
   el["investigation-redo"].addEventListener("click", () => void redoInvestigationMove());
   el["investigation-zoom-out"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom - 0.15));
@@ -223,6 +230,7 @@ function bindEvents() {
     if (event.key === "Escape") closeDrawer();
     if (state.viewMode !== "investigation" || isEditingTarget(event.target)) return;
     const modifier = event.metaKey || event.ctrlKey;
+    if (!state.flowEditMode) return;
     if (modifier && event.key.toLowerCase() === "z") {
       event.preventDefault();
       if (event.shiftKey) void redoInvestigationMove();
@@ -593,6 +601,7 @@ function renderBoard() {
 
 function setViewMode(mode) {
   if (!["quest", "investigation", "code-map"].includes(mode)) return;
+  if (mode !== "investigation") state.flowEditMode = false;
   state.viewMode = mode;
   localStorage.setItem("questboard.viewMode", mode);
   closeDrawer();
@@ -2698,6 +2707,7 @@ function codeMapRelationBindingForInvestigationItem(itemId) {
 }
 
 function renderInvestigationBoard() {
+  renderInvestigationControls();
   const canvas = el["investigation-canvas"];
   const groupsLayer = el["investigation-groups"];
   const nodesLayer = el["investigation-nodes"];
@@ -3027,7 +3037,7 @@ function renderInvestigationGroups() {
 
     const head = node("button", "investigation-group-head");
     head.type = "button";
-    head.title = group.linkedTaskId ? "Open linked Task" : "Drag visual work group";
+    head.title = group.linkedTaskId ? "Open linked Task (drag in Edit layout)" : "Drag in Edit layout";
     const summary = node("span", "investigation-group-summary");
     summary.append(
       node("span", "investigation-group-kicker", depth ? `Group · L${depth + 1}` : "Group"),
@@ -3077,6 +3087,15 @@ function renderInvestigationGroups() {
     });
     actions.append(addChild, edit);
     shell.append(actions);
+    if (!group.collapsed) {
+      const resize = node("div", "flow-work-group-resize");
+      resize.setAttribute("role", "button");
+      resize.setAttribute("tabindex", "0");
+      resize.setAttribute("aria-label", `Resize ${group.title}`);
+      resize.title = "Resize group in Edit layout";
+      attachFlowWorkGroupResize(resize, shell, group);
+      shell.append(resize);
+    }
 
     if (state.flowCodeLensEnabled) {
       const lens = renderFlowWorkGroupCodeLens(group);
@@ -3115,7 +3134,7 @@ function renderInvestigationGroups() {
 
 function attachInvestigationGroupDrag(head, shell, group) {
   head.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || state.investigationHistoryBusy) return;
+    if (!state.flowEditMode || event.button !== 0 || state.investigationHistoryBusy) return;
     const subtreeIds = flowWorkGroupSubtreeIds(group.id);
     const groupStarts = [...subtreeIds].map((groupId) => {
       const memberGroup = flowWorkGroupById(groupId);
@@ -3190,6 +3209,77 @@ function attachInvestigationGroupDrag(head, shell, group) {
     head.addEventListener("pointerup", onEnd);
     head.addEventListener("pointercancel", onEnd);
   });
+}
+
+function attachFlowWorkGroupResize(handle, shell, group) {
+  handle.addEventListener("keydown", (event) => {
+    if (!state.flowEditMode || state.investigationHistoryBusy) return;
+    if (!["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    const step = event.shiftKey ? 40 : 20;
+    void saveFlowWorkGroupSize(group, {
+      width: clamp(group.width + (event.key === "ArrowRight" ? step : event.key === "ArrowLeft" ? -step : 0), 220, 2400),
+      height: clamp(group.height + (event.key === "ArrowDown" ? step : event.key === "ArrowUp" ? -step : 0), 140, 2400),
+    });
+  });
+  handle.addEventListener("pointerdown", (event) => {
+    if (!state.flowEditMode || state.investigationHistoryBusy || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const before = { width: group.width, height: group.height };
+    let after = { ...before };
+    const move = (next) => {
+      if (next.pointerId !== event.pointerId) return;
+      after = {
+        width: clamp(Math.round(before.width + (next.clientX - startX) / state.investigationZoom), 220, 2400),
+        height: clamp(Math.round(before.height + (next.clientY - startY) / state.investigationZoom), 140, 2400),
+      };
+      shell.style.width = `${after.width}px`;
+      shell.style.height = `${after.height}px`;
+      syncInvestigationCanvasBounds();
+    };
+    const end = (next) => {
+      if (next.pointerId !== event.pointerId) return;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("blur", cancel);
+      if (next.type !== "pointerup" || (before.width === after.width && before.height === after.height)) {
+        shell.style.width = `${before.width}px`;
+        shell.style.height = `${before.height}px`;
+        return;
+      }
+      void saveFlowWorkGroupSize(group, after);
+    };
+    const cancel = () => end({ pointerId: event.pointerId, type: "pointercancel" });
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("blur", cancel);
+  });
+}
+
+async function saveFlowWorkGroupSize(group, size) {
+  state.investigationHistoryBusy = true;
+  renderInvestigationControls();
+  try {
+    const { group: updated } = await api(`/flow-work-groups/${encodeURIComponent(group.id)}`, {
+      method: "PATCH", actor: true,
+      body: { ...size, expectedRevision: group.revision },
+    });
+    const index = state.flowWorkGroups.findIndex((entry) => entry.id === group.id);
+    if (index >= 0) state.flowWorkGroups[index] = updated;
+  } catch (error) {
+    fail(error);
+  } finally {
+    state.investigationHistoryBusy = false;
+    renderInvestigationControls();
+    renderInvestigationGroups();
+    syncInvestigationCanvasBounds();
+    drawInvestigationEdges();
+  }
 }
 
 async function persistFlowWorkGroupPosition(groupId, position) {
@@ -3366,7 +3456,16 @@ function investigationGraphNode(graphNode, position) {
     .filter((item) => item.nodeId === graphNode.id)
     .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
   const itemList = node("div", "investigation-item-list");
-  items.forEach((item) => itemList.append(investigationGraphItem(item)));
+  items.slice(0, 4).forEach((item) => itemList.append(investigationGraphItem(item)));
+  if (items.length > 4) {
+    const more = node("button", "investigation-item-more", `+${items.length - 4} more items · View details`);
+    more.type = "button";
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      selectInvestigationNode(graphNode.id);
+    });
+    itemList.append(more);
+  }
   card.append(itemList);
 
   const addItem = node("button", "graph-add-button", "+");
@@ -3455,7 +3554,6 @@ function renderInvestigationInspector() {
       if (linkedTasks || flows) row.append(node("span", "investigation-inspector-item-meta", `${linkedTasks} tasks · ${flows} flows`));
       row.addEventListener("click", () => {
         const itemElement = el["investigation-nodes"].querySelector(`[data-investigation-item-id="${CSS.escape(item.id)}"]`);
-        itemElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
         itemElement?.classList.add("inspector-focus");
         window.setTimeout(() => itemElement?.classList.remove("inspector-focus"), 1200);
       });
@@ -3576,7 +3674,7 @@ function investigationGraphItem(item) {
   actions.append(edit, task, connect);
   head.append(title, actions);
   wrapper.append(head);
-  if (item.description) wrapper.append(node("p", "investigation-item-description", item.description));
+  // Full item descriptions belong in the independently scrollable inspector.
 
   if (taskLinks.length > 0) {
     const chips = node("div", "investigation-task-chips");
@@ -3931,7 +4029,7 @@ function attachInvestigationDrag(card, entityType, entityId, dragRegion = card) 
   }, true);
   dragRegion.classList.add("investigation-node-drag-region");
   dragRegion.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || state.investigationHistoryBusy) return;
+    if (!state.flowEditMode || event.button !== 0 || state.investigationHistoryBusy) return;
     if (event.target instanceof Element && event.target.closest(
       "button, input, textarea, select, a, [contenteditable], [data-flow-no-drag]"
     )) return;
@@ -3982,25 +4080,20 @@ function bindInvestigationViewportGestures() {
   const board = el["investigation-board"];
   board.addEventListener("wheel", (event) => {
     if (state.viewMode !== "investigation") return;
+    if (event.target instanceof Element && event.target.closest("#investigation-inspector, #investigation-controls")) return;
     event.preventDefault();
-    if (event.ctrlKey) {
-      const rect = board.getBoundingClientRect();
-      setInvestigationZoom(
-        state.investigationZoom * Math.exp(-event.deltaY * 0.01),
-        { x: event.clientX - rect.left, y: event.clientY - rect.top },
-      );
-      return;
-    }
-    state.investigationPan.x -= event.deltaX;
-    state.investigationPan.y -= event.deltaY;
-    persistInvestigationViewport();
-    applyInvestigationViewport();
+    const rect = board.getBoundingClientRect();
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? board.clientHeight : 1);
+    setInvestigationZoom(
+      state.investigationZoom * Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.0018)),
+      { x: event.clientX - rect.left, y: event.clientY - rect.top },
+    );
   }, { passive: false });
 
   board.addEventListener("pointerdown", (event) => {
     if (state.viewMode !== "investigation") return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (event.target instanceof Element && event.target.closest(".investigation-node, .investigation-controls, button, input, textarea, select, a")) return;
+    if (event.target instanceof Element && event.target.closest(".investigation-node, .investigation-inspector, .investigation-controls, .flow-work-group-resize, button, input, textarea, select, a")) return;
     event.preventDefault();
     board.setPointerCapture(event.pointerId);
     state.investigationPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -4165,8 +4258,13 @@ function resetInvestigationHistory() {
 
 function renderInvestigationControls() {
   if (!el["investigation-undo"]) return;
-  el["investigation-undo"].disabled = state.investigationHistoryBusy || state.investigationUndo.length === 0;
-  el["investigation-redo"].disabled = state.investigationHistoryBusy || state.investigationRedo.length === 0;
+  el["investigation-board"].classList.toggle("layout-editing", state.flowEditMode);
+  el["investigation-edit-mode"].classList.toggle("active", state.flowEditMode);
+  el["investigation-edit-mode"].setAttribute("aria-pressed", String(state.flowEditMode));
+  el["investigation-edit-mode"].textContent = state.flowEditMode ? "Done editing" : "Edit layout";
+  el["investigation-edit-mode"].disabled = state.investigationHistoryBusy;
+  el["investigation-undo"].disabled = !state.flowEditMode || state.investigationHistoryBusy || state.investigationUndo.length === 0;
+  el["investigation-redo"].disabled = !state.flowEditMode || state.investigationHistoryBusy || state.investigationRedo.length === 0;
   el["investigation-zoom-out"].disabled = state.investigationZoom <= 0.35;
   el["investigation-zoom-in"].disabled = state.investigationZoom >= 2.5;
   el["investigation-zoom-reset"].textContent = `${Math.round(state.investigationZoom * 100)}%`;

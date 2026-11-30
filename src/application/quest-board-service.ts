@@ -25,6 +25,7 @@ import type {
 } from "../core/domain.js";
 import { defaultTaskGoal, defaultTaskNext, defaultTaskNow } from "../core/domain.js";
 import { normalizeCodeMapExcludedPaths } from "./code-map-path-scope.js";
+import { flowLayoutDigest, type FlowLayoutChange } from "./flow-visual-layout.js";
 import {
   ClaimConflictError,
   ClaimGenerationConflictError,
@@ -1427,6 +1428,88 @@ export class QuestBoardService {
       };
       return this.repository.upsertBoardPosition(position);
     });
+  }
+
+  /** One idempotent transaction for browser-free Flow layout changes.
+   *  This never edits canonical Task/Investigation Node content or relations.
+   */
+  applyFlowLayout(
+    projectId: string, changes: FlowLayoutChange[], actor: ActorRef,
+    options: MutationOptions = {}, expectedLayoutDigest?: string,
+  ): { applied: number; layoutDigest: string } {
+    if (!Array.isArray(changes) || changes.length < 1 || changes.length > 100) {
+      throw new TypeError("Flow layout requires 1 to 100 changes");
+    }
+    if (expectedLayoutDigest !== undefined && !/^[0-9a-f]{64}$/.test(expectedLayoutDigest)) {
+      throw new TypeError("expectedLayoutDigest must be a SHA-256 digest");
+    }
+    return this.runMutation("flow.layout.apply", actor, options,
+      { projectId, changes, expectedLayoutDigest }, undefined, () => {
+        const snapshot = this.getInvestigationGraph(projectId);
+        if (expectedLayoutDigest && flowLayoutDigest(snapshot) !== expectedLayoutDigest) {
+          throw new TypeError("Flow layout changed since preview; reload the visual layout before applying");
+        }
+        const seen = new Set<string>();
+        // Validate the complete batch before touching any row.
+        const operations = changes.map(change => {
+          const entityType = change.entityType;
+          const entityId = change.entityId;
+          if (typeof entityId !== "string" || !entityId.trim()) throw new TypeError("entityId is required");
+          if (!["task", "artifact", "investigation_node", "flow_work_group"].includes(entityType)) {
+            throw new TypeError("Unknown Flow layout entity type");
+          }
+          const key = entityType + ":" + entityId;
+          if (seen.has(key)) throw new TypeError("Duplicate Flow layout entity: " + key);
+          seen.add(key);
+          const x = requireFiniteCoordinate(change.x, "x");
+          const y = requireFiniteCoordinate(change.y, "y");
+          if (x < 0 || y < 0 || x > 20000 || y > 20000) {
+            throw new TypeError("Flow layout coordinates must be within 0..20000");
+          }
+          if (entityType === "flow_work_group") {
+            const group = this.getFlowWorkGroup(entityId);
+            if (group.projectId !== projectId) throw new TypeError("Flow group belongs to another project");
+            if (change.expectedRevision !== undefined && change.expectedRevision !== group.revision) {
+              throw new EntityRevisionConflictError("FlowWorkGroup", entityId, change.expectedRevision, group.revision);
+            }
+            const width = change.width === undefined ? group.width
+              : requireFlowWorkGroupDimension(change.width, "width", 220);
+            const height = change.height === undefined ? group.height
+              : requireFlowWorkGroupDimension(change.height, "height", 140);
+            if (width > 20000 || height > 20000) throw new TypeError("Flow group size exceeds 20000");
+            return { type: "group" as const, group, x, y, width, height };
+          }
+          if (change.width !== undefined || change.height !== undefined ||
+              change.expectedRevision !== undefined) {
+            throw new TypeError("Card layout changes only accept x/y; card size is browser-derived");
+          }
+          const owned = this.resolveBoardEntityProject(entityType as BoardEntityType, entityId);
+          if (owned !== projectId) throw new TypeError("Flow card belongs to another project");
+          return { type: "card" as const, entityType: entityType as BoardEntityType, entityId, x, y };
+        });
+        let applied = 0;
+        const now = this.now();
+        for (const op of operations) {
+          if (op.type === "group") {
+            if (op.group.x === op.x && op.group.y === op.y &&
+                op.group.width === op.width && op.group.height === op.height) continue;
+            this.repository.updateFlowWorkGroup({
+              ...op.group, x: op.x, y: op.y, width: op.width, height: op.height,
+              updatedAt: now, revision: op.group.revision + 1,
+            }, op.group.revision);
+          } else {
+            const previous = snapshot.positions.find(p =>
+              p.entityType === op.entityType && p.entityId === op.entityId);
+            if (previous && previous.x === op.x && previous.y === op.y) continue;
+            this.repository.upsertBoardPosition({
+              projectId, entityType: op.entityType, entityId: op.entityId,
+              x: op.x, y: op.y, updatedBy: actor.id, updatedAt: now,
+            });
+          }
+          applied++;
+        }
+        return { applied, layoutDigest: flowLayoutDigest(this.getInvestigationGraph(projectId)) };
+      });
   }
 
   private resolveNextTaskId(task: Task): string | undefined {

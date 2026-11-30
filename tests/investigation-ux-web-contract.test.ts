@@ -46,3 +46,18 @@ test("Investigation inspector stays lightweight on desktop and becomes a bottom 
   assert.match(css, /\.investigation-item-title \{[^}]*font-size: 11px/);
   assert.match(css, /\.investigation-item-description \{[^}]*font-size: 10px/);
 });
+
+test("Flow layout changes require an explicit edit mode while wheel zoom and inspector scrolling are independent", () => {
+  assert.match(html, /id="investigation-edit-mode"[^>]*aria-pressed="false"/);
+  assert.match(app, /flowEditMode: false/);
+  assert.match(app, /if \(!state\.flowEditMode \|\| event\.button !== 0 \|\| state\.investigationHistoryBusy\) return/);
+  assert.match(app, /if \(!state\.flowEditMode \|\| state\.investigationHistoryBusy \|\| event\.button !== 0\) return/);
+  assert.match(app, /function attachFlowWorkGroupResize\(/);
+  assert.match(app, /body: \{ \.\.\.size, expectedRevision: group\.revision \}/);
+  assert.match(app, /items\.slice\(0, 4\)/);
+  assert.doesNotMatch(app, /if \(item\.description\) wrapper\.append\(node\("p", "investigation-item-description"/);
+  assert.match(app, /event\.target\.closest\("#investigation-inspector, #investigation-controls"\)/);
+  assert.match(app, /state\.investigationZoom \* Math\.exp\(-delta/);
+  assert.match(css, /\.investigation-inspector-body \{[^}]*overflow-y: auto;[^}]*touch-action: pan-y/);
+  assert.match(css, /\.investigation-inspector-item-description \{[^}]*white-space: pre-wrap/);
+});
