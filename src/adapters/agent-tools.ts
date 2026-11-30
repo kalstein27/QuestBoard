@@ -54,6 +54,7 @@ import {
 } from "../application/code-map-provider-registry.js";
 import { recommendCodeMapNextAction } from "../application/code-map-next-action.js";
 import { flowLayoutScene, planFlowArrangement, type FlowLayoutChange } from "../application/flow-visual-layout.js";
+import { captureFlowView } from "./mcp/flow-capture.js";
 import { AGENT_FOCUS_SURFACES, AGENT_NAVIGATION_INTENTS, type AgentFocusService } from "../application/agent-focus.js";
 import {
   CODE_MAP_HIERARCHY_DIRECTIONS,
@@ -605,6 +606,19 @@ export const QUESTBOARD_AGENT_TOOLS = [
         offset: { type: "integer", minimum: 0 },
         connectionLimit: { type: "integer", minimum: 1, maximum: 100 },
         connectionOffset: { type: "integer", minimum: 0 },
+      },
+      required: ["projectId"],
+    },
+  },
+  {
+    name: "questboard_capture_flow_view",
+    description: "Capture the actual QuestBoard Flow browser viewport as PNG and report DOM-measured card and group geometry in unscaled CSS pixels. Read-only, requires local Chrome and a running QuestBoard daemon. Unlike estimated browser-free layout dimensions, measurements are exact for the rendered viewport.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        viewportWidth: { type: "integer", minimum: 400, maximum: 1920 },
+        viewportHeight: { type: "integer", minimum: 320, maximum: 1200 },
       },
       required: ["projectId"],
     },
@@ -1618,6 +1632,14 @@ export function executeQuestBoardAgentTool(
         bounds: scene.bounds, overlapCount: scene.overlaps.length, overlaps: scene.overlaps.slice(0, 30),
         ...elements, connectionPage: connections.page, connections: connections.connections,
       };
+    }
+    case "questboard_capture_flow_view": {
+      const projectId = requireString(args, "projectId");
+      service.getProject(projectId);
+      return captureFlowView(projectId, {
+        ...(args.viewportWidth === undefined ? {} : { viewportWidth: requirePositiveInteger(args, "viewportWidth") }),
+        ...(args.viewportHeight === undefined ? {} : { viewportHeight: requirePositiveInteger(args, "viewportHeight") }),
+      });
     }
     case "questboard_arrange_flow_visual_layout": {
       const projectId = requireString(args, "projectId");

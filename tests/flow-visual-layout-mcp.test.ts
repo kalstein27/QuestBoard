@@ -9,7 +9,7 @@ import {
 } from "../src/index.js";
 import type { ActorRef } from "../src/index.js";
 import type { FlowLayoutChange, FlowLayoutElement } from "../src/application/flow-visual-layout.js";
-import { flowLayoutScene } from "../src/application/flow-visual-layout.js";
+import { detectFlowLayoutOverlaps, flowLayoutScene } from "../src/application/flow-visual-layout.js";
 
 const actor: ActorRef = { id: "agent:layout", provider: "test-agent" };
 type VisualRead = {
@@ -43,6 +43,155 @@ test("MCP estimated card height ignores descriptions hidden from Flow cards", ()
     const describedCard = withDescription.elements.find(e => e.entityId === f.capture.id);
     assert.equal(describedCard?.height, originalCard?.height);
     assert.equal(describedCard?.descriptionPreview, "Details visible only in the inspector");
+  } finally { f.repo.close(); }
+});
+
+test("Flow overlap count distinguishes sibling groups, membership and parent boundaries", () => {
+  const f = fixture();
+  try {
+    const adjacent = f.service.createFlowWorkGroup({
+      projectId: f.project.id, title: "Overlapping sibling", x: 350, y: 50,
+      width: 260, height: 240,
+    }, actor);
+    const child = f.service.createFlowWorkGroup({
+      projectId: f.project.id, title: "Child outside parent",
+      parentGroupId: f.group.id, x: 60, y: 170, width: 240, height: 160,
+    }, actor);
+    f.service.updateFlowWorkGroup(f.group.id, { height: 180 }, actor);
+    const scene = flowLayoutScene(f.project.id, f.service.getInvestigationGraph(f.project.id));
+    assert.ok(scene.overlaps.some(c => c.kind === "group_group" &&
+      [c.firstId, c.secondId].includes(adjacent.id)));
+    assert.ok(scene.overlaps.some(c => c.kind === "group_outside_parent" &&
+      c.firstId === child.id && c.secondId === f.group.id));
+    assert.ok(scene.overlaps.some(c => c.kind === "card_outside_group" &&
+      c.secondId === f.group.id));
+    assert.equal(scene.overlaps.some(c => c.kind === "group_group" &&
+      [c.firstId, c.secondId].includes(child.id) &&
+      [c.firstId, c.secondId].includes(f.group.id)), false,
+      "normal ancestor containment is not a collision");
+  } finally { f.repo.close(); }
+});
+
+test("MCP-created root and child groups use vacant coordinates, preserving explicit positions", () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Auto place groups" }, actor);
+    const first = service.createFlowWorkGroup({ projectId: project.id, title: "First" }, actor);
+    const second = service.createFlowWorkGroup({ projectId: project.id, title: "Second" }, actor);
+    const third = service.createFlowWorkGroup({ projectId: project.id, title: "Third" }, actor);
+    const overlap = (a: typeof first, b: typeof first) =>
+      a.x < b.x + b.width && a.x + a.width > b.x &&
+      a.y < b.y + b.height && a.y + a.height > b.y;
+    assert.equal(overlap(first, second), false);
+    assert.equal(overlap(first, third), false);
+    assert.equal(overlap(second, third), false);
+    const nested = service.createFlowWorkGroup({
+      projectId: project.id, title: "Nested 1", parentGroupId: first.id,
+    }, actor);
+    const nestedTwo = service.createFlowWorkGroup({
+      projectId: project.id, title: "Nested 2", parentGroupId: first.id,
+    }, actor);
+    const expandedParent = service.getFlowWorkGroup(first.id);
+    assert.equal(overlap(nested, nestedTwo), false);
+    assert.ok(nested.x >= expandedParent.x && nested.y >= expandedParent.y);
+    assert.ok(nestedTwo.x + nestedTwo.width <= expandedParent.x + expandedParent.width);
+    assert.ok(nestedTwo.y + nestedTwo.height <= expandedParent.y + expandedParent.height);
+    const explicit = service.createFlowWorkGroup({
+      projectId: project.id, title: "Manual", x: 777, y: 888,
+    }, actor);
+    assert.equal(explicit.x, 777);
+    assert.equal(explicit.y, 888);
+  } finally { repo.close(); }
+});
+
+test("scoped Flow arrangement expands ancestors and moves sibling groups with their cards", () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Nested arrangement" }, actor);
+    const parent = service.createFlowWorkGroup({
+      projectId: project.id, title: "Parent", x: 20, y: 30, width: 760, height: 480,
+    }, actor);
+    const child = service.createFlowWorkGroup({
+      projectId: project.id, title: "Target", parentGroupId: parent.id,
+      x: 60, y: 130, width: 380, height: 200,
+    }, actor);
+    const sibling = service.createFlowWorkGroup({
+      projectId: project.id, title: "Sibling", parentGroupId: parent.id,
+      x: 460, y: 130, width: 380, height: 220,
+    }, actor);
+    const neighbor = service.createFlowWorkGroup({
+      projectId: project.id, title: "Next root", x: 820, y: 30, width: 440, height: 480,
+    }, actor);
+    const capture = service.createInvestigationNode({ projectId: project.id, title: "Capture" }, actor);
+    const encode = service.createInvestigationNode({ projectId: project.id, title: "Encode" }, actor);
+    const other = service.createInvestigationNode({ projectId: project.id, title: "Sibling card" }, actor);
+    for (const node of [capture, encode]) service.setFlowWorkGroupMembership({
+      groupId: child.id, entityType: "investigation_node", entityId: node.id,
+    }, actor);
+    service.setFlowWorkGroupMembership({
+      groupId: sibling.id, entityType: "investigation_node", entityId: other.id,
+    }, actor);
+    for (const [node, x] of [[capture, 80], [encode, 90], [other, 490]] as const) {
+      service.setBoardPosition(project.id, { entityType: "investigation_node",
+        entityId: node.id, x, y: 220 }, actor);
+    }
+    const item = service.createInvestigationItem({ nodeId: capture.id, title: "next" }, actor);
+    service.createInvestigationItemLink({ fromItemId: item.id, toNodeId: encode.id }, actor);
+    const initial = flowLayoutScene(project.id, service.getInvestigationGraph(project.id));
+    const plan = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow", groupId: child.id, resizeGroup: true,
+    }) as Plan;
+    const changed = new Map(plan.changes.map(c => [c.entityId, c]));
+    assert.ok(changed.has(child.id), "target group expands");
+    assert.ok(changed.has(sibling.id), "sibling group is pushed away");
+    assert.ok(changed.has(parent.id), "parent grows to contain children");
+    assert.ok(changed.has(neighbor.id), "neighboring root group is pushed away");
+    assert.ok(changed.has(other.id), "moving a sibling moves its card");
+    const projected = initial.elements.map(element => {
+      const change = changed.get(element.entityId);
+      return change ? { ...element, ...change } : element;
+    });
+    const introduced = detectFlowLayoutOverlaps(projected).filter(c =>
+      ["group_group", "group_outside_parent"].includes(c.kind));
+    assert.deepEqual(introduced, [], "final group hierarchy must not collide");
+    assert.equal(service.getFlowWorkGroup(child.id).revision, 1, "preview does not mutate");
+  } finally { repo.close(); }
+});
+
+test("global Flow arrangement packs multiple groups as units without losing nested membership", () => {
+  const f = fixture();
+  try {
+    const neighbor = f.service.createFlowWorkGroup({
+      projectId: f.project.id, title: "Neighbor", x: 120, y: 90, width: 400, height: 300,
+    }, actor);
+    const nested = f.service.createFlowWorkGroup({
+      projectId: f.project.id, title: "Nested", parentGroupId: f.group.id,
+      x: 50, y: 70, width: 230, height: 140,
+    }, actor);
+    f.service.setFlowWorkGroupMembership({
+      groupId: neighbor.id, entityType: "investigation_node", entityId: f.receiver.id,
+    }, actor);
+    f.service.setBoardPosition(f.project.id, {
+      entityType: "investigation_node", entityId: f.receiver.id, x: 155, y: 180,
+    }, actor);
+    const scene = flowLayoutScene(f.project.id, f.service.getInvestigationGraph(f.project.id));
+    const plan = run(f.service, "questboard_arrange_flow_visual_layout", {
+      projectId: f.project.id, mode: "grid", resizeGroup: true,
+    }) as Plan;
+    const changed = new Map(plan.changes.map(c => [c.entityId, c]));
+    assert.ok(changed.has(f.capture.id) && changed.has(f.encode.id));
+    assert.ok(changed.has(f.receiver.id), "group content is included in global arrangement");
+    assert.ok(changed.has(f.group.id) && changed.has(neighbor.id), "both groups are arranged");
+    assert.ok(changed.has(nested.id), "nested group is included");
+    const projected = scene.elements.map(element => ({
+      ...element, ...(changed.get(element.entityId) ?? {}),
+    }));
+    assert.deepEqual(detectFlowLayoutOverlaps(projected).filter(c =>
+      c.kind !== "card_card"), [], "planned global group layout has no group collisions");
+    assert.equal(f.service.getFlowWorkGroup(f.group.id).revision, 2,
+      "creating a nested group may expand its parent, but preview does not write again");
   } finally { f.repo.close(); }
 });
 

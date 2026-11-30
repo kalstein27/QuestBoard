@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { createQuestBoardHttpServer } from "../dist/src/server/http-api.js";
 import { QuestBoardService } from "../dist/src/application/quest-board-service.js";
 import { SqliteQuestBoardRepository } from "../dist/src/storage/sqlite/sqlite-quest-board-repository.js";
+import { createQuestBoardMcpHandler } from "../dist/src/adapters/mcp/mcp-server.js";
+import { flowLayoutScene } from "../dist/src/application/flow-visual-layout.js";
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 class CDP {
@@ -145,6 +147,15 @@ try {
     "itemLineHeight:parseFloat(getComputedStyle(title).lineHeight),"+
     "groupButtonHit:document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===b};})()");
   assert.ok(result.richHeight>result.smallHeight+60,"rich card did not grow with its content");
+  assert.equal(result.richWidth,330,"Flow card width must match the MCP layout width");
+  assert.equal(result.smallWidth,330,"short Flow card width must match the MCP layout width");
+  const initialScene=flowLayoutScene(project.id,service.getInvestigationGraph(project.id));
+  const richEstimate=initialScene.elements.find(e=>e.entityId===rich.id);
+  const smallEstimate=initialScene.elements.find(e=>e.entityId===compact.id);
+  assert.ok(richEstimate.height>=result.richHeight,
+    "browser-free estimated card footprint must not be smaller than rendered content");
+  assert.ok(smallEstimate.height>=result.smallHeight,
+    "short card estimated footprint must not be smaller than rendered content");
   assert.ok(result.richWidth<=330 && result.smallWidth>=270,"card width was not bounded");
   assert.equal(result.descriptionInCard,false);
   assert.equal(result.nodeDescriptionInCard,false);
@@ -294,8 +305,30 @@ try {
   assert.equal(touch.visibility,"visible");
   assert.equal(touch.pointerEvents,"auto");
   assert.equal(touch.opacity,"1");
+  const oldCapturePort=process.env.QUESTBOARD_PORT;
+  process.env.QUESTBOARD_PORT=String(server.address().port);
+  let capture;
+  try{
+    const handler=createQuestBoardMcpHandler(service,"flow-capture-e2e");
+    const rpc=await handler.handle({jsonrpc:"2.0",id:77,method:"tools/call",
+      params:{name:"questboard_capture_flow_view",arguments:{
+        projectId:project.id,viewportWidth:1100,viewportHeight:700}}});
+    assert.equal(rpc.result.isError,undefined,"Flow MCP capture must succeed");
+    assert.equal(rpc.result.content[0].type,"image");
+    assert.equal(rpc.result.content[0].mimeType,"image/png");
+    assert.equal(Buffer.from(rpc.result.content[0].data,"base64").subarray(0,8).toString("hex"),"89504e470d0a1a0a");
+    capture=rpc.result.structuredContent;
+    assert.equal(capture.geometry.source,"browser_dom");
+    assert.equal(capture.cards.length,2);
+    assert.equal(capture.groups.length,1);
+    assert.equal(capture.cards.find(c=>c.entityId===rich.id).width,330);
+  }finally{
+    if(oldCapturePort===undefined)delete process.env.QUESTBOARD_PORT;
+    else process.env.QUESTBOARD_PORT=oldCapturePort;
+  }
   console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",initialFlowVisibleMs,firstVisibleWhileCodeMapLoading,refreshVisible,spinnerModes,result,locked,moved,
     resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
+    capture:{source:capture.geometry.source,cards:capture.cards.length,groups:capture.groups.length},
     afterWheel,readability,scrolled,touch,disposableFixture:true},null,2));
 } finally {
   if(ws)try{ws.close()}catch{}

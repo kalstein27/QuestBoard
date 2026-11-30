@@ -14,6 +14,7 @@ const LONG_RUNNING_REQUEST_TIMEOUT_MS = 120_000;
 const DAEMON_CLIENT_HEADER = "x-questboard-daemon-client";
 const LONG_RUNNING_AGENT_TOOLS = new Set([
   "questboard_refresh_code_map",
+  "questboard_capture_flow_view",
 ]);
 // A cold isolated snapshot load may exceed the ordinary 5s RPC deadline.
 // Keep that budget for unrelated work; only graph-heavy reads get headroom.
@@ -141,6 +142,21 @@ export class QuestBoardDaemonClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Re-fetch only the daemon catalog fingerprint, not all tool definitions. */
+  async getMcpToolCatalogRevision(): Promise<string> {
+    const response = await this.fetchImpl(`${this.baseUrl}/_questboard/mcp-tools-revision`, {
+      headers: { [DAEMON_CLIENT_HEADER]: "1" },
+      signal: AbortSignal.timeout(Math.max(1_000, Math.min(5_000,
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS))),
+    });
+    if (!response.ok) throw new Error(`QuestBoard MCP catalog unavailable (HTTP ${response.status})`);
+    const payload = await response.json() as { revision?: unknown };
+    if (typeof payload.revision !== "string" || !/^[0-9a-f]{64}$/.test(payload.revision)) {
+      throw new Error("QuestBoard MCP catalog revision is invalid");
+    }
+    return payload.revision;
   }
 
   private requestTimeoutMs(toolName: string | undefined): number {

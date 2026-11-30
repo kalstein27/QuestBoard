@@ -25,7 +25,7 @@ import type {
 } from "../core/domain.js";
 import { defaultTaskGoal, defaultTaskNext, defaultTaskNow } from "../core/domain.js";
 import { normalizeCodeMapExcludedPaths } from "./code-map-path-scope.js";
-import { flowLayoutDigest, type FlowLayoutChange } from "./flow-visual-layout.js";
+import { findVacantFlowGroupPosition, flowLayoutDigest, flowLayoutScene, type FlowLayoutChange } from "./flow-visual-layout.js";
 import {
   ClaimConflictError,
   ClaimGenerationConflictError,
@@ -919,16 +919,30 @@ export class QuestBoardService {
       this.getProject(input.projectId);
       if (input.parentGroupId) this.assertFlowWorkGroupParent(input.projectId, undefined, input.parentGroupId);
       if (input.linkedTaskId) this.assertTaskBelongsToProject(input.linkedTaskId, input.projectId);
+      const parent = input.parentGroupId ? this.getFlowWorkGroup(input.parentGroupId) : undefined;
+      const width = requireFlowWorkGroupDimension(input.width ?? Math.min(760,
+        parent ? Math.max(220, parent.width - 40) : 760), "width", 220);
+      const height = requireFlowWorkGroupDimension(input.height ?? Math.min(460,
+        parent ? Math.max(140, parent.height - 100) : 460), "height", 140);
+      const scene = input.x === undefined || input.y === undefined
+        ? flowLayoutScene(input.projectId, this.getInvestigationGraph(input.projectId))
+        : null;
+      const vacant = scene
+        ? findVacantFlowGroupPosition(this.repository.listFlowWorkGroups(input.projectId),
+            width, height, input.parentGroupId,
+            scene.elements.filter(e => e.entityType !== "flow_work_group" &&
+              (parent ? e.groupId === parent.id : !e.groupId)))
+        : null;
       const timestamp = this.now();
       const group: FlowWorkGroup = {
         id: this.newId(),
         projectId: input.projectId,
         title: requiredText(input.title, "Flow work group title"),
         goal: input.goal?.trim() ?? "",
-        x: requireFiniteCoordinate(input.x ?? 60, "x"),
-        y: requireFiniteCoordinate(input.y ?? 70, "y"),
-        width: requireFlowWorkGroupDimension(input.width ?? 760, "width", 220),
-        height: requireFlowWorkGroupDimension(input.height ?? 460, "height", 140),
+        x: requireFiniteCoordinate(input.x ?? vacant?.x ?? 60, "x"),
+        y: requireFiniteCoordinate(input.y ?? vacant?.y ?? 70, "y"),
+        width,
+        height,
         collapsed: input.collapsed ?? false,
         createdBy: actor.id,
         createdAt: timestamp,
@@ -937,6 +951,16 @@ export class QuestBoardService {
         ...(input.parentGroupId ? { parentGroupId: input.parentGroupId } : {}),
         ...(input.linkedTaskId ? { linkedTaskId: input.linkedTaskId } : {}),
       };
+      if (parent && (group.x + width + 20 > parent.x + parent.width ||
+          group.y + height + 20 > parent.y + parent.height)) {
+        const expanded = {
+          ...parent,
+          width: Math.max(parent.width, group.x + width + 20 - parent.x),
+          height: Math.max(parent.height, group.y + height + 20 - parent.y),
+          revision: parent.revision + 1, updatedAt: timestamp,
+        };
+        this.repository.updateFlowWorkGroup(expanded, parent.revision);
+      }
       return this.repository.createFlowWorkGroup(group);
     });
   }

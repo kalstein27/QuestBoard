@@ -1002,7 +1002,7 @@ main { min-height: 0; overflow: hidden; }
 }
 
 .investigation-graph-node {
-  width: max-content; min-width: 270px; max-width: 330px; min-height: 0; height: auto;
+  width: 330px; min-width: 330px; max-width: 330px; min-height: 0; height: auto;
 }
 .investigation-graph-node > .investigation-node-head { padding: 10px; }
 .investigation-graph-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }

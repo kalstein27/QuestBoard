@@ -9,6 +9,10 @@ import {
 } from "../agent-tools.js";
 
 const SUPPORTED_PROTOCOL_VERSION = "2025-06-18";
+/** Fingerprint the exact catalog served by tools/list, including argument schemas. */
+export const MCP_TOOL_CATALOG_REVISION = createHash("sha256")
+  .update(JSON.stringify(QUESTBOARD_AGENT_TOOLS))
+  .digest("hex");
 const MUTATING_TOOLS = new Set([
   "questboard_create_project",
   "questboard_checkpoint_task",
@@ -244,6 +248,15 @@ function rpcError(id: string | number | null, code: number, message: string, dat
 }
 
 function toolResult(value: unknown, name: string): Record<string, unknown> {
+  if (name === "questboard_capture_flow_view" && value && typeof value === "object" &&
+      "kind" in value && value.kind === "flow_png_capture" &&
+      "imageBase64" in value && typeof value.imageBase64 === "string") {
+    const { imageBase64, ...measurements } = value as { imageBase64: string; [key: string]: unknown };
+    return {
+      content: [{ type: "image", mimeType: "image/png", data: imageBase64 }],
+      structuredContent: measurements,
+    };
+  }
   const text = JSON.stringify(value);
   // The full graph is a legacy Web/HTTP surface. Keep small MCP graphs
   // compatible, but direct large agent reads to bounded discovery tools.

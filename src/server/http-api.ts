@@ -58,7 +58,7 @@ import {
   type CodeMapInvestigationSyncService,
 } from "../application/code-map-investigation-sync.js";
 import { describeQuestBoardError, executeQuestBoardAgentTool } from "../adapters/agent-tools.js";
-import { createQuestBoardMcpHandler } from "../adapters/mcp/mcp-server.js";
+import { createQuestBoardMcpHandler, MCP_TOOL_CATALOG_REVISION } from "../adapters/mcp/mcp-server.js";
 import type { QuestBoardDaemonIdentity } from "./daemon-identity.js";
 import type { QuestBoardCodeMapAvailability } from "./code-map-config.js";
 
@@ -122,6 +122,13 @@ async function handleRequest(
       status: "ok",
       ...(includeDaemonIdentity && options.daemonIdentity ? { daemon: options.daemonIdentity } : {}),
     });
+    return;
+  }
+
+  // Private, bounded read for already-connected MCP stdio proxies.
+  if (method === "GET" && pathname === "/_questboard/mcp-tools-revision") {
+    requireDaemonClient(request);
+    sendJson(response, 200, { revision: MCP_TOOL_CATALOG_REVISION });
     return;
   }
 
