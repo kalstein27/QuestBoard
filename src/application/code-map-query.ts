@@ -80,8 +80,11 @@ export interface CodeMapQueryInput {
   offset?: number;
   /** Return short relations, neighborhood or call_trace facts. */
   compact?: boolean;
-  /** call_trace only: separate, non-executed dispatch navigation candidates. */
+  /** call_trace and relations callers/callees: separate possible-dispatch paths. */
   includeImplementations?: boolean;
+  /** Independent continuation for the possible-dispatch path page, not raw calls. */
+  dispatchOffset?: number;
+  expectedDispatchSetId?: string;
   /** call_trace only: opt into a complete reachable-edge count and paged traversal. */
   includeTotalCount?: boolean;
   /** Relations/call_trace continuation pin including filters and mutable manual edge membership. */
@@ -172,6 +175,28 @@ interface DispatchNavigation {
   truncated: boolean;
 }
 
+type DispatchStep =
+  | { kind: "call"; relation: CompactCodeRelation }
+  | { kind: "possible_dispatch"; from: string; to: string; relationshipIds: readonly string[];
+      receiverContexts?: readonly string[]; receiverContextsTruncated?: boolean };
+
+interface DispatchTrace {
+  interpretation: "possible_dispatch_not_confirmed_calls";
+  dispatchSetId: string;
+  offset: number;
+  returnedCount: number;
+  hasMore: boolean;
+  nextOffset?: number;
+  paths: readonly {
+    direction: "incoming" | "outgoing";
+    callDepth: number;
+    relatedNode: CompactCodeNode;
+    steps: readonly DispatchStep[];
+  }[];
+  reasons: readonly ("hierarchy_depth_cap" | "work_cap" | "offset_cap")[];
+  truncated: boolean;
+}
+
 export interface CodeMapHierarchyEntry {
   node: CodeNode;
   depth: number;
@@ -214,6 +239,7 @@ export type CodeMapQueryResult =
     })
   | (CodeMapQueryEnvelope & {
       operation: "relations";
+      dispatchTrace?: DispatchTrace;
       node?: CodeNode;
       seedNodeId: string;
       direction: CodeMapQueryDirection;
@@ -245,6 +271,7 @@ export type CodeMapQueryResult =
       depth: number;
       projectLocalOnly: true;
       dispatchNavigation?: DispatchNavigation;
+      dispatchTrace?: DispatchTrace;
       nodes: readonly CodeNode[];
       relations: readonly CodeRelation[];
       externalFilteredNodeCount: number;
@@ -547,83 +574,112 @@ function compactGraphFacts(nodes: readonly CodeNode[], relations: readonly CodeR
   };
 }
 
-/** Expand only explicit method-level hierarchy facts, never same-name or class-level guesses. */
-function dispatchNavigation(
-  graph: CodeGraphSnapshot, nodeById: ReadonlyMap<string, CodeNode>,
-  anchors: readonly CodeNode[], direction: CodeMapQueryDirection, limit: number,
-): DispatchNavigation {
-  if (!anchors.some(node => node.kind === "method" && isProjectLocalTraceNode(node))) {
-    return { interpretation: "possible_dispatch_not_confirmed_calls", candidates: [], truncated: false };
-  }
+type DispatchCandidate = DispatchNavigation["candidates"][number];
+type DispatchDirection = "incoming" | "outgoing";
+type DispatchMode = DispatchCandidate["direction"];
+
+function usableDispatchFact(relation: CodeRelation): boolean {
+  return !relation.id.startsWith("manual:") && relation.confidence > 0
+    && (!relation.provenance?.length || relation.provenance.some(p =>
+      p.providerId !== "manual" && p.freshness !== "stale"));
+}
+
+function appendDispatchEdge(map: Map<string, CodeRelation[]>, id: string, relation: CodeRelation) {
+  const list = map.get(id);
+  if (list) list.push(relation);
+  else map.set(id, [relation]);
+}
+
+function dispatchNode(node: CodeNode): CompactCodeNode {
+  return { id: node.id, name: node.name, kind: node.kind, path: node.location!.path,
+    ...compactQuality(node),
+    ...(node.location!.startLine === undefined ? {} : { line: node.location!.startLine }) };
+}
+
+function dispatchCall(relation: CodeRelation): CompactCodeRelation {
+  return { id: relation.id, kind: relation.kind, from: relation.from, to: relation.to,
+    confidence: relation.confidence, ...compactQuality(relation), ...compactEvidence(relation) };
+}
+
+/** Shared method-level navigation; contextual bindings never become transitive overrides. */
+function dispatchHierarchy(graph: CodeGraphSnapshot, nodeById: ReadonlyMap<string, CodeNode>, direction: CodeMapQueryDirection) {
   const implementations = new Map<string, CodeRelation[]>();
   const declarations = new Map<string, CodeRelation[]>();
-  const append = (map: Map<string, CodeRelation[]>, id: string, relation: CodeRelation) => {
-    const list = map.get(id);
-    if (list) list.push(relation);
-    else map.set(id, [relation]);
-  };
   const localMethod = (id: string) => {
     const node = nodeById.get(id);
     return node?.kind === "method" && isProjectLocalTraceNode(node);
   };
-  const usable = (relation: CodeRelation) => !relation.id.startsWith("manual:") && relation.confidence > 0
-    && (!relation.provenance?.length || relation.provenance.some(p =>
-      p.providerId !== "manual" && p.freshness !== "stale"));
   for (const relation of graph.relations) {
     if ((relation.kind === "implements" || relation.kind === "overrides")
-      && usable(relation) && localMethod(relation.from) && localMethod(relation.to)) {
-      if (direction !== "incoming") append(implementations, relation.to, relation);
-      if (direction !== "outgoing") append(declarations, relation.from, relation);
+      && usableDispatchFact(relation) && localMethod(relation.from) && localMethod(relation.to)) {
+      if (direction !== "incoming") appendDispatchEdge(implementations, relation.to, relation);
+      if (direction !== "outgoing") appendDispatchEdge(declarations, relation.from, relation);
     }
   }
-  const candidates: Array<DispatchNavigation["candidates"][number]> = [];
+  const sorted = new Set<CodeRelation[]>();
+  function* candidates(anchorId: string, mode: DispatchMode, onDepthCap: () => void,
+    allowVisit: () => boolean = () => true): Generator<DispatchCandidate> {
+    if (!localMethod(anchorId)) return;
+    const down = mode === "implementation";
+    const adjacency = down ? implementations : declarations;
+    const visited = new Set([anchorId]);
+    const queue: Array<{ id: string; relationshipIds: string[] }> = [{ id: anchorId, relationshipIds: [] }];
+    for (let cursor = 0; cursor < queue.length; cursor++) {
+      const current = queue[cursor]!;
+      const edges = adjacency.get(current.id) ?? [];
+      if (edges.length && !sorted.has(edges)) {
+        edges.sort(relationSort);
+        sorted.add(edges);
+      }
+      for (const edge of edges) {
+        if (!allowVisit()) return;
+        const id = down ? edge.from : edge.to;
+        if (visited.has(id)) continue;
+        const direct = edge.evidence?.some(e =>
+          e.label?.split(" | ").includes(PHP_AST_DIRECT_IMPLEMENTATION_EVIDENCE));
+        const contextualEvidence = direct ? [] : edge.evidence?.filter(e =>
+          e.label?.split(" | ").includes(PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE)) ?? [];
+        if (contextualEvidence.length && current.relationshipIds.length) continue;
+        const contexts = [...new Set(contextualEvidence.flatMap(e => e.receiverClass ? [e.receiverClass] : []))].sort();
+        if (contextualEvidence.length && !contexts.length) continue;
+        if (current.relationshipIds.length >= CODE_MAP_QUERY_MAX_DEPTH) {
+          onDepthCap();
+          continue;
+        }
+        visited.add(id);
+        const relationshipIds = [...current.relationshipIds, edge.id];
+        yield {
+          anchorNodeId: anchorId, relatedNode: dispatchNode(nodeById.get(id)!),
+          direction: mode, relationshipIds,
+          ...(contexts.length ? { receiverContexts: contexts.slice(0, 8), receiverContextsTruncated: contexts.length > 8 } : {}),
+          relatedCalls: [], relatedCallsTruncated: false,
+        };
+        if (!contextualEvidence.length) queue.push({ id, relationshipIds });
+      }
+    }
+  }
+  return { candidates, hasEdges: implementations.size > 0 || declarations.size > 0 };
+}
+
+type DispatchHierarchy = ReturnType<typeof dispatchHierarchy>;
+
+/** Keep the original page-local candidate surface for existing clients. */
+function dispatchNavigation(
+  graph: CodeGraphSnapshot, nodeById: ReadonlyMap<string, CodeNode>,
+  anchors: readonly CodeNode[], direction: CodeMapQueryDirection, limit: number, hierarchy: DispatchHierarchy,
+): DispatchNavigation {
+  const candidates: DispatchCandidate[] = [];
   let truncated = false;
   const modes = direction === "both" ? ["implementation", "declaration"] as const
     : direction === "outgoing" ? ["implementation"] as const : ["declaration"] as const;
   scan: for (const anchor of anchors) {
-    if (!localMethod(anchor.id)) continue;
     for (const mode of modes) {
-      const down = mode === "implementation";
-      const adjacency = down ? implementations : declarations;
-      const visited = new Set([anchor.id]);
-      const queue: Array<{ id: string; relationshipIds: string[] }> = [{ id: anchor.id, relationshipIds: [] }];
-      for (let cursor = 0; cursor < queue.length; cursor++) {
-        const current = queue[cursor]!;
-        for (const edge of [...(adjacency.get(current.id) ?? [])].sort(relationSort)) {
-          const id = down ? edge.from : edge.to;
-          if (visited.has(id)) continue;
-          const direct = edge.evidence?.some(e =>
-            e.label?.split(" | ").includes(PHP_AST_DIRECT_IMPLEMENTATION_EVIDENCE));
-          const contextualEvidence = direct ? [] : edge.evidence?.filter(e =>
-            e.label?.split(" | ").includes(PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE)) ?? [];
-          // The declaring base may also have unrelated subclasses. Contextual
-          // bindings are direct, terminal navigation, not transitive overrides.
-          if (contextualEvidence.length && current.relationshipIds.length) continue;
-          const contexts = [...new Set(contextualEvidence.flatMap(e => e.receiverClass ? [e.receiverClass] : []))].sort();
-          if (contextualEvidence.length && !contexts.length) continue;
-          if (current.relationshipIds.length >= CODE_MAP_QUERY_MAX_DEPTH) {
-            truncated = true;
-            continue;
-          }
-          if (candidates.length >= limit) {
-            truncated = true;
-            break scan;
-          }
-          visited.add(id);
-          const relationshipIds = [...current.relationshipIds, edge.id];
-          const node = nodeById.get(id)!;
-          candidates.push({
-            anchorNodeId: anchor.id,
-            relatedNode: { id, name: node.name, kind: node.kind, path: node.location!.path,
-              ...compactQuality(node),
-              ...(node.location!.startLine === undefined ? {} : { line: node.location!.startLine }) },
-            direction: mode, relationshipIds,
-            ...(contexts.length ? { receiverContexts: contexts.slice(0, 8), receiverContextsTruncated: contexts.length > 8 } : {}),
-            relatedCalls: [],
-            relatedCallsTruncated: false,
-          });
-          if (!contextualEvidence.length) queue.push({ id, relationshipIds });
+      for (const candidate of hierarchy.candidates(anchor.id, mode, () => { truncated = true; })) {
+        if (candidates.length >= limit) {
+          truncated = true;
+          break scan;
         }
+        candidates.push(candidate);
       }
     }
   }
@@ -638,11 +694,11 @@ function dispatchNavigation(
     if (relation.kind !== "calls") continue;
     const wantIncoming = incomingIds.has(relation.to);
     const wantOutgoing = outgoingIds.has(relation.from);
-    if ((!wantIncoming && !wantOutgoing) || !usable(relation)) continue;
+    if ((!wantIncoming && !wantOutgoing) || !usableDispatchFact(relation)) continue;
     const from = nodeById.get(relation.from), to = nodeById.get(relation.to);
     if (!from || !to || !isProjectLocalTraceNode(from) || !isProjectLocalTraceNode(to)) continue;
-    if (wantIncoming) append(incoming, relation.to, relation);
-    if (wantOutgoing) append(outgoing, relation.from, relation);
+    if (wantIncoming) appendDispatchEdge(incoming, relation.to, relation);
+    if (wantOutgoing) appendDispatchEdge(outgoing, relation.from, relation);
   }
   let remainingCalls = limit;
   const sorted = new Set<CodeRelation[]>();
@@ -663,13 +719,134 @@ function dispatchNavigation(
   return { interpretation: "possible_dispatch_not_confirmed_calls", candidates, truncated };
 }
 
+const DISPATCH_MAX_OFFSET = 20_000;
+const DISPATCH_MAX_VISITS = 50_000;
+
+/** Independent bounded traversal of representative paths containing a dispatch bridge. */
+function dispatchTrace(
+  graph: CodeGraphSnapshot, nodeById: ReadonlyMap<string, CodeNode>, seed: CodeNode,
+  direction: CodeMapQueryDirection, depth: number, limit: number, input: CodeMapQueryInput,
+  hierarchy: DispatchHierarchy, rawAdjacency?: Map<string, CodeRelation[]>,
+): DispatchTrace {
+  const offset = input.dispatchOffset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > DISPATCH_MAX_OFFSET) {
+    throw new CodeMapQueryError("code_map_query_invalid", "dispatchOffset must be 0..20000");
+  }
+  if (offset > 0 && (!input.expectedSnapshotId || !input.expectedSourceIndexedAt || !input.expectedDispatchSetId)) {
+    throw new CodeMapQueryError("code_map_query_invalid",
+      "dispatch continuation requires expectedSnapshotId, expectedSourceIndexedAt and expectedDispatchSetId");
+  }
+  if (input.expectedSourceIndexedAt && input.expectedSourceIndexedAt !== graph.indexedAt) {
+    throw new CodeMapQueryError("code_map_snapshot_changed", "dispatch source indexedAt changed");
+  }
+  // Manual edges never enter this traversal, so its set is independent of raw overlays.
+  const dispatchSetId = createHash("sha256").update(JSON.stringify([
+    "dispatch_trace_v1", graph.projectId, graph.indexedAt, seed.id, input.operation, direction, depth,
+  ])).digest("hex");
+  if (input.expectedDispatchSetId && input.expectedDispatchSetId !== dispatchSetId) {
+    throw new CodeMapQueryError("code_map_snapshot_changed", "dispatch result set changed; restart from dispatchOffset 0");
+  }
+  const paths: DispatchTrace["paths"][number][] = [];
+  const reasons = new Set<DispatchTrace["reasons"][number]>();
+  let observed = 0;
+  let visits = 0;
+  const budget = () => {
+    if (++visits <= DISPATCH_MAX_VISITS) return true;
+    reasons.add("work_cap");
+    return false;
+  };
+  if (hierarchy.hasEdges && isProjectLocalTraceNode(seed)) {
+    const adjacency = rawAdjacency ?? traversalAdjacency(graph.relations, direction, "calls");
+    const sortedCalls = new Map<string, CodeRelation[]>();
+    const directions: readonly DispatchDirection[] = direction === "both" ? ["outgoing", "incoming"] : [direction];
+    // Separate direction walks prevent incoming interface -> sibling fan-out.
+    walk: for (const travel of directions) {
+      type Step = Exclude<DispatchStep, { kind: "call" }> | { kind: "call"; relation: CodeRelation };
+      type State = { id: string; callDepth: number; bridged: boolean; via: boolean; steps: Step[] };
+      const layers: State[][] = Array.from({ length: depth + 1 }, () => []);
+      const best = new Map<string, number>();
+      const emitted = new Set<string>([seed.id]);
+      const key = (s: State) => JSON.stringify([s.id, s.via, s.bridged]);
+      const enqueue = (state: State): boolean => {
+        const k = key(state);
+        if ((best.get(k) ?? Infinity) <= state.callDepth) return true;
+        best.set(k, state.callDepth);
+        layers[state.callDepth]!.push(state);
+        // Emit on discovery so very large fan-out can stop at the page lookahead.
+        if (state.via && !emitted.has(state.id)) {
+          emitted.add(state.id);
+          if (observed >= offset && observed < offset + limit) {
+            paths.push({ direction: travel, callDepth: state.callDepth, relatedNode: dispatchNode(nodeById.get(state.id)!),
+              steps: state.steps.map(step => step.kind === "call" ? { kind: "call", relation: dispatchCall(step.relation) } : step) });
+          }
+          observed++;
+        }
+        return observed <= offset + limit;
+      };
+      enqueue({ id: seed.id, callDepth: 0, bridged: false, via: false, steps: [] });
+      for (let callDepth = 0; callDepth <= depth; callDepth++) {
+        const layer = layers[callDepth]!;
+        for (let head = 0; head < layer.length; head++) {
+          const current = layer[head]!;
+          if (best.get(key(current)) !== callDepth) continue;
+          // A bridge costs zero call hops; another bridge requires a real call.
+          if (!current.bridged) {
+            const mode = travel === "outgoing" ? "implementation" : "declaration";
+            for (const candidate of hierarchy.candidates(current.id, mode, () => reasons.add("hierarchy_depth_cap"), budget)) {
+              if (!enqueue({ id: candidate.relatedNode.id, callDepth, bridged: true, via: true,
+                steps: [...current.steps, { kind: "possible_dispatch", from: current.id, to: candidate.relatedNode.id,
+                  relationshipIds: candidate.relationshipIds,
+                  ...(candidate.receiverContexts ? { receiverContexts: candidate.receiverContexts,
+                    receiverContextsTruncated: candidate.receiverContextsTruncated === true } : {}) }] })) break walk;
+            }
+            if (reasons.has("work_cap")) break walk;
+          }
+          if (callDepth >= depth) continue;
+          let edges = sortedCalls.get(current.id);
+          if (!edges) {
+            // The independent dispatch set must not consume its budget on
+            // mutable manual overlays, even when sharing raw adjacency.
+            edges = (adjacency.get(current.id) ?? []).filter(usableDispatchFact).sort(relationSort);
+            if (edges.length) sortedCalls.set(current.id, edges);
+          }
+          for (const relation of edges) {
+            if (!budget()) break walk;
+            if (!directionAllows(relation, current.id, travel)) continue;
+            const next = otherNodeId(relation, current.id);
+            const node = nodeById.get(next);
+            if (!node || !isProjectLocalTraceNode(node)) continue;
+            if (!enqueue({ id: next, callDepth: callDepth + 1, bridged: false, via: current.via,
+              steps: [...current.steps, { kind: "call", relation }] })) break walk;
+          }
+        }
+      }
+    }
+  }
+  let hasMore = observed > offset + paths.length;
+  if (hasMore && offset + paths.length > DISPATCH_MAX_OFFSET) {
+    reasons.add("offset_cap");
+    hasMore = false;
+  }
+  return { interpretation: "possible_dispatch_not_confirmed_calls", dispatchSetId, offset,
+    returnedCount: paths.length, hasMore, ...(hasMore ? { nextOffset: offset + paths.length } : {}),
+    paths, reasons: [...reasons], truncated: hasMore || reasons.size > 0 };
+}
+
 export function queryCodeGraph(
   graph: CodeGraphSnapshot,
   providerId: string,
   input: CodeMapQueryInput,
 ): CodeMapQueryResult {
-  if (input.includeImplementations !== undefined && input.operation !== "call_trace") {
-    throw new CodeMapQueryError("code_map_query_invalid", "includeImplementations is supported only for call_trace");
+  if (input.includeImplementations !== undefined && (typeof input.includeImplementations !== "boolean"
+    || (input.operation !== "call_trace" && !(input.operation === "relations"
+      && (input.semantic === "callers" || input.semantic === "callees"))))) {
+    throw new CodeMapQueryError("code_map_query_invalid", "includeImplementations is a boolean supported only for call_trace or relations callers/callees");
+  }
+  if ((input.dispatchOffset !== undefined || input.expectedDispatchSetId !== undefined) && input.includeImplementations !== true) {
+    throw new CodeMapQueryError("code_map_query_invalid", "dispatch paging requires includeImplementations: true");
+  }
+  if (input.includeImplementations === true && input.receiverClass !== undefined) {
+    throw new CodeMapQueryError("code_map_query_invalid", "receiverClass filters confirmed callers only; query possible dispatch separately");
   }
   if (input.includeTotalCount !== undefined && (input.operation !== "call_trace" || typeof input.includeTotalCount !== "boolean")) {
     throw new CodeMapQueryError("code_map_query_invalid", "includeTotalCount is a boolean supported only for call_trace");
@@ -683,6 +860,15 @@ export function queryCodeGraph(
     limit,
   } as const;
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node] as const));
+  const expandDispatch = (seed: CodeNode, anchors: readonly CodeNode[], direction: CodeMapQueryDirection,
+    depth: number, rawAdjacency?: Map<string, CodeRelation[]>) => {
+    const hierarchy = dispatchHierarchy(graph, nodeById, direction);
+    return {
+      ...(input.operation === "call_trace" ? { dispatchNavigation:
+        dispatchNavigation(graph, nodeById, anchors, direction, limit, hierarchy) } : {}),
+      dispatchTrace: dispatchTrace(graph, nodeById, seed, direction, depth, limit, input, hierarchy, rawAdjacency),
+    };
+  };
   // Resolve only when a returned node is an AST closure. Reuse the existing
   // containment fact so composite ID remapping/scope filtering stay canonical.
   let closureOwnerEdges: Map<string, CodeRelation | null> | undefined;
@@ -965,6 +1151,7 @@ export function queryCodeGraph(
         ...envelope,
         operation: "relations",
         seedNodeId: node.id,
+        ...(input.includeImplementations === true ? expandDispatch(node, [node], direction, 1) : {}),
         ...(input.compact === true ? compactGraphFacts([withLexicalOwner(node), ...entries.map(entry => entry.node)],
           entries.map(entry => entry.relation)) : { node: withLexicalOwner(node) }),
         direction,
@@ -1163,8 +1350,7 @@ export function queryCodeGraph(
           ...envelope,
           operation: "call_trace", seedNodeId: seed.id, direction, depth,
           projectLocalOnly: true,
-          ...(input.includeImplementations === true ? { dispatchNavigation:
-            dispatchNavigation(graph, nodeById, pageNodes, direction, limit) } : {}),
+          ...(input.includeImplementations === true ? expandDispatch(seed, pageNodes, direction, depth, adjacency) : {}),
           nodes: input.compact === true ? [] : pageNodes,
           relations: input.compact === true ? [] : page,
           ...(input.compact === true ? {
@@ -1254,8 +1440,7 @@ export function queryCodeGraph(
         direction,
         depth,
         projectLocalOnly: true,
-        ...(input.includeImplementations === true ? { dispatchNavigation:
-          dispatchNavigation(graph, nodeById, orderedNodeIds.map(id => nodeById.get(id)!).filter(Boolean), direction, limit) } : {}),
+        ...(input.includeImplementations === true ? expandDispatch(seed, orderedNodeIds.map(id => nodeById.get(id)!).filter(Boolean), direction, depth, adjacency) : {}),
         nodes: orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean).map(withLexicalOwner),
         relations: [...selectedRelations.values()],
         externalFilteredNodeCount: filteredNodeIds.size,

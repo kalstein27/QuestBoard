@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
@@ -600,7 +603,8 @@ test("HTTP and MCP share the same bounded Code Map query surface", async () => {
     assert.match(httpDispatch.body.query.relationSetId, /^[a-f0-9]{64}$/);
     // Even without a persisted snapshot, both adapters must transport and
     // validate the set pin, rather than silently discard it.
-    const samePin = { ...dispatchInput, offset: 0, expectedRelationSetId: httpDispatch.body.query.relationSetId };
+    const samePin = { ...dispatchInput, offset: 0, expectedRelationSetId: httpDispatch.body.query.relationSetId,
+      dispatchOffset: 0, expectedDispatchSetId: httpDispatch.body.query.dispatchTrace.dispatchSetId };
     const httpPinned = await json(queryUrl, { method: "POST", body: JSON.stringify(samePin) });
     const mcpPinned = await mcp(baseUrl, 7, "tools/call", {
       name: "questboard_query_code_map", arguments: { projectId: project.id, ...samePin },
@@ -611,9 +615,16 @@ test("HTTP and MCP share the same bounded Code Map query surface", async () => {
     const changedPin = await json(queryUrl, { method: "POST", body: JSON.stringify({ ...samePin, depth: 3 }) });
     assert.equal(changedPin.response.status, 409);
     assert.equal(changedPin.body.error.code, "code_map_snapshot_changed");
+    const changedDispatchPin = { ...dispatchInput, dispatchOffset: 0, expectedDispatchSetId: "wrong-set" };
+    const httpWrongDispatch = await json(queryUrl, { method: "POST", body: JSON.stringify(changedDispatchPin) });
+    assert.equal(httpWrongDispatch.response.status, 409);
+    const mcpWrongDispatch = await mcp(baseUrl, 8, "tools/call", {
+      name: "questboard_query_code_map", arguments: { projectId: project.id, ...changedDispatchPin },
+    });
+    assert.equal(mcpWrongDispatch.result.isError, true);
 
     for (const input of [
-      { operation: "relations", nodeId: "method-run", semantic: "callers", compact: true, offset: 0 },
+      { operation: "relations", nodeId: "method-run", semantic: "callers", compact: true, offset: 0, includeImplementations: true },
       { ...explicitNeighborhoodInput, compact: true },
     ]) {
       const httpCompact = await json(queryUrl, { method: "POST", body: JSON.stringify(input) });
@@ -629,6 +640,77 @@ test("HTTP and MCP share the same bounded Code Map query surface", async () => {
   } finally {
     await closeServer(server);
     repository.close();
+  }
+});
+
+test("rev4 persisted snapshot dispatch pagination is identical through HTTP and MCP after hydration", async () => {
+  const repository = new SqliteQuestBoardRepository();
+  const root = mkdtempSync(join(tmpdir(), "qb-dispatch-persisted-"));
+  const service = new QuestBoardService(repository);
+  const project = service.createProject({ name: "Dispatch persistence", rootPath: root }, actor);
+  const path = join(root, "snapshot.json");
+  const store = {
+    load: () => existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined,
+    save: (_id: string, data: unknown) => writeFileSync(path, JSON.stringify(data)),
+  };
+  const persistence = {
+    store, providerConfigFingerprint: "dispatch-fixture",
+    sourceState: { rootIdentity: (p: string) => p, sourceManifestFingerprint: () => "same-manifest" },
+    rootPathForProject: () => root,
+  };
+  const graph = fixtureGraph(project.id, root);
+  const implementations = Array.from({length:252}, (_,i)=>({
+    id: "impl-"+i, name: "handle", kind: "method" as const,
+    canonicalIdentity: "scip:Implementation"+i+"#handle().", language: "php",
+    location: {path:"src/Implementation"+i+".php",startLine:1},
+  }));
+  graph.nodes = [...graph.nodes, ...implementations];
+  graph.relations = [...graph.relations, ...implementations.map(node=>({
+    id:"dispatch-"+node.id, from:node.id, to:"method-run", kind:"implements" as const, confidence:1,
+  }))];
+  const provider: CodeIntelligenceProvider = {
+    providerId:"dispatch-fixture", capabilities:{incrementalIndexing:false,impactAnalysis:false,callTrace:true},
+    indexProject:async()=>graph,
+  };
+  const writer = new CodeMapService(provider, undefined, undefined, undefined, persistence);
+  await writer.refresh({projectId:project.id,rootPath:root});
+  assert.ok(existsSync(path));
+  const reader = new CodeMapService({...provider,indexProject:async()=>{throw new Error("must hydrate, not reindex");}},
+    undefined,undefined,undefined,persistence);
+  const server = createQuestBoardHttpServer(service,{codeMapService:reader});
+  try {
+    await listen(server);
+    const baseUrl = "http://127.0.0.1:"+(server.address() as AddressInfo).port;
+    const url = baseUrl+"/projects/"+encodeURIComponent(project.id)+"/code-map/query";
+    const input={operation:"call_trace",nodeId:"function-caller",direction:"outgoing",depth:1,compact:true,includeImplementations:true,limit:100};
+    let args: Record<string, unknown> = input;
+    const seen: string[] = [];
+    let pins: Record<string, unknown> = {};
+    for(let i=0;i<3;i++){
+      const http=await json(url,{method:"POST",body:JSON.stringify(args)});
+      assert.equal(http.response.status,200);
+      const result=http.body.query;
+      const proxy=await mcp(baseUrl,100+i,"tools/call",{name:"questboard_query_code_map",arguments:{projectId:project.id,...args}});
+      assert.deepEqual(JSON.parse(proxy.result.content[0].text).query,result);
+      assert.equal(result.totalCount,1);
+      assert.equal(result.hasMore,false);
+      assert.ok(result.snapshotId);
+      seen.push(...result.dispatchTrace.paths.map((p:{relatedNode:{id:string}})=>p.relatedNode.id));
+      pins={expectedSnapshotId:result.snapshotId,expectedSourceIndexedAt:result.indexedAt,expectedDispatchSetId:result.dispatchTrace.dispatchSetId};
+      assert.equal(result.dispatchTrace.hasMore,i<2);
+      args={...input,...pins,dispatchOffset:result.dispatchTrace.nextOffset};
+    }
+    assert.equal(seen.length,252);
+    assert.deepEqual(new Set(seen),new Set(implementations.map(n=>n.id)));
+    const stale={...input,...pins,dispatchOffset:100,expectedSnapshotId:"stale"};
+    const httpError=await json(url,{method:"POST",body:JSON.stringify(stale)});
+    assert.equal(httpError.response.status,409);
+    const mcpError=await mcp(baseUrl,104,"tools/call",{name:"questboard_query_code_map",arguments:{projectId:project.id,...stale}});
+    assert.equal(mcpError.result.isError,true);
+  } finally {
+    await closeServer(server);
+    repository.close();
+    rmSync(root,{recursive:true,force:true});
   }
 });
 

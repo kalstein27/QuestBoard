@@ -3,7 +3,7 @@ import test from "node:test";
 import { queryCodeGraph } from "../src/application/code-map-query.js";
 import { queryCodeSourceSubsystems } from "../src/application/code-map-subsystem-read.js";
 import { projectCodeArchitecture } from "../src/application/code-map-projection.js";
-import { CODE_GRAPH_SCHEMA_VERSION, type CodeGraphSnapshot } from "../src/application/code-intelligence.js";
+import { CODE_GRAPH_SCHEMA_VERSION, PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE, type CodeGraphSnapshot } from "../src/application/code-intelligence.js";
 
 function graph(count=8): CodeGraphSnapshot {
   const nodes=Array.from({length:count},(_,i)=>({
@@ -21,6 +21,162 @@ function graph(count=8): CodeGraphSnapshot {
     })),
   };
 }
+
+test("rev4 dispatch walks incoming service -> handler -> contract -> entry and outgoing in reverse", () => {
+  const g = graph(11);
+  g.relations = [
+    {id:"boot-entry",kind:"calls",from:"n0",to:"n1",confidence:1},
+    {id:"entry-contract",kind:"calls",from:"n1",to:"n2",confidence:1,evidence:[{location:{path:"public/index.php",startLine:12}}]},
+    {id:"foo-contract",kind:"implements",from:"n3",to:"n2",confidence:1},
+    {id:"bar-contract",kind:"implements",from:"n4",to:"n2",confidence:1},
+    {id:"foo-service",kind:"calls",from:"n3",to:"n5",confidence:1},
+    {id:"service-leaf",kind:"calls",from:"n5",to:"n6",confidence:1},
+    {id:"manual:bad",kind:"calls",from:"n8",to:"n2",confidence:1},
+    {id:"stale-call",kind:"calls",from:"n9",to:"n2",confidence:1,provenance:[{providerId:"scip-php",freshness:"stale"}]},
+    {id:"manual:impl",kind:"implements",from:"n10",to:"n2",confidence:1},
+  ];
+  const before = JSON.stringify(g);
+  const run = (nodeId:string, direction:"incoming"|"outgoing"|"both", depth:number, compact:boolean) => {
+    const input = {operation:"call_trace" as const,nodeId,direction,depth,compact,limit:100};
+    const raw = queryCodeGraph(g,"scip-php",input);
+    const expanded = queryCodeGraph(g,"scip-php",{...input,includeImplementations:true});
+    assert.equal(raw.operation,"call_trace");
+    assert.equal(expanded.operation,"call_trace");
+    const {dispatchTrace,dispatchNavigation,...rawFields} = expanded;
+    assert.ok(dispatchNavigation);
+    assert.deepEqual(rawFields,raw,"no raw result, count, ordering or cap changes");
+    assert.ok(dispatchTrace);
+    return dispatchTrace;
+  };
+  for (const compact of [true,false]) {
+    const incoming = run("n5","incoming",2,compact);
+    const entry = incoming.paths.find(p=>p.relatedNode.id==="n1");
+    assert.ok(entry);
+    assert.equal(entry.callDepth,2);
+    assert.deepEqual(entry.steps.map(s=>s.kind==="call"?[s.relation.id,s.relation.from,s.relation.to]:[s.from,s.to,s.relationshipIds]),[
+      ["foo-service","n3","n5"],["n3","n2",["foo-contract"]],["entry-contract","n1","n2"],
+    ]);
+    const source = entry.steps[2];
+    assert.ok(source?.kind==="call");
+    assert.deepEqual(source.relation.evidence,[{path:"public/index.php",line:12}]);
+    assert.ok(!incoming.paths.some(p=>["n0","n4","n8","n9","n10"].includes(p.relatedNode.id)));
+    assert.ok(run("n5","incoming",3,compact).paths.some(p=>p.relatedNode.id==="n0"));
+    const outgoing = run("n1","outgoing",2,compact);
+    assert.ok(outgoing.paths.some(p=>p.relatedNode.id==="n5"&&p.callDepth===2));
+    assert.ok(outgoing.paths.some(p=>p.relatedNode.id==="n4"));
+    assert.ok(!outgoing.paths.some(p=>["n6","n10"].includes(p.relatedNode.id)));
+    assert.ok(!run("n3","both",4,compact).paths.some(p=>p.relatedNode.id==="n4"));
+  }
+  const callers = queryCodeGraph(g,"scip-php",{operation:"relations",nodeId:"n3",semantic:"callers",includeImplementations:true});
+  assert.equal(callers.operation,"relations");
+  assert.equal(callers.totalCount,0);
+  assert.deepEqual(callers.entries,[]);
+  assert.ok(callers.dispatchTrace?.paths.some(p=>p.relatedNode.id==="n1"&&p.callDepth===1));
+  const callees = queryCodeGraph(g,"scip-php",{operation:"relations",nodeId:"n1",semantic:"callees",includeImplementations:true,compact:true});
+  assert.equal(callees.operation,"relations");
+  assert.equal(callees.totalCount,1);
+  assert.deepEqual(callees.dispatchTrace?.paths.map(p=>p.relatedNode.id),["n3","n4"]);
+  assert.equal(JSON.stringify(g),before);
+});
+
+test("rev4 independent dispatch pagination retrieves 252 implementations despite one raw edge",()=>{
+  const g=graph(254);
+  g.relations=[
+    {id:"entry-contract",kind:"calls",from:"n0",to:"n1",confidence:1},
+    ...g.nodes.slice(2).map(n=>({id:"impl-"+n.id,kind:"implements" as const,from:n.id,to:"n1",confidence:1})),
+  ];
+  const input={operation:"call_trace" as const,nodeId:"n0",direction:"outgoing" as const,depth:1,compact:true,includeImplementations:true,limit:100};
+  const run=(options:Partial<typeof input>&{dispatchOffset?:number;expectedDispatchSetId?:string;expectedSnapshotId?:string;expectedSourceIndexedAt?:string;offset?:number;expectedRelationSetId?:string}={})=>{
+    const r=queryCodeGraph(g,"scip-php",{...input,...options});
+    assert.equal(r.operation,"call_trace");
+    assert.ok(r.dispatchTrace);
+    return r;
+  };
+  const first=run(), firstTrace=first.dispatchTrace!;
+  assert.equal(first.hasMore,false);
+  assert.equal(first.totalCount,1);
+  assert.equal(firstTrace.returnedCount,100);
+  assert.equal(firstTrace.hasMore,true);
+  const pins={expectedSnapshotId:"native-fixture",expectedSourceIndexedAt:g.indexedAt,expectedDispatchSetId:firstTrace.dispatchSetId};
+  assert.throws(()=>run({dispatchOffset:100}),/dispatch continuation requires/);
+  assert.throws(()=>run({...pins,dispatchOffset:100,depth:2}),/dispatch result set changed/);
+  assert.throws(()=>run({...pins,dispatchOffset:100,nodeId:"n1"}),/dispatch result set changed/);
+  g.relations=[...g.relations].reverse();
+  const second=run({...pins,dispatchOffset:firstTrace.nextOffset!,limit:73}).dispatchTrace!;
+  g.relations=[...g.relations,{id:"manual:extra",kind:"calls",from:"n0",to:"n253",confidence:1}];
+  const third=run({...pins,dispatchOffset:second.nextOffset!}).dispatchTrace!;
+  assert.equal(third.hasMore,false);
+  const ids=[...firstTrace.paths,...second.paths,...third.paths].map(p=>p.relatedNode.id);
+  assert.equal(ids.length,252);
+  assert.equal(new Set(ids).size,252);
+  assert.deepEqual(new Set(ids),new Set(g.nodes.slice(2).map(n=>n.id)));
+  const overlayRaw=run();
+  const pageOnDifferentRawOffset=run({...pins,dispatchOffset:0,offset:1,expectedRelationSetId:overlayRaw.relationSetId!}).dispatchTrace!;
+  assert.deepEqual(pageOnDifferentRawOffset,firstTrace);
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,includeImplementations:false,dispatchOffset:1}),/dispatch paging requires/);
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{operation:"relations",nodeId:"n2",semantic:"callers",receiverClass:"Foo",includeImplementations:true}),/query possible dispatch separately/);
+});
+
+test("rev4 contextual dispatch retains receiver evidence without following unrelated overrides",()=>{
+  const g=graph(7);
+  g.relations=[
+    {id:"entry-contract",kind:"calls",from:"n0",to:"n1",confidence:1},
+    {id:"context",kind:"implements",from:"n2",to:"n1",confidence:1,
+      evidence:[{location:{path:"src/Concrete.php"},label:PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE,receiverClass:"Domain\\Concrete"}]},
+    {id:"unrelated-override",kind:"overrides",from:"n3",to:"n2",confidence:1},
+    {id:"shared-service",kind:"calls",from:"n2",to:"n4",confidence:1},
+    {id:"unrelated-service",kind:"calls",from:"n3",to:"n5",confidence:1},
+    {id:"cycle",kind:"calls",from:"n4",to:"n0",confidence:1},
+  ];
+  const result=queryCodeGraph(g,"scip-php",{operation:"call_trace",nodeId:"n0",direction:"outgoing",depth:4,limit:100,includeImplementations:true});
+  assert.equal(result.operation,"call_trace");
+  const paths=result.dispatchTrace!.paths;
+  assert.deepEqual(paths.map(p=>p.relatedNode.id),["n2","n4","n1"]);
+  const bridge=paths[0]!.steps[1];
+  assert.ok(bridge?.kind==="possible_dispatch");
+  assert.deepEqual(bridge.receiverContexts,["Domain\\Concrete"]);
+  assert.ok(!paths.some(p=>["n3","n5"].includes(p.relatedNode.id)));
+  const reverse=queryCodeGraph(g,"scip-php",{operation:"call_trace",nodeId:"n3",direction:"incoming",depth:4,includeImplementations:true});
+  assert.equal(reverse.operation,"call_trace");
+  assert.ok(!reverse.dispatchTrace!.paths.some(p=>["n1","n0"].includes(p.relatedNode.id)));
+});
+
+test("rev4 dispatch work budget is independent of mutable manual overlays",()=>{
+  const g=graph(5);
+  g.relations=[
+    {id:"entry",kind:"calls",from:"n0",to:"n1",confidence:1},
+    {id:"impl",kind:"implements",from:"n2",to:"n1",confidence:1},
+    {id:"service",kind:"calls",from:"n2",to:"n3",confidence:1},
+  ];
+  const input={operation:"call_trace" as const,nodeId:"n0",direction:"outgoing" as const,depth:2,compact:true,includeImplementations:true,limit:100};
+  const first=queryCodeGraph(g,"scip-php",input);
+  assert.equal(first.operation,"call_trace");
+  assert.deepEqual(first.dispatchTrace!.paths.map(p=>p.relatedNode.id),["n2","n3"]);
+  const extra=Array.from({length:50000},(_,i)=>({id:"manual:"+i,kind:"calls" as const,from:"n0",to:"n4",confidence:1}));
+  g.relations=[...g.relations,...extra];
+  const overlaid=queryCodeGraph(g,"scip-php",input);
+  assert.equal(overlaid.operation,"call_trace");
+  assert.deepEqual(overlaid.dispatchTrace,first.dispatchTrace);
+  // Native transitions still consume the explicit work budget.
+  g.relations=g.relations.map(r=>r.id.startsWith("manual:")?{...r,id:"native:"+r.id}:r);
+  const bounded=queryCodeGraph(g,"scip-php",input);
+  assert.equal(bounded.operation,"call_trace");
+  assert.ok(bounded.dispatchTrace!.reasons.includes("work_cap"));
+  assert.equal(bounded.dispatchTrace!.truncated,true);
+});
+
+test("rev4 dispatch hierarchy and pagination caps are explicit",()=>{
+  const g=graph(8);
+  g.relations=g.nodes.slice(1).map((n,i)=>({id:"hierarchy-"+i,kind:"overrides" as const,from:n.id,to:g.nodes[i]!.id,confidence:1}));
+  const input={operation:"call_trace" as const,nodeId:"n0",direction:"outgoing" as const,depth:1,compact:true,includeImplementations:true,limit:100};
+  const result=queryCodeGraph(g,"scip-php",input);
+  assert.equal(result.operation,"call_trace");
+  assert.deepEqual(result.dispatchTrace!.paths.map(p=>p.relatedNode.id),["n1","n2","n3","n4"]);
+  assert.deepEqual(result.dispatchTrace!.reasons,["hierarchy_depth_cap"]);
+  assert.equal(result.dispatchTrace!.truncated,true);
+  assert.equal(result.dispatchTrace!.hasMore,false);
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,dispatchOffset:20001}),/dispatchOffset must be/);
+});
 
 test("P2-3 compact facts retain fresh, stale, manual and unknown provenance without inventing certainty",()=>{
   const g=graph(5);

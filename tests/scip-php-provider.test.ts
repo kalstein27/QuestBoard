@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
 import { normalizePhpScipDocumentPaths } from "../src/adapters/code-intelligence/scip-provider.js";
-import { materializeCodeFileHierarchy, queryCodeGraph } from "../src/index.js";
+import { CompositeCodeIntelligenceProvider, materializeCodeFileHierarchy, queryCodeGraph } from "../src/index.js";
 import type {
   ScipIndexReader,
   ScipProcessRunOptions,
@@ -242,6 +242,65 @@ test("SCIP PHP Windows absolute and backslash document paths restore real test c
   for (const relativePath of ["C:\\Workspace\\DemoSibling\\Test.php", "D:\\Demo\\Test.php", "..\\outside.php", "C:relative.php"]) {
     assert.throws(() => normalizePhpScipDocumentPaths({ ...index, documents: [{ ...original, relativePath }] },
       projectRoot, [testPath]), /not safely relative/);
+  }
+});
+
+test("SCIP PHP test coverage and production callers depend on the actual cross-file native document", async () => {
+  const rootPath = "C:\\Workspace\\Demo";
+  const servicePath = "src/Service.php";
+  const testPath = "tests/FeatureTest.php";
+  const service = "scip-php composer example/app 1.0.0 src/Service.php/App/Service#execute().";
+  const caller = "scip-php composer example/app 1.0.0 tests/FeatureTest.php/Tests/FeatureTest#testExecute().";
+  const serviceLines = ["<?php", "namespace App;", "class Service {", "  public static function execute() {}", "}"];
+  const testLines = ["<?php", "namespace Tests;", "class FeatureTest {", "  public function testExecute() {", "    \\App\\Service::execute();", "  }", "}"];
+  const occurrenceRange = (lines: string[], line: number, token: string) => {
+    const start = lines[line]!.indexOf(token);
+    assert.ok(start >= 0);
+    return [line, start, start + token.length];
+  };
+  const native = {
+    relativePath: servicePath, language: "php",
+    symbols: [{ symbol: service, displayName: "execute", kind: "Method" }],
+    occurrences: [{ symbol: service, symbolRoles: 1, range: occurrenceRange(serviceLines, 3, "execute"), enclosingRange: [3, 0, 3, serviceLines[3]!.length] }],
+  };
+  const nativeTest = {
+    relativePath: "c:\\workspace\\demo\\tests\\FeatureTest.php", language: "php",
+    symbols: [{ symbol: caller, displayName: "testExecute", kind: "Method" }],
+    occurrences: [
+      { symbol: caller, symbolRoles: 1, range: occurrenceRange(testLines, 3, "testExecute"), enclosingRange: [3, 0, 5, testLines[5]!.length] },
+      { symbol: service, symbolRoles: 0, range: occurrenceRange(testLines, 4, "execute") },
+    ],
+  };
+  for (const includeTestDocument of [false, true]) {
+    const paths = [servicePath, testPath];
+    const index = normalizePhpScipDocumentPaths(parseScipJsonIndex({
+      documents: includeTestDocument ? [native, nativeTest] : [native],
+    }), rootPath, paths);
+    const contribution = normalizeScipGraph({
+      projectId: "php-test-callers", rootPath, indexedAt: "2026-12-02T00:00:00Z",
+      providerId: "scip-php", index, phpEligibleFilePaths: paths, phpDiscoveredFilePaths: paths,
+      sourceTextByPath: new Map([[servicePath, serviceLines.join("\n")], [testPath, testLines.join("\n")]]),
+    });
+    const provider = new CompositeCodeIntelligenceProvider([{
+      providerId: "scip-php", languages: ["php"], fidelity: "semantic-call",
+      capabilities: { incrementalIndexing: false, impactAnalysis: false, callTrace: true },
+      indexProject: async () => contribution,
+    }], { listFiles: async () => paths.map(path => ({ path })) });
+    const graph = await provider.indexProject({ projectId: "php-test-callers", rootPath });
+    const files = queryCodeGraph(graph, "scip-php", { operation: "list_files", path: "tests/", language: "php" });
+    assert.equal(files.operation, "list_files");
+    assert.equal(files.counts.semantic, includeTestDocument ? 1 : 0);
+    assert.equal(files.files[0]?.reason, includeTestDocument ? "native_scip_evidence" : "scip_php_document_missing");
+    const target = graph.nodes.find(node => node.kind === "method" && node.name === "execute" && node.location?.path === servicePath);
+    assert.ok(target);
+    const callers = queryCodeGraph(graph, "scip-php", { operation: "relations", nodeId: target.id, semantic: "callers" });
+    assert.equal(callers.operation, "relations");
+    assert.equal(callers.totalCount, includeTestDocument ? 1 : 0);
+    if (includeTestDocument) {
+      assert.equal(callers.entries[0]?.node.name, "testExecute");
+      assert.equal(callers.entries[0]?.node.location?.path, testPath);
+      assert.equal(callers.entries[0]?.relation.evidence?.[0]?.location.path, testPath);
+    }
   }
 });
 
