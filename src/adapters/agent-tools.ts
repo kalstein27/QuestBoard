@@ -1026,7 +1026,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_query_code_map",
-    description: "Query an already indexed raw Code Map through a bounded read surface. Prefer questboard_get_code_map_status as the first lifecycle read and use this tool when status recommends query. Supports node search/exact lookup, containment hierarchy, callers/callees/references (PHP callers include unresolvedSameNameCallSiteCount, callersMayBeIncomplete and optional receiverClass filter based on exact AST call-site evidence), bounded neighborhoods, and project-local raw-calls-only call_trace traversal without returning the full project graph. Default neighborhood navigation hides broad depends_on edges to SCIP external symbols; includeExternalDependencies=true or explicit relationKinds including depends_on restores those raw edges. call_trace supports nodeId/direction/depth/limit and compact=true short facts with offset pagination (nonzero offsets require expectedSnapshotId plus expectedSourceIndexedAt) and excludes external or missing-location nodes without treating that scope filter as truncation. Returned node IDs are raw CodeGraphSnapshot IDs (`code:node:*`) and are distinct from architecture projection IDs used by Investigation sync.",
+    description: "Query an already indexed raw Code Map through a bounded read surface. Prefer questboard_get_code_map_status as the first lifecycle read and use this tool when status recommends query. Supports node search/exact lookup, containment hierarchy, callers/callees/references (PHP callers include unresolvedSameNameCallSiteCount, callersMayBeIncomplete and optional receiverClass filter based on exact AST call-site evidence), bounded neighborhoods, and project-local raw-calls-only call_trace traversal without returning the full project graph. Default neighborhood navigation hides broad depends_on edges to SCIP external symbols; includeExternalDependencies=true or explicit relationKinds including depends_on restores those raw edges. call_trace supports nodeId/direction/depth/limit and compact=true short facts with offset pagination (nonzero offsets require expectedSnapshotId, expectedSourceIndexedAt and expectedRelationSetId) and excludes external or missing-location nodes without treating that scope filter as truncation. Returned node IDs are raw CodeGraphSnapshot IDs (`code:node:*`) and are distinct from architecture projection IDs used by Investigation sync.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1047,10 +1047,10 @@ export const QUESTBOARD_AGENT_TOOLS = [
         receiverClass: { type: "string", minLength: 1, description: "A1: semantic callers only. Filter evidence by the AST-proven invocation receiver, including inherited static calls. Full PHP class name preferred." },
         compact: { type: "boolean", description: "relations, neighborhood and call_trace: return compactNodes/compactRelations instead of verbose raw facts; up to 8 evidence locations per edge with evidenceCount." },
         includeImplementations: { type: "boolean", description: "call_trace only: return separate dispatchNavigation candidates based on explicit method-level implements/overrides. Outgoing explores implementations; incoming explores declarations and their original caller edges. Does not assert or traverse synthetic calls." },
-        includeTotalCount: { type: "boolean", description: "call_trace only: true opts into paged traversal and an exact count of unique reachable project-local raw calls within the requested direction/depth. May scan the full reachable graph; default bounded pages return totalCount=null when traversal stops early." },
-        offset: { type: "integer", minimum: 0, maximum: 9007199254740991, description: "list_files, relations or call_trace continuation offset (call_trace maximum 20000). Nonzero offsets require snapshot pins; relations also requires expectedRelationSetId." },
+        includeTotalCount: { type: "boolean", description: "call_trace only: true opts into paged traversal and an exact count of unique reachable project-local raw calls within the requested direction/depth. May scan the full reachable graph; default bounded pages return totalCount=null when traversal stops early; totalCountLowerBound reports distinct edges actually observed." },
+        offset: { type: "integer", minimum: 0, maximum: 9007199254740991, description: "list_files, relations or call_trace continuation offset (call_trace maximum 20000). Nonzero offsets require snapshot pins; relations and call_trace also require expectedRelationSetId." },
         expectedSourceIndexedAt: { type: "string", minLength: 1, description: "Source indexedAt returned by the first page." },
-        expectedRelationSetId: { type: "string", minLength: 1, description: "relations continuation: relationSetId from the first page. Pins the ordered result including manual edges and filters." },
+        expectedRelationSetId: { type: "string", minLength: 1, description: "relations/call_trace continuation: relationSetId from the first page. Pins filters and manual call overlays; restart at offset 0 if changed." },
         nodeIds: { type: "array", minItems: 1, maxItems: CODE_MAP_QUERY_MAX_SEEDS, uniqueItems: true, items: { type: "string", minLength: 1 } },
         depth: { type: "integer", minimum: 1, maximum: CODE_MAP_QUERY_MAX_DEPTH },
         limit: { type: "integer", minimum: 1, maximum: CODE_MAP_QUERY_MAX_LIMIT },
@@ -1120,7 +1120,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_get_code_map_status",
-    description: "Canonical first read for Code Map lifecycle work. Reports indexed/freshness state, detected language summary, provider requirement/availability, projection quality, and one machine-actionable recommendedNextAction without returning the full graph. Follow recommendedNextAction; use questboard_get_code_map_provider_capabilities only when detailed language coverage or install options are needed.",
+    description: "Canonical first read for Code Map lifecycle work. Reports indexed/freshness state, detected language summary, provider requirement/availability, legacyProjection (compatibility lens only, measuresSourceStructure=false), and one machine-actionable recommendedNextAction without returning the full graph. Source Structure quality is not evaluated in status; use questboard_get_code_map_subsystems for evidence-backed structure. Follow recommendedNextAction; use questboard_get_code_map_provider_capabilities only when detailed language coverage or install options are needed.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -2469,8 +2469,6 @@ async function codeMapAgentStatus(
           indexedAt: summary.indexedAt,
           nodeCount: summary.nodeCount,
           relationCount: summary.relationCount,
-          projectionQuality: summary.projectionQuality,
-          projectionKind: "legacy_six_role",
           legacyProjection: {
             kind: "legacy_six_role",
             quality: summary.projectionQuality,

@@ -159,6 +159,9 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           ...(instantiations.length ? { instantiations } : {}),
           ...(unresolvedCalls.length ? { unresolvedCalls } : {}) });
       } else if (scope.type === "class" && validName(scope.className, 1024) && isRange(scope.nameRange)) {
+        if (scope.classKind !== undefined && !["class", "interface", "trait", "enum"].includes(String(scope.classKind))) {
+          throw new Error("Invalid PHP lexical class kind");
+        }
         if (!Array.isArray(scope.ancestors) || scope.ancestors.length > 128) throw new Error("Invalid PHP ancestors");
         const ancestors: Array<{ className: string; relation: "extends" | "implements" | "trait" }> = [];
         for (const raw of scope.ancestors) {
@@ -219,6 +222,7 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           if (docMethods.length > 1024) throw new Error("Too many PHPDoc methods");
         }
         items.push({ type: "class", className: scope.className, range: scope.range,
+          ...(scope.classKind !== undefined ? { classKind: scope.classKind as NonNullable<ScipPhpLexicalScope["classKind"]> } : {}),
           nameRange: scope.nameRange, ancestors, propertyDefinitions: definitions,
           constantDefinitions, docMethods });
       } else if (validName(scope.name, 255) && isRange(scope.nameRange)) {
@@ -226,7 +230,8 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           throw new Error("Invalid PHP lexical class identity");
         }
         if (scope.isStatic !== undefined && typeof scope.isStatic !== "boolean"
-          || scope.isConcretePublic !== undefined && typeof scope.isConcretePublic !== "boolean") {
+          || scope.isConcretePublic !== undefined && typeof scope.isConcretePublic !== "boolean"
+          || scope.visibility !== undefined && !["public", "protected", "private"].includes(String(scope.visibility))) {
           throw new Error("Invalid PHP method modifiers");
         }
         const calls: ScipPhpTypedMethodCall[] = [];
@@ -281,6 +286,7 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           ...(scope.className ? { className: scope.className as string } : {}),
           ...(scope.isStatic !== undefined ? { isStatic: scope.isStatic as boolean } : {}),
           ...(scope.isConcretePublic !== undefined ? { isConcretePublic: scope.isConcretePublic as boolean } : {}),
+          ...(scope.visibility !== undefined ? { visibility: scope.visibility as NonNullable<ScipPhpLexicalScope["visibility"]> } : {}),
           ...(calls.length ? { calls } : {}),
           ...(unresolvedCalls.length ? { unresolvedCalls } : {}),
           ...(propertyAccesses.length ? { propertyAccesses } : {}),

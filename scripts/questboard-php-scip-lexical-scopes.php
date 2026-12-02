@@ -457,7 +457,7 @@ foreach ($paths as $relative) {
             if ($node instanceof PhpParser\Node\Stmt\Class_ && $node->extends instanceof PhpParser\Node\Name) {
                 $ancestors[] = ['relation'=>'extends','className'=>$node->extends->toString()];
             }
-            if ($node instanceof PhpParser\Node\Stmt\Class_) {
+            if ($node instanceof PhpParser\Node\Stmt\Class_ || $node instanceof PhpParser\Node\Stmt\Enum_) {
                 foreach ($node->implements as $iface) $ancestors[] = ['relation'=>'implements','className'=>$iface->toString()];
             }
             if ($node instanceof PhpParser\Node\Stmt\Interface_) {
@@ -1575,6 +1575,9 @@ foreach ($paths as $relative) {
                 $this->classStack[] = $context;
                 if ($context['class'] !== null && ($range = $this->range($node)) !== null) {
                     $this->scopes[] = ['type'=>'class','className'=>$context['class'],
+                        'classKind'=>$node instanceof PhpParser\Node\Stmt\Interface_ ? 'interface'
+                            : ($node instanceof PhpParser\Node\Stmt\Trait_ ? 'trait'
+                            : ($node instanceof PhpParser\Node\Stmt\Enum_ ? 'enum' : 'class')),
                         'nameRange'=>$node->name ? $this->range($node->name) : null,
                         'range'=>$range,'ancestors'=>$context['ancestors'],
                         'propertyDefinitions'=>$context['propertyDefinitions'],
@@ -1619,6 +1622,7 @@ foreach ($paths as $relative) {
                 ...($type === 'method' && $context !== null && $context['class'] !== null
                     ? ['className' => $context['class'],
                         'isStatic'=>$node->isStatic(),
+                        'visibility'=>$node->isPrivate() ? 'private' : ($node->isProtected() ? 'protected' : 'public'),
                         'isConcretePublic'=>$node->isPublic() && !$node->isAbstract()] : []),
                 ...($sites['calls'] ? ['calls'=>$sites['calls']] : []),
                 ...($sites['unresolvedCalls'] ? ['unresolvedCalls'=>$sites['unresolvedCalls']] : []),

@@ -140,12 +140,16 @@ export interface CodeSourceLocation {
 export interface CodeEvidence {
   location: CodeSourceLocation;
   label?: string;
-  /** AST-proven invocation receiver, distinct from the inherited declaring class. */
+  /** AST-proven invocation receiver, or the implementing class context of an inherited interface method. */
   receiverClass?: string;
 }
 
 /** Marks an existing containment fact proven by a PHP AST executable scope. */
 export const PHP_AST_CLOSURE_OWNER_EVIDENCE = "PHP AST verified immediate closure owner";
+/** An inherited method satisfies an interface only in the recorded class context. */
+export const PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE = "PHP AST inherited interface implementation";
+/** A method declared on the class that explicitly implements the interface. */
+export const PHP_AST_DIRECT_IMPLEMENTATION_EVIDENCE = "PHP AST verified interface implementation";
 
 export interface CodeClosureOwner {
   id: string;

@@ -3,6 +3,8 @@ import ts from "typescript";
 import {
   CODE_GRAPH_SCHEMA_VERSION,
   PHP_AST_CLOSURE_OWNER_EVIDENCE,
+  PHP_AST_DIRECT_IMPLEMENTATION_EVIDENCE,
+  PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE,
   assertValidCodeGraphSnapshot,
   normalizeCodeLanguage,
   type CodeFidelityLevel,
@@ -70,9 +72,11 @@ export interface ScipPhpLexicalScope {
   nameRange?: readonly [number, number, number, number];
   /** Fully qualified class, resolved by PHP Parser NameResolver. */
   className?: string;
+  classKind?: "class" | "interface" | "trait" | "enum";
   /** PHP Parser verified declaration flags, never inferred from a SCIP method name. */
   isStatic?: boolean;
   isConcretePublic?: boolean;
+  visibility?: "public" | "protected" | "private";
   /** Directly owned AST method calls with a statically proved receiver type. */
   calls?: readonly ScipPhpTypedMethodCall[];
   instantiations?: readonly ScipPhpFileInstantiation[];
@@ -941,6 +945,10 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     range: ScipRange; ownerId: string;
   }>>();
   const phpMethodsByQualifiedName = new Map<string, string | null>();
+  // Separate structural evidence from the existing native call resolver.
+  type DispatchMethod = { id: string | undefined; scope: ScipPhpLexicalScope };
+  const phpDispatchMethods = new Map<string, Map<string, DispatchMethod | null>>();
+  const phpDispatchClasses = new Map<string, { scope: ScipPhpLexicalScope; location: CodeSourceLocation; kind: ScipPhpLexicalScope["classKind"] } | null>();
   const phpClassNodes = new Map<string, string | null>();
   const phpClassAncestors = new Map<string, readonly { className: string; relation: "extends" | "implements" | "trait" }[]>();
   const phpDocVirtualMethods = new Map<string, {
@@ -1009,6 +1017,11 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
           phpClassNodes.set(classKey, matches.length === 1 ? matches[0]!.nodeId : null);
           phpClassAncestors.set(classKey, scope.ancestors ?? []);
           const classId = matches.length === 1 ? matches[0]!.nodeId : undefined;
+          const nativeKind = matches.length === 1 ? nodeBySymbol.get(scopedSymbolKey(document, matches[0]!.symbol))?.kind : undefined;
+          phpDispatchClasses.set(classKey, classId && !phpDispatchClasses.has(classKey) ? {
+            scope, location: nativeLocation(document.relativePath, token),
+            kind: scope.classKind ?? (nativeKind === "class" || nativeKind === "interface" ? nativeKind : undefined),
+          } : null);
           const classDescriptor = matches[0]?.symbol.split(" ").at(-1)?.replaceAll("\\", "/");
           const exactClass = scope.className.replaceAll("\\", "/") + "#";
           if (classId && (classDescriptor === exactClass || classDescriptor?.endsWith("/" + exactClass))) {
@@ -1145,6 +1158,14 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
             && node.name.toLowerCase() === scope.name!.toLowerCase();
         });
         const ownerId = candidates.length === 1 ? candidates[0]!.nodeId : undefined;
+        if (scope.type === "method" && scope.className) {
+          const classKey = scope.className.replace(/^\\+/, "").toLowerCase();
+          const methodKey = scope.name.toLowerCase();
+          let methods = phpDispatchMethods.get(classKey);
+          if (!methods) phpDispatchMethods.set(classKey, methods = new Map());
+          // Unmatched or duplicate AST declarations must block inheritance fallback.
+          methods.set(methodKey, methods.has(methodKey) ? null : { id: ownerId, scope });
+        }
         if (ownerId && scope.type === "method"
           && scope.isStatic !== undefined && scope.isConcretePublic !== undefined) {
           phpConcreteMethodFlags.set(ownerId, {
@@ -1215,13 +1236,105 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       addRelation(relations, child, parent,
         ancestor.relation === "implements" ? "implements" : ancestor.relation === "extends" ? "extends" : "depends_on",
         1, undefined, [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
-      // A method explicitly declared on the child overrides an inherited method.
-      for (const [qualified, methodId] of phpMethodsByQualifiedName) {
-        if (!methodId || !qualified.startsWith(className + "::")) continue;
-        const methodName = qualified.slice(className.length + 2);
-        const ancestorMethod = phpMethodsByQualifiedName.get(ancestor.className.toLowerCase() + "::" + methodName);
-        if (ancestorMethod && ancestorMethod !== methodId) addRelation(relations, methodId, ancestorMethod,
-          "overrides", 1, undefined, [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
+    }
+  }
+  const visibility = (method: DispatchMethod) => method.scope.visibility
+    ?? (method.scope.isConcretePublic === true ? "public" : undefined);
+  // A unique class-only chain is sufficient for inherited method lookup. Trait
+  // adaptations are not represented here; fail closed instead of guessing.
+  function classMethod(className: string, name: string): { method: DispatchMethod; declaringClass: string } | undefined {
+    const visited = new Set<string>();
+    let current = className;
+    while (!visited.has(current) && visited.size < 24) {
+      visited.add(current);
+      const declaration = phpDispatchClasses.get(current);
+      if (!declaration || (declaration.kind !== "class"
+        && !(current === className && declaration.kind === "enum"))) return undefined;
+      const methods = phpDispatchMethods.get(current);
+      if (methods?.has(name)) {
+        const method = methods.get(name);
+        return method?.id ? { method, declaringClass: current } : undefined;
+      }
+      // Enums may implement interfaces directly, but cannot inherit a class.
+      if (declaration.kind === "enum") return undefined;
+      const ancestors = declaration.scope.ancestors ?? [];
+      if (ancestors.some(entry => entry.relation === "trait")) return undefined;
+      const parents = ancestors.filter(entry => entry.relation === "extends");
+      if (parents.length !== 1) return undefined;
+      current = parents[0]!.className.toLowerCase();
+    }
+    return undefined;
+  }
+  const hierarchyProvenance = [{ providerId: "questboard-php-ast", fidelity: "syntax" as const, freshness: "fresh" as const }];
+  for (const [className, declaration] of phpDispatchClasses) {
+    if (!declaration || (declaration.kind !== "class" && declaration.kind !== "enum")) continue;
+    const ancestors = declaration.scope.ancestors ?? [];
+    const parents = declaration.kind === "class" ? ancestors.filter(entry => entry.relation === "extends") : [];
+    if (parents.length === 1) for (const [name, method] of phpDispatchMethods.get(className) ?? []) {
+      if (!method?.id || name === "__construct" || name === "__destruct") continue;
+      const parent = classMethod(parents[0]!.className.toLowerCase(), name)?.method;
+      const childVisibility = visibility(method);
+      if (!parent?.id || !childVisibility || childVisibility === "private"
+        || !visibility(parent) || visibility(parent) === "private"
+        || (visibility(parent) === "public" && childVisibility !== "public")
+        || method.scope.isStatic === undefined || method.scope.isStatic !== parent.scope.isStatic) continue;
+      addRelation(relations, method.id, parent.id, "overrides", 1, undefined, hierarchyProvenance);
+    }
+    // Interface contracts may be inherited from another interface. Associate
+    // the actual declaring method, not a fabricated method on the child class.
+    const contracts = ancestors.filter(entry => entry.relation === "implements")
+      .map(entry => ({ name: entry.className.toLowerCase(), depth: 0, declaredOn: className, traitBarrier: false }));
+    // A contextual binding on a shared base cannot be followed through all
+    // overrides. Recover direct declarations on actual descendants of the
+    // implementing class using the verified class chain, not method names.
+    if (phpDispatchMethods.get(className)?.size) {
+      const seenClasses = new Set([className]);
+      let nextParents = parents;
+      let traitBarrier = false;
+      while (nextParents.length === 1 && seenClasses.size < 24) {
+        const parentName = nextParents[0]!.className.toLowerCase();
+        if (seenClasses.has(parentName)) break;
+        seenClasses.add(parentName);
+        const parent = phpDispatchClasses.get(parentName);
+        if (!parent || parent.kind !== "class") break;
+        const entries = parent.scope.ancestors ?? [];
+        for (const entry of entries) if (entry.relation === "implements") {
+          contracts.push({ name: entry.className.toLowerCase(), depth: 0, declaredOn: parentName, traitBarrier });
+        }
+        traitBarrier ||= entries.some(entry => entry.relation === "trait");
+        nextParents = entries.filter(entry => entry.relation === "extends");
+      }
+    }
+    const visited = new Set<string>();
+    for (let cursor = 0; cursor < contracts.length; cursor++) {
+      const contract = contracts[cursor]!;
+      if (visited.has(contract.name) || contract.depth >= 24) continue;
+      visited.add(contract.name);
+      const iface = phpDispatchClasses.get(contract.name);
+      if (!iface || iface.kind !== "interface") continue;
+      for (const [name, method] of phpDispatchMethods.get(contract.name) ?? []) {
+        if (!method?.id || name === "__construct" || name === "__destruct" || visibility(method) !== "public") continue;
+        if (contract.declaredOn !== className) {
+          // A trait barrier can prevent a verified override path even when
+          // the ancestor declares the method. The child's own public method
+          // and inherited interface contract still prove a direct binding.
+          if (!phpDispatchMethods.get(className)?.get(name)?.id
+            || (!contract.traitBarrier && phpDispatchMethods.get(contract.declaredOn)?.get(name)?.id)) continue;
+        }
+        const implementation = classMethod(className, name);
+        if (!implementation?.method.id
+          || visibility(implementation.method) !== "public" || method.scope.isStatic === undefined
+          || implementation.method.scope.isStatic !== method.scope.isStatic) continue;
+        const inherited = implementation.declaringClass !== className;
+        // A directly declared abstract method is a contract navigation bridge,
+        // not a confirmed call. Inherited bindings still require a concrete method.
+        if (inherited && implementation.method.scope.isConcretePublic !== true) continue;
+        addRelation(relations, implementation.method.id, method.id, "implements", 1,
+          [{ location: declaration.location, label: inherited ? PHP_AST_INHERITED_IMPLEMENTATION_EVIDENCE : PHP_AST_DIRECT_IMPLEMENTATION_EVIDENCE,
+            ...(inherited ? { receiverClass: declaration.scope.className! } : {}) }], hierarchyProvenance);
+      }
+      for (const parent of iface.scope.ancestors ?? []) if (parent.relation === "extends") {
+        contracts.push({ name: parent.className.toLowerCase(), depth: contract.depth + 1, declaredOn: contract.declaredOn, traitBarrier: contract.traitBarrier });
       }
     }
   }

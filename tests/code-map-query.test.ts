@@ -596,6 +596,21 @@ test("HTTP and MCP share the same bounded Code Map query surface", async () => {
     assert.equal(httpDispatch.body.query.dispatchNavigation.interpretation, "possible_dispatch_not_confirmed_calls");
     assert.deepEqual(JSON.parse((mcpDispatch.result.content as Array<{ text: string }>)[0]?.text ?? "{}").query,
       httpDispatch.body.query);
+    assert.equal(httpDispatch.body.query.totalCountLowerBound, httpDispatch.body.query.totalCount);
+    assert.match(httpDispatch.body.query.relationSetId, /^[a-f0-9]{64}$/);
+    // Even without a persisted snapshot, both adapters must transport and
+    // validate the set pin, rather than silently discard it.
+    const samePin = { ...dispatchInput, offset: 0, expectedRelationSetId: httpDispatch.body.query.relationSetId };
+    const httpPinned = await json(queryUrl, { method: "POST", body: JSON.stringify(samePin) });
+    const mcpPinned = await mcp(baseUrl, 7, "tools/call", {
+      name: "questboard_query_code_map", arguments: { projectId: project.id, ...samePin },
+    });
+    assert.equal(httpPinned.response.status, 200);
+    assert.deepEqual(JSON.parse((mcpPinned.result.content as Array<{ text: string }>)[0]?.text ?? "{}").query,
+      httpPinned.body.query);
+    const changedPin = await json(queryUrl, { method: "POST", body: JSON.stringify({ ...samePin, depth: 3 }) });
+    assert.equal(changedPin.response.status, 409);
+    assert.equal(changedPin.body.error.code, "code_map_snapshot_changed");
 
     for (const input of [
       { operation: "relations", nodeId: "method-run", semantic: "callers", compact: true, offset: 0 },

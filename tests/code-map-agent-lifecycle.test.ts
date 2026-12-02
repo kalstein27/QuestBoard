@@ -98,6 +98,9 @@ test("agent Code Map lifecycle starts bounded jobs, reuses in-flight refresh, an
     assert.equal(before.codeMap.available, true);
     assert.equal(before.codeMap.rootPathConfigured, true);
     assert.equal(before.codeMap.indexed, false);
+    assert.equal("legacyProjection" in before.codeMap, false);
+    assert.equal("projectionQuality" in before.codeMap, false);
+    assert.equal("projectionKind" in before.codeMap, false);
     assert.deepEqual(before.codeMap.recommendedNextAction, {
       tool: "questboard_refresh_code_map",
       args: { projectId: project.id },
@@ -156,15 +159,13 @@ test("agent Code Map lifecycle starts bounded jobs, reuses in-flight refresh, an
     assert.equal(after.codeMap.nodeCount, 2);
     assert.equal(after.codeMap.relationCount, 1);
     assert.equal(after.codeMap.indexedAt, "2026-09-29T08:00:01.000Z");
-    assert.deepEqual(after.codeMap.projectionQuality, {
-      status: "sparse",
-      reason: "no_groups",
-      groupCount: 0,
-      relationCount: 0,
-    });
     assert.deepEqual(after.codeMap.legacyProjection, {
-      kind: "legacy_six_role", quality: after.codeMap.projectionQuality, measuresSourceStructure: false,
+      kind: "legacy_six_role",
+      quality: { status: "sparse", reason: "no_groups", groupCount: 0, relationCount: 0 },
+      measuresSourceStructure: false,
     });
+    assert.equal("projectionQuality" in after.codeMap, false);
+    assert.equal("projectionKind" in after.codeMap, false);
     assert.equal((after.codeMap.sourceStructure as { qualityStatus: string }).qualityStatus, "not_evaluated_in_status");
     assert.deepEqual(after.codeMap.recommendedNextAction, {
       tool: "questboard_query_code_map",
@@ -330,6 +331,14 @@ test("MCP and bounded HTTP lifecycle routes share the agent Code Map refresh sem
     }) as { result: { structuredContent: { codeMap: Record<string, unknown> }; isError?: boolean } };
     assert.equal(mcpLastGoodStatus.result.isError, undefined);
     assert.equal(mcpLastGoodStatus.result.structuredContent.codeMap.indexed, true);
+    const lastGoodCodeMap = mcpLastGoodStatus.result.structuredContent.codeMap;
+    assert.equal("projectionQuality" in lastGoodCodeMap, false);
+    assert.equal("projectionKind" in lastGoodCodeMap, false);
+    assert.deepEqual(lastGoodCodeMap.legacyProjection, {
+      kind: "legacy_six_role",
+      quality: { status: "sparse", reason: "no_groups", groupCount: 0, relationCount: 0 },
+      measuresSourceStructure: false,
+    });
     assert.deepEqual(mcpLastGoodStatus.result.structuredContent.codeMap.recommendedNextAction, {
       tool: "questboard_query_code_map",
       args: { projectId: mcpProject.id, operation: "find_nodes", limit: 20 },
@@ -359,6 +368,10 @@ test("MCP and bounded HTTP lifecycle routes share the agent Code Map refresh sem
     assert.equal(httpLastGoodStatus.response.status, 200);
     assert.equal(httpLastGoodStatus.body.codeMap.indexed, true);
     assert.equal(httpLastGoodStatus.body.codeMap.nodeCount, 2);
+    assert.equal("projectionQuality" in httpLastGoodStatus.body.codeMap, false);
+    assert.equal("projectionKind" in httpLastGoodStatus.body.codeMap, false);
+    assert.deepEqual(httpLastGoodStatus.body.codeMap.legacyProjection, lastGoodCodeMap.legacyProjection);
+    assert.deepEqual(httpLastGoodStatus.body.codeMap.sourceStructure, lastGoodCodeMap.sourceStructure);
     assert.deepEqual(httpLastGoodStatus.body.codeMap.recommendedNextAction, {
       tool: "questboard_query_code_map",
       args: { projectId: httpProject.id, operation: "find_nodes", limit: 20 },

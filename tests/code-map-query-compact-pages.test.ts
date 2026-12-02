@@ -58,6 +58,8 @@ test("B1: compact call trace pages use exact snapshot pinning with stable offset
   assert.equal(page0.offset,0);
   assert.equal(page0.hasMore,true);
   assert.equal(page0.nextOffset,2);
+  assert.equal(page0.totalCountLowerBound,3);
+  assert.ok(page0.relationSetId);
   assert.equal(page0.nodes.length,0);
   assert.equal(page0.relations.length,0);
   assert.deepEqual(page0.compactRelations?.map(r=>r.from),["n0","n1"]);
@@ -68,7 +70,7 @@ test("B1: compact call trace pages use exact snapshot pinning with stable offset
   }).length);
   const page1=queryCodeGraph(g,"scip-php",{
     operation:"call_trace",nodeId:"n0",direction:"outgoing",depth:4,limit:2,
-    compact:true,offset:2,expectedSnapshotId:"exact-snapshot",expectedSourceIndexedAt:g.indexedAt,
+    compact:true,offset:2,expectedSnapshotId:"exact-snapshot",expectedSourceIndexedAt:g.indexedAt,expectedRelationSetId:page0.relationSetId!,
   });
   assert.equal(page1.operation,"call_trace");
   assert.deepEqual(page1.compactRelations?.map(r=>r.from),["n2","n3"]);
@@ -108,10 +110,12 @@ test("C1 exact call trace count preserves page order and excludes non-call and n
   ];
   for(const {direction,depth,ids} of cases){
     const input={...base,direction,depth};
+    const first=queryCodeGraph(g,"scip-php",input);
+    assert.equal(first.operation,"call_trace");
     let offset=0;
     const seen:string[]=[];
     while(true){
-      const pins={offset,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt};
+      const pins={offset,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt,expectedRelationSetId:first.relationSetId!};
       const bounded=queryCodeGraph(g,"scip-php",{...input,...pins});
       const exact=queryCodeGraph(g,"scip-php",{...input,...pins,includeTotalCount:true});
       assert.equal(bounded.operation,"call_trace");assert.equal(exact.operation,"call_trace");
@@ -121,12 +125,14 @@ test("C1 exact call trace count preserves page order and excludes non-call and n
       assert.equal(exact.hasMore,bounded.hasMore);
       assert.equal(exact.nextOffset,bounded.nextOffset);
       assert.equal(bounded.totalCount,bounded.hasMore?null:ids.length);
+      assert.equal(bounded.totalCountLowerBound,Math.min(ids.length,offset+input.limit+1));
+      assert.equal(exact.totalCountLowerBound,ids.length);
       seen.push(...exact.compactRelations!.map(r=>r.id));
       if(!exact.hasMore)break;
       offset=exact.nextOffset!;
     }
     assert.deepEqual(seen.sort(),ids.sort());
-    const beyond=queryCodeGraph(g,"scip-php",{...input,offset:50,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt,includeTotalCount:true});
+    const beyond=queryCodeGraph(g,"scip-php",{...input,offset:50,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt,expectedRelationSetId:first.relationSetId!,includeTotalCount:true});
     assert.equal(beyond.operation,"call_trace");assert.equal(beyond.totalCount,ids.length);
     assert.equal(beyond.returnedCount,0);assert.equal(beyond.hasMore,false);
   }
@@ -134,6 +140,7 @@ test("C1 exact call trace count preserves page order and excludes non-call and n
   assert.equal(empty.operation,"call_trace");assert.equal(empty.totalCount,0);
   const legacy=queryCodeGraph(g,"scip-php",{operation:"call_trace",nodeId:"n0",direction:"outgoing",depth:1,limit:2});
   assert.equal(legacy.operation,"call_trace");assert.equal(legacy.totalCount,null);
+  assert.equal(legacy.totalCountLowerBound,3);
   const verbose=queryCodeGraph(g,"scip-php",{operation:"call_trace",nodeId:"n0",direction:"outgoing",depth:1,limit:2,includeTotalCount:true});
   assert.equal(verbose.operation,"call_trace");assert.equal(verbose.totalCount,3);assert.equal(verbose.relations.length,2);
   assert.throws(()=>queryCodeGraph(g,"scip-php",{operation:"relations",nodeId:"n0",includeTotalCount:true}),/only for call_trace/);
@@ -142,11 +149,49 @@ test("C1 exact call trace count preserves page order and excludes non-call and n
 test("B1: continuation refuses unpinned and changed snapshots and bad offsets",()=>{
   const g=graph();
   const base={operation:"call_trace" as const,nodeId:"n0",direction:"outgoing" as const,depth:3,limit:2,compact:true};
+  const first=queryCodeGraph(g,"scip-php",base);
+  assert.equal(first.operation,"call_trace");
   assert.throws(()=>queryCodeGraph(g,"scip-php",{...base,offset:2}),/requires expectedSnapshotId/);
   assert.throws(()=>queryCodeGraph(g,"scip-php",{
-    ...base,offset:2,expectedSnapshotId:"stable",expectedSourceIndexedAt:"yesterday",
+    ...base,offset:2,expectedSnapshotId:"stable",expectedSourceIndexedAt:"yesterday",expectedRelationSetId:first.relationSetId!,
   }),/indexedAt changed/);
   assert.throws(()=>queryCodeGraph(g,"scip-php",{...base,offset:-1}),/offset must be/);
+});
+ 
+test("call_trace continuation rejects changed overlay and normalized query without a new native snapshot",()=>{
+  const g=graph(5);
+  const call=(id:string,to:string)=>({id,from:"n0",to,kind:"calls" as const,confidence:1});
+  g.relations=[call("b","n2"),call("c","n3"),call("d","n4")];
+  const input={operation:"call_trace" as const,nodeId:"n0",direction:"outgoing" as const,depth:1,limit:2,compact:true};
+  const first=queryCodeGraph(g,"scip-php",input);
+  assert.equal(first.operation,"call_trace");
+  const pins={offset:2,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt,expectedRelationSetId:first.relationSetId!};
+  assert.deepEqual(first.compactRelations?.map(r=>r.id),["b","c"]);
+  const next=queryCodeGraph(g,"scip-php",{...input,...pins});
+  assert.equal(next.operation,"call_trace");
+  assert.deepEqual(next.compactRelations?.map(r=>r.id),["d"]);
+  assert.equal(next.totalCountLowerBound,3);
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,offset:2,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt}),/requires.*expectedRelationSetId/);
+  for(const change of [{nodeId:"n2"},{direction:"both" as const},{depth:2}]){
+    assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,...pins,...change}),/result set changed/);
+  }
+  g.relations=[...g.relations,{...call("manual:read","n1"),kind:"reads"}];
+  assert.deepEqual(queryCodeGraph(g,"scip-php",{...input,...pins}),next);
+  g.relations=[...g.relations,call("manual:a","n1")];
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,...pins}),/result set changed/);
+  const restarted=queryCodeGraph(g,"scip-php",input);
+  assert.equal(restarted.operation,"call_trace");
+  assert.deepEqual(restarted.compactRelations?.map(r=>r.id),["manual:a","b"]);
+  const restartedPins={...pins,expectedRelationSetId:restarted.relationSetId!};
+  const tail=queryCodeGraph(g,"scip-php",{...input,...restartedPins});
+  assert.equal(tail.operation,"call_trace");
+  assert.deepEqual(tail.compactRelations?.map(r=>r.id),["c","d"]);
+  assert.equal(tail.totalCount,4);
+  assert.equal(tail.totalCountLowerBound,4);
+  g.relations=g.relations.map(r=>r.id==="manual:a"?{...r,confidence:0.5}:r);
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,...restartedPins}),/result set changed/);
+  g.relations=g.relations.filter(r=>r.id!=="manual:a");
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{...input,...restartedPins}),/result set changed/);
 });
 
 test("C3 dispatch navigation separates original calls from explicit method implementation paths",()=>{
