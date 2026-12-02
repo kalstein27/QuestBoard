@@ -76,6 +76,8 @@ export interface ScipPhpLexicalScope {
   /** PHP Parser verified declaration flags, never inferred from a SCIP method name. */
   isStatic?: boolean;
   isConcretePublic?: boolean;
+  /** Internal PHP bridge fact for reusing explicit static factory returns. */
+  fileStaticReturnClass?: string;
   visibility?: "public" | "protected" | "private";
   /** Directly owned AST method calls with a statically proved receiver type. */
   calls?: readonly ScipPhpTypedMethodCall[];
@@ -153,7 +155,7 @@ export interface NormalizeScipGraphInput {
   phpDiscoveredFilePaths?: readonly string[];
   /** Verified PHP AST extents; SCIP PHP currently emits no enclosingRange. */
   phpLexicalScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
-  /** AST structural scopes for non-SCIP migrations/routes; never semantic facts. */
+  /** AST scopes for omitted scripts; only exact native-target file calls can be recovered. */
   phpSyntaxOnlyScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
   providerId?: string;
   fidelity?: CodeFidelityLevel;
@@ -1705,19 +1707,69 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
         label: "PHP AST file-level new with verified class declaration" }],
       [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
   }
-  // Native SCIP alone supplies PHP semantic facts. Unindexed migrations, routes,
-  // bootstrap and entrypoint files contribute lexical containment only.
+  // Omitted documents never gain native semantic coverage. Only their
+  // verified top-level calls to native declarations may add syntax facts.
   const phpSyntaxOnlyNodes: CodeNode[] = [];
   const phpSyntaxOnlyFiles: CodeNode[] = [];
+  const omittedUnresolvedSites = new Map<string, string>();
   if (providerId === "scip-php" && input.phpSyntaxOnlyScopes) {
     const nativePaths = new Set(input.index.documents.map((document) => document.relativePath));
     for (const [path, scopes] of input.phpSyntaxOnlyScopes) {
       if (nativePaths.has(path) || !/^(?:(?:database\/migrations|routes|bootstrap|dev|public)\/).+\.php$/.test(path)) continue;
       const structural = scopes.filter((scope) => scope.type !== "file");
-      if (!structural.length) continue;
       const fileIdentity = "file:" + path;
       const fileId = stableId("node", fileIdentity);
       const syntaxProvenance = [{ providerId: "questboard-php-ast", fidelity: "syntax" as const, freshness: "fresh" as const }];
+      const fileScopes = scopes.filter(scope => scope.type === "file");
+      const fileScope = fileScopes.length === 1 ? fileScopes[0] : undefined;
+      let hasFileCalls = false;
+      if (fileScope && /^(?:public|routes|bootstrap|dev)\//.test(path)) {
+        const extent = tupleRange(fileScope.range);
+        const barriers = structural.map(scope => tupleRange(scope.range));
+        const topLevel = (range: ScipRange) => rangeContains(extent, range)
+          && !barriers.some(barrier => rangeContains(barrier, range));
+        const bySite = new Map<string, ScipPhpTypedMethodCall[]>();
+        for (const call of fileScope.calls ?? []) {
+          const range = tupleRange(call.nameRange);
+          if (!topLevel(range)) continue;
+          const key = tokenKey(range);
+          const list = bySite.get(key) ?? [];
+          list.push(call);
+          bySite.set(key, list);
+        }
+        const unresolved = (name: string, range: ScipRange) =>
+          omittedUnresolvedSites.set([path, tokenKey(range), name.toLowerCase()].join(":"), name.toLowerCase());
+        for (const call of fileScope.unresolvedCalls ?? []) {
+          const range = tupleRange(call.nameRange);
+          if (topLevel(range)) unresolved(call.name, range);
+        }
+        for (const calls of bySite.values()) {
+          const call = calls[0]!;
+          const range = tupleRange(call.nameRange);
+          // An omitted document has no native occurrence to arbitrate ambiguity.
+          // Require a single native-declared receiver and direct public method,
+          // explicit dispatch style, and a PHP AST/SCIP-aligned definition.
+          const classKey = call.className.replace(/^\\+/, "").toLowerCase();
+          const declaration = phpDispatchClasses.get(classKey);
+          const method = phpDispatchMethods.get(classKey)?.get(call.name.toLowerCase());
+          const target = method?.id;
+          if (calls.length !== 1 || call.evidenceSource !== "native" || !call.callStyle
+            || !declaration || declaration.kind === "trait" || !method || !target
+            || method.scope.visibility !== "public"
+            || method.scope.isStatic !== (call.callStyle === "static")
+            || phpMethodsByQualifiedName.get(qualifiedMethodKey(call.className, call.name)) !== target) {
+            unresolved(call.name, range);
+            continue;
+          }
+          omittedUnresolvedSites.delete([path, tokenKey(range), call.name.toLowerCase()].join(":"));
+          hasFileCalls = true;
+          addRelation(relations, fileId, target, "calls", 1,
+            [{ location: nativeLocation(path, range), receiverClass: call.className,
+              label: "PHP AST file-level call in non-SCIP document; native-verified method target" }],
+            syntaxProvenance);
+        }
+      }
+      if (!structural.length && !hasFileCalls) continue;
       phpSyntaxOnlyFiles.push({ id: fileId, kind: "file", name: path.split("/").at(-1)!,
         canonicalIdentity: fileIdentity, language: "php", location: { path }, provenance: syntaxProvenance });
       const entries = structural.map((scope) => {
@@ -1755,6 +1807,9 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   for (const [key, site] of phpUnresolvedSites) {
     if (resolvedPhpSites.has(key)) continue;
     const name = site.name.toLowerCase();
+    unresolvedCounts.set(name, (unresolvedCounts.get(name) ?? 0) + 1);
+  }
+  for (const name of omittedUnresolvedSites.values()) {
     unresolvedCounts.set(name, (unresolvedCounts.get(name) ?? 0) + 1);
   }
   const snapshot: CodeGraphSnapshot = {

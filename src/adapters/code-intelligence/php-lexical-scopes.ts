@@ -234,6 +234,9 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           || scope.visibility !== undefined && !["public", "protected", "private"].includes(String(scope.visibility))) {
           throw new Error("Invalid PHP method modifiers");
         }
+        if (scope.fileStaticReturnClass !== undefined && (scope.type !== "method" || !scope.className
+          || scope.isStatic !== true || scope.visibility !== "public" || scope.isConcretePublic !== true
+          || !validName(scope.fileStaticReturnClass, 1024))) throw new Error("Invalid PHP factory return");
         const calls: ScipPhpTypedMethodCall[] = [];
         if (scope.calls !== undefined && !Array.isArray(scope.calls)) throw new Error("Invalid PHP typed calls");
         for (const raw of (scope.calls ?? []) as unknown[]) {
@@ -286,6 +289,7 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           ...(scope.className ? { className: scope.className as string } : {}),
           ...(scope.isStatic !== undefined ? { isStatic: scope.isStatic as boolean } : {}),
           ...(scope.isConcretePublic !== undefined ? { isConcretePublic: scope.isConcretePublic as boolean } : {}),
+          ...(scope.fileStaticReturnClass !== undefined ? { fileStaticReturnClass: scope.fileStaticReturnClass as string } : {}),
           ...(scope.visibility !== undefined ? { visibility: scope.visibility as NonNullable<ScipPhpLexicalScope["visibility"]> } : {}),
           ...(calls.length ? { calls } : {}),
           ...(unresolvedCalls.length ? { unresolvedCalls } : {}),
@@ -319,11 +323,29 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
   return scopes;
 }
 
+/** Reuse only unique native-document class declarations and explicit factory return types. */
+export function phpFileStaticReturnContext(scopes: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>): Record<string, string> {
+  const classes = new Map<string, number>();
+  for (const items of scopes.values()) for (const scope of items) {
+    if (scope.type === "class" && scope.className) {
+      const key = scope.className.toLowerCase();
+      classes.set(key, (classes.get(key) ?? 0) + 1);
+    }
+  }
+  const returns = new Map<string, string | null>();
+  for (const items of scopes.values()) for (const scope of items) {
+    if (scope.type !== "method" || !scope.className || !scope.name || classes.get(scope.className.toLowerCase()) !== 1) continue;
+    const key = (scope.className + "::" + scope.name).toLowerCase();
+    returns.set(key, returns.has(key) ? null : scope.fileStaticReturnClass ?? null);
+  }
+  return Object.fromEntries([...returns].filter((entry): entry is [string, string] => entry[1] !== null));
+}
+
 /** Strict read-only PHP Parser 5 lexical extents used only with real SCIP PHP facts. */
 export async function extractPhpLexicalScopes(
   canonicalRoot: string,
   documentPaths: readonly string[],
-  options: { phpExecutable?: string; timeoutMs?: number } = {},
+  options: { phpExecutable?: string; timeoutMs?: number; fileStaticReturns?: Readonly<Record<string, string>> } = {},
 ): Promise<ReadonlyMap<string, readonly ScipPhpLexicalScope[]>> {
   // macOS /tmp is a symlink to /private/tmp. Always pass a canonical root to
   // the PHP reader so it can enforce a strict path containment boundary.
@@ -331,7 +353,11 @@ export async function extractPhpLexicalScopes(
   const paths = [...new Set(documentPaths.filter((path) => path.toLowerCase().endsWith(".php")))];
   if (!paths.length) return new Map();
   if (paths.length > 10000) throw new Error("SCIP PHP lexical document count exceeds cap");
-  const payload = JSON.stringify(paths);
+  const originalPayload = JSON.stringify(paths);
+  const contextPayload = options.fileStaticReturns && Object.keys(options.fileStaticReturns).length
+    ? JSON.stringify({ paths, fileStaticReturns: options.fileStaticReturns }) : originalPayload;
+  // Optional factory context must not invalidate an otherwise supported index.
+  const payload = Buffer.byteLength(contextPayload) <= MAX_INPUT_BYTES ? contextPayload : originalPayload;
   if (Buffer.byteLength(payload) > MAX_INPUT_BYTES) throw new Error("SCIP PHP lexical input exceeds cap");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 180_000) {

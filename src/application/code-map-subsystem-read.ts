@@ -5,6 +5,7 @@ import type { CodeArchitectureProjection } from "./code-map-projection.js";
 import {
   CODE_SOURCE_SUBSYSTEM_RELATION_KINDS,
   deriveCodeSourceSubsystems,
+  phpFileCallOwnerIds,
   type CodeSourceSubsystemRelationKind,
 } from "./code-map-subsystems.js";
 import { CodeMapQueryError } from "./code-map-query.js";
@@ -377,9 +378,10 @@ export function createCodeSourceSubsystemRead(
     };
   });
 
-  const eligible = new Set(
-    graph.nodes.filter(isEligibleProjectLocalSymbol).map((node) => node.id),
-  );
+  const eligible = new Set([
+    ...graph.nodes.filter(isEligibleProjectLocalSymbol).map((node) => node.id),
+    ...phpFileCallOwnerIds(graph),
+  ]);
   const compatibilityRepresented = new Set(
     compatibilityProjection.nodes.flatMap((node) =>
       node.memberNodeIds.filter((nodeId) => eligible.has(nodeId))),

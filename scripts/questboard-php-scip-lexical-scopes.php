@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Trusted, read-only PHP Parser 5 bridge for the QuestBoard SCIP PHP adapter.
-// Input (stdin): JSON array of native SCIP document-relative PHP paths.
+// Input (stdin): JSON path list, or document paths plus verified factory returns.
 // Output (stdout): lexical scopes and bounded, type-proven method call sites; never code text.
 // Keep all untrusted project files within the caller's canonical project root.
 if (count($argv) !== 2 || !is_dir($argv[1])) {
@@ -21,8 +21,17 @@ if ($input === false || strlen($input) > 1024 * 1024) {
     exit(2);
 }
 $paths = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
+$externalFileReturns = [];
+if (is_array($paths) && !array_is_list($paths)) {
+    $externalFileReturns = $paths['fileStaticReturns'] ?? null;
+    $paths = $paths['paths'] ?? null;
+}
 if (!is_array($paths) || !array_is_list($paths) || count($paths) > 10000) {
     fwrite(STDERR, "Invalid PHP scope document list\n");
+    exit(2);
+}
+if (!is_array($externalFileReturns) || count($externalFileReturns) > 150000) {
+    fwrite(STDERR, "Invalid PHP factory return context\n");
     exit(2);
 }
 $parser = (new PhpParser\ParserFactory())->createForNewestSupportedVersion();
@@ -273,6 +282,18 @@ foreach ($paths as $relative) {
     }
 }
 
+// Reuse the first extraction's explicit factory returns without re-reading
+// every native document. Local declarations cannot shadow external facts.
+foreach ($externalFileReturns as $key => $return) {
+    if (!is_string($key) || !is_string($return) || $return === ''
+        || strlen($key) > 1280 || strlen($return) > 1024 || !str_contains($key, '::')) {
+        fwrite(STDERR, "Invalid PHP factory return entry\n");
+        exit(2);
+    }
+    $classKey = explode('::', $key, 2)[0];
+    $fileStaticReturns[$key] = array_key_exists($classKey, $classAncestors)
+        || array_key_exists($key, $fileStaticReturns) ? null : $return;
+}
 foreach ($paths as $relative) {
     if (!is_string($relative) || strlen($relative) > 1024
         || str_contains($relative, "\0")
@@ -1442,6 +1463,7 @@ foreach ($paths as $relative) {
                 if ($expr instanceof PhpParser\Node\Expr\New_)
                     return qbPhpName($expr->class);
                 if ($expr instanceof PhpParser\Node\Expr\StaticCall
+                    && !$expr->isFirstClassCallable()
                     && $expr->name instanceof PhpParser\Node\Identifier) {
                     $class = qbPhpName($expr->class);
                     return $class === null ? null
@@ -1449,13 +1471,18 @@ foreach ($paths as $relative) {
                 }
                 return null;
             };
-            $walk = function($part, array &$known) use (&$walk, $receiverClass, &$calls, &$unresolved, &$instantiations, &$constantReads,&$namespace,&$aliases,$unsafe): void {
+            $walk = function($part, array &$known, bool $standaloneAssignment = false) use (&$walk, $receiverClass, &$calls, &$unresolved, &$instantiations, &$constantReads,&$namespace,&$aliases,$unsafe): void {
                 if (is_array($part)) { foreach ($part as $entry) $walk($entry, $known); return; }
                 if (!$part instanceof PhpParser\Node) return;
                 if ($part instanceof PhpParser\Node\Stmt\ClassLike
                     || $part instanceof PhpParser\Node\FunctionLike) return;
                 if ($part instanceof PhpParser\Node\Stmt\Use_ || $part instanceof PhpParser\Node\Stmt\GroupUse
                     || $part instanceof PhpParser\Node\Stmt\Const_) return;
+                if ($part instanceof PhpParser\Node\Stmt\Expression
+                    && $part->expr instanceof PhpParser\Node\Expr\Assign) {
+                    $walk($part->expr, $known, true);
+                    return;
+                }
                 if ($part instanceof PhpParser\Node\Expr\ClassConstFetch
                     && $part->class instanceof PhpParser\Node\Name
                     && $part->name instanceof PhpParser\Node\Identifier
@@ -1469,7 +1496,8 @@ foreach ($paths as $relative) {
                 }
                 if ($part instanceof PhpParser\Node\Stmt\Foreach_) {
                     $walk($part->expr,$known);
-                    $branchKnown=$known;
+                    // An earlier iteration can have changed any binding.
+                    $branchKnown=[];
                     foreach ([$part->keyVar,$part->valueVar] as $bound)
                         if ($bound instanceof PhpParser\Node\Expr\Variable && is_string($bound->name)) unset($branchKnown[$bound->name]);
                     if (!$part->byRef && $part->valueVar instanceof PhpParser\Node\Expr\Variable && is_string($part->valueVar->name)) {
@@ -1488,16 +1516,15 @@ foreach ($paths as $relative) {
                     return;
                 }
                 if ($part instanceof PhpParser\Node\Stmt\TryCatch) {
-                    // A catch starts from the state before entering try.
-                    // Assignments later in try may never execute if it throws.
+                    // Exceptions can occur after any assignment in try.
                     $tryKnown = $known;
                     $walk($part->stmts, $tryKnown);
                     foreach ($part->catches as $catch) {
-                        $catchKnown = $known;
+                        $catchKnown = [];
                         $walk($catch, $catchKnown);
                     }
                     if ($part->finally !== null) {
-                        $finallyKnown = $known;
+                        $finallyKnown = [];
                         $walk($part->finally, $finallyKnown);
                     }
                     $known = [];
@@ -1505,13 +1532,38 @@ foreach ($paths as $relative) {
                 }
                 // Values assigned in conditional or loop branches cannot escape
                 // as a single proven type. Invalidate known top-level variables.
-                if ($part instanceof PhpParser\Node\Stmt\If_
-                    || $part instanceof PhpParser\Node\Stmt\For_
+                if ($part instanceof PhpParser\Node\Stmt\If_) {
+                    $walk($part->cond, $known);
+                    $branchKnown = $known;
+                    $walk($part->stmts, $branchKnown);
+                    foreach ($part->elseifs as $elseif) {
+                        $branchKnown = [];
+                        $walk($elseif, $branchKnown);
+                    }
+                    if ($part->else !== null) {
+                        $branchKnown = $part->elseifs ? [] : $known;
+                        $walk($part->else, $branchKnown);
+                    }
+                    $known = [];
+                    return;
+                }
+                if ($part instanceof PhpParser\Node\Stmt\For_
                     || $part instanceof PhpParser\Node\Stmt\While_
                     || $part instanceof PhpParser\Node\Stmt\Do_
                     || $part instanceof PhpParser\Node\Stmt\Switch_) {
-                    $branchKnown = $known;
-                    foreach ($part->getSubNodeNames() as $field) $walk($part->$field, $branchKnown);
+                    // A single linear pass is not a loop fixed point or a
+                    // switch fallthrough proof. Keep each region independent.
+                    foreach ($part->getSubNodeNames() as $field) {
+                        if ($field === 'cases') {
+                            foreach ($part->$field as $case) {
+                                $branchKnown = [];
+                                $walk($case, $branchKnown);
+                            }
+                        } else {
+                            $branchKnown = [];
+                            $walk($part->$field, $branchKnown);
+                        }
+                    }
                     $known = [];
                     return;
                 }
@@ -1519,8 +1571,11 @@ foreach ($paths as $relative) {
                     && $part->var instanceof PhpParser\Node\Expr\Variable
                     && is_string($part->var->name)) {
                     $walk($part->expr, $known);
-                    $class = $part->expr instanceof PhpParser\Node\Expr\New_
-                        ? qbPhpName($part->expr->class) : null;
+                    $class = $standaloneAssignment && $part->expr instanceof PhpParser\Node\Expr\New_
+                        ? qbPhpName($part->expr->class)
+                        : ($standaloneAssignment && $part->expr instanceof PhpParser\Node\Expr\StaticCall
+                            && !isset($unsafe[$part->var->name])
+                            ? $receiverClass($part->expr, $known) : null);
                     if ($class === null) unset($known[$part->var->name]);
                     else $known[$part->var->name] = $class;
                     return;
@@ -1529,6 +1584,23 @@ foreach ($paths as $relative) {
                     && $part->var instanceof PhpParser\Node\Expr\Variable
                     && is_string($part->var->name)) {
                     unset($known[$part->var->name]);
+                }
+                // References, unknown variable writes and includes can alter
+                // file-scope variables. Do not carry a factory result across them.
+                if ($part instanceof PhpParser\Node\Expr\AssignRef
+                    || $part instanceof PhpParser\Node\Stmt\Unset_
+                    || $part instanceof PhpParser\Node\Stmt\Global_
+                    || $part instanceof PhpParser\Node\Expr\Include_
+                    || $part instanceof PhpParser\Node\Expr\Eval_
+                    || ($part instanceof PhpParser\Node\Expr\Assign
+                        && (!$part->var instanceof PhpParser\Node\Expr\Variable
+                            || !is_string($part->var->name)))) {
+                    $known = [];
+                }
+                if ($part instanceof PhpParser\Node\Expr\FuncCall
+                    && (!$part->name instanceof PhpParser\Node\Name
+                        || in_array(strtolower($part->name->getLast()), ['extract', 'parse_str', 'mb_parse_str'], true))) {
+                    $known = [];
                 }
                 if ($part instanceof PhpParser\Node\Expr\New_
                     && $part->class instanceof PhpParser\Node\Name) {
@@ -1623,7 +1695,9 @@ foreach ($paths as $relative) {
                     ? ['className' => $context['class'],
                         'isStatic'=>$node->isStatic(),
                         'visibility'=>$node->isPrivate() ? 'private' : ($node->isProtected() ? 'protected' : 'public'),
-                        'isConcretePublic'=>$node->isPublic() && !$node->isAbstract()] : []),
+                        'isConcretePublic'=>$node->isPublic() && !$node->isAbstract(),
+                        ...(($returnClass = $this->fileStaticReturns[strtolower($context['class'] . '::' . $name)] ?? null) !== null
+                            ? ['fileStaticReturnClass'=>$returnClass] : [])] : []),
                 ...($sites['calls'] ? ['calls'=>$sites['calls']] : []),
                 ...($sites['unresolvedCalls'] ? ['unresolvedCalls'=>$sites['unresolvedCalls']] : []),
                 ...($type !== 'anonymous' && $sites['propertyAccesses']

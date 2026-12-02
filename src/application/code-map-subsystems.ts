@@ -267,6 +267,23 @@ function isProjectArchitectureCandidate(node: CodeNode): boolean {
     && !node.canonicalIdentity.includes(":local ");
 }
 
+/** Inventory files alone are not architecture symbols. Real PHP file callers are. */
+export function phpFileCallOwnerIds(graph: CodeGraphSnapshot): ReadonlySet<string> {
+  const owners = new Set<string>();
+  for (const relation of graph.relations) {
+    if (relation.kind === "calls"
+      && relation.provenance?.some(p => p.providerId === "questboard-php-ast" && p.freshness !== "stale")
+      && relation.evidence?.some(e => e.label?.includes("PHP AST file-level"))) owners.add(relation.from);
+  }
+  if (!owners.size) return owners;
+  const verified = new Set<string>();
+  for (const node of graph.nodes) {
+    if (owners.has(node.id) && node.kind === "file" && node.language === "php"
+      && node.canonicalIdentity.startsWith("file:") && node.location?.path) verified.add(node.id);
+  }
+  return verified;
+}
+
 function isSourceRegistrationNode(node: CodeNode): boolean {
   return node.canonicalIdentity.startsWith("source-registration:");
 }
@@ -528,8 +545,9 @@ export function deriveCodeSourceSubsystems(
   const subsystems = new Map<string, MutableSubsystem>();
   const stats = new Map<string, MutableNodeStats>();
 
+  const fileCallOwners = phpFileCallOwnerIds(graph);
   for (const node of graph.nodes) {
-    if (!isProjectArchitectureCandidate(node)) continue;
+    if (!isProjectArchitectureCandidate(node) && !fileCallOwners.has(node.id)) continue;
     const descriptor = sourceSubsystemDescriptor(node.location!.path, node.language, options?.directoryDepth);
     if (!descriptor) continue;
     const existing = subsystems.get(descriptor.pathPrefix) ?? {

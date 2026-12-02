@@ -12,7 +12,7 @@ import type {
   CodeIntelligenceProvider,
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
-import { extractPhpLexicalScopes } from "./php-lexical-scopes.js";
+import { extractPhpLexicalScopes, phpFileStaticReturnContext } from "./php-lexical-scopes.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "./scip-normalizer.js";
 
@@ -227,9 +227,11 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     ? (input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? []).filter((path) =>
         /^(?:(?:database\/migrations|routes|bootstrap|dev|public)\/).+\.php$/.test(path) && !nativeSet.has(path))
     : [];
-  // Keep extra AST source files outside native semantic inference.
+  // Reuse native factory signatures, never reparse the entire native set.
+  const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.some(path => /^(?:public|routes|bootstrap|dev)\//.test(path))
+    ? phpFileStaticReturnContext(phpLexicalScopes) : undefined;
   const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
-    ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths)
+    ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, fileStaticReturns ? { fileStaticReturns } : {})
     : undefined;
   return normalizeScipGraph({
     projectId: input.request.projectId,
