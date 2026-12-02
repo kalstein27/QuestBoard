@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   CODE_NODE_KINDS,
   CODE_RELATION_KINDS,
+  PHP_AST_CLOSURE_OWNER_EVIDENCE,
   normalizeCodeLanguage,
   type CodeGraphSnapshot,
   type CodeFactProvenance,
@@ -79,6 +80,8 @@ export interface CodeMapQueryInput {
   compact?: boolean;
   /** call_trace only: separate, non-executed dispatch navigation candidates. */
   includeImplementations?: boolean;
+  /** call_trace only: opt into a complete reachable-edge count and paged traversal. */
+  includeTotalCount?: boolean;
   /** Relations continuation pin including filter and ordered manual/raw edge membership. */
   expectedRelationSetId?: string;
   expectedSourceIndexedAt?: string;
@@ -130,6 +133,7 @@ interface CompactCodeNode extends CompactFactQuality {
   kind: CodeNodeKind;
   path?: string;
   line?: number;
+  lexicalOwner?: CodeNode["lexicalOwner"];
 }
 
 interface CompactCodeRelation extends CompactFactQuality {
@@ -241,12 +245,14 @@ export type CodeMapQueryResult =
       externalFilteredNodeCount: number;
       externalFilteredRelationCount: number;
       reasons: readonly ("node_cap" | "relation_cap")[];
+      /** Exact unique reachable calls, or null if bounded traversal stopped early. */
+      totalCount: number | null;
       offset?: number;
       returnedCount?: number;
       hasMore?: boolean;
       nextOffset?: number;
       compact?: true;
-      compactNodes?: readonly ({ id: string; name: string; path: string; line?: number } & CompactFactQuality)[];
+      compactNodes?: readonly ({ id: string; name: string; path: string; line?: number; lexicalOwner?: CodeNode["lexicalOwner"] } & CompactFactQuality)[];
       compactRelations?: readonly ({
         id: string; kind: CodeRelationKind; confidence: number;
         from: string; to: string;
@@ -520,6 +526,7 @@ function compactGraphFacts(nodes: readonly CodeNode[], relations: readonly CodeR
     compactNodes: [...new Map(nodes.map(node => [node.id, node])).values()].map(node => ({
       id: node.id, name: node.name, kind: node.kind,
       ...compactQuality(node),
+      ...(node.lexicalOwner ? { lexicalOwner: node.lexicalOwner } : {}),
       ...(node.location ? { path: node.location.path } : {}),
       ...(node.location?.startLine === undefined ? {} : { line: node.location.startLine }),
     })),
@@ -628,6 +635,9 @@ export function queryCodeGraph(
   if (input.includeImplementations !== undefined && input.operation !== "call_trace") {
     throw new CodeMapQueryError("code_map_query_invalid", "includeImplementations is supported only for call_trace");
   }
+  if (input.includeTotalCount !== undefined && (input.operation !== "call_trace" || typeof input.includeTotalCount !== "boolean")) {
+    throw new CodeMapQueryError("code_map_query_invalid", "includeTotalCount is a boolean supported only for call_trace");
+  }
   const limit = normalizeLimit(input.limit);
   const envelope = {
     projectId: graph.projectId,
@@ -637,6 +647,30 @@ export function queryCodeGraph(
     limit,
   } as const;
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node] as const));
+  // Resolve only when a returned node is an AST closure. Reuse the existing
+  // containment fact so composite ID remapping/scope filtering stay canonical.
+  let closureOwnerEdges: Map<string, CodeRelation | null> | undefined;
+  const withLexicalOwner = (node: CodeNode): CodeNode => {
+    if (node.kind !== "function" || !(node.canonicalIdentity.startsWith("php-anonymous:")
+      || (node.canonicalIdentity.startsWith("php-syntax:") && node.name.startsWith("closure@")))) return node;
+    if (!closureOwnerEdges) {
+      closureOwnerEdges = new Map();
+      for (const edge of graph.relations) {
+        if (edge.kind !== "contains" || edge.from === edge.to
+          || !edge.provenance?.some(source => source.providerId === "questboard-php-ast" && source.fidelity === "syntax")
+          || !edge.evidence?.some(evidence => evidence.label === PHP_AST_CLOSURE_OWNER_EVIDENCE)) continue;
+        const previous = closureOwnerEdges.get(edge.to);
+        closureOwnerEdges.set(edge.to, previous === undefined || previous?.from === edge.from ? edge : null);
+      }
+    }
+    const edge = closureOwnerEdges.get(node.id);
+    const parent = edge && nodeById.get(edge.from);
+    if (!edge || !parent?.location || parent.location.path !== node.location?.path
+      || !["method", "constructor", "function"].includes(parent.kind)) return node;
+    return { ...node, lexicalOwner: { id: parent.id, name: parent.name, kind: parent.kind,
+      path: parent.location.path, ...(parent.location.startLine !== undefined ? { line: parent.location.startLine } : {}),
+      relationId: edge.id, provenance: edge.provenance! } };
+  };
 
   switch (input.operation) {
     case "list_files": {
@@ -754,14 +788,14 @@ export function queryCodeGraph(
       return {
         ...envelope,
         operation: "find_nodes",
-        nodes: matches.slice(0, limit),
+        nodes: matches.slice(0, limit).map(withLexicalOwner),
         matchedCount: matches.length,
         truncated: matches.length > limit,
       };
     }
     case "get_node": {
       const node = getExactNode(graph, input);
-      return { ...envelope, operation: "get_node", node, truncated: false };
+      return { ...envelope, operation: "get_node", node: withLexicalOwner(node), truncated: false };
     }
     case "hierarchy": {
       const node = requireNodeById(graph, input.nodeId);
@@ -798,7 +832,7 @@ export function queryCodeGraph(
           }
           visited.add(nextId);
           const nextDepth = current.depth + 1;
-          entries.push({ node: next, depth: nextDepth, relation });
+          entries.push({ node: withLexicalOwner(next), depth: nextDepth, relation });
           if (nextDepth < depth) queue.push({ nodeId: nextId, depth: nextDepth });
         }
       }
@@ -806,7 +840,7 @@ export function queryCodeGraph(
       return {
         ...envelope,
         operation: "hierarchy",
-        node,
+        node: withLexicalOwner(node),
         direction: hierarchyDirection,
         depth,
         entries,
@@ -888,15 +922,15 @@ export function queryCodeGraph(
               return candidate === receiverClass || candidate?.endsWith("\\" + receiverClass);
             }) } : {}),
           } : relation,
-          node: nodeById.get(otherNodeId(relation, node.id))!,
+          node: withLexicalOwner(nodeById.get(otherNodeId(relation, node.id))!),
         }));
       const hasMore = offset + entries.length < matching.length;
       return {
         ...envelope,
         operation: "relations",
         seedNodeId: node.id,
-        ...(input.compact === true ? compactGraphFacts([node, ...entries.map(entry => entry.node)],
-          entries.map(entry => entry.relation)) : { node }),
+        ...(input.compact === true ? compactGraphFacts([withLexicalOwner(node), ...entries.map(entry => entry.node)],
+          entries.map(entry => entry.relation)) : { node: withLexicalOwner(node) }),
         direction,
         ...(semantic ? { semantic } : {}),
         entries: input.compact === true ? [] : entries,
@@ -974,7 +1008,7 @@ export function queryCodeGraph(
         }
       }
       if (queue.length > 0) truncated = true;
-      const nodes = orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean);
+      const nodes = orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean).map(withLexicalOwner);
       const relations = [...selectedRelations.values()];
       return {
         ...envelope,
@@ -1019,7 +1053,7 @@ export function queryCodeGraph(
       }
       const direction = requestedDirection as CodeMapQueryDirection;
       const depth = normalizeDepth(input.depth);
-      if (input.offset !== undefined || input.compact === true) {
+      if (input.offset !== undefined || input.compact === true || input.includeTotalCount === true) {
         const offset = input.offset ?? 0;
         if (!Number.isSafeInteger(offset) || offset < 0 || offset > 20_000) {
           throw new CodeMapQueryError("code_map_query_invalid", "call_trace offset must be 0..20000");
@@ -1036,11 +1070,14 @@ export function queryCodeGraph(
         const scanned = new Set<string>();
         const filteredNodeIds = new Set<string>();
         const filteredRelationIds = new Set<string>();
-        const selected: CodeRelation[] = [];
+        const page: CodeRelation[] = [];
+        let reachableCount = 0;
+        let exhausted = true;
+        const exactCount = input.includeTotalCount === true;
         const queue: Array<{ id: string; depth: number }> = [{ id: seed.id, depth: 0 }];
         const scanCap = offset + limit + 1;
-        walk: while (queue.length) {
-          const current = queue.shift()!;
+        walk: for (let head = 0; head < queue.length; head += 1) {
+          const current = queue[head]!;
           if (current.depth >= depth) continue;
           for (const relation of [...(adjacency.get(current.id) ?? [])]
             .filter((item) => directionAllows(item, current.id, direction))
@@ -1054,22 +1091,25 @@ export function queryCodeGraph(
               if (next) filteredNodeIds.add(next.id);
               continue;
             }
-            selected.push(relation);
+            if (reachableCount >= offset && reachableCount < offset + limit) page.push(relation);
+            reachableCount += 1;
             if (!visited.has(nextId)) {
               visited.add(nextId);
               if (current.depth + 1 < depth) queue.push({ id: nextId, depth: current.depth + 1 });
             }
-            if (selected.length >= scanCap) break walk;
+            if (!exactCount && reachableCount >= scanCap) {
+              exhausted = false;
+              break walk;
+            }
           }
         }
-        const page = selected.slice(offset, offset + limit);
-        const hasMore = selected.length > offset + page.length;
+        const hasMore = reachableCount > offset + page.length;
         const pageNodeIds = new Set<string>(offset === 0 ? [seed.id] : []);
         for (const relation of page) {
           pageNodeIds.add(relation.from);
           pageNodeIds.add(relation.to);
         }
-        const pageNodes = [...pageNodeIds].map((id) => nodeById.get(id)!).filter(Boolean);
+        const pageNodes = [...pageNodeIds].map((id) => nodeById.get(id)!).filter(Boolean).map(withLexicalOwner);
         return {
           ...envelope,
           operation: "call_trace", seedNodeId: seed.id, direction, depth,
@@ -1083,6 +1123,7 @@ export function queryCodeGraph(
             compactNodes: pageNodes.map((node) => ({
               id: node.id, name: node.name, path: node.location!.path,
               ...compactQuality(node),
+              ...(node.lexicalOwner ? { lexicalOwner: node.lexicalOwner } : {}),
               ...(node.location!.startLine === undefined ? {} : { line: node.location!.startLine }),
             })),
             compactRelations: page.map((relation) => ({
@@ -1092,6 +1133,7 @@ export function queryCodeGraph(
             })),
           } : {}),
           offset, returnedCount: page.length, hasMore,
+          totalCount: exhausted ? reachableCount : null,
           ...(hasMore ? { nextOffset: offset + page.length } : {}),
           externalFilteredNodeCount: filteredNodeIds.size,
           externalFilteredRelationCount: filteredRelationIds.size,
@@ -1156,11 +1198,12 @@ export function queryCodeGraph(
         projectLocalOnly: true,
         ...(input.includeImplementations === true ? { dispatchNavigation:
           dispatchNavigation(graph, nodeById, orderedNodeIds.map(id => nodeById.get(id)!).filter(Boolean), direction, limit) } : {}),
-        nodes: orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean),
+        nodes: orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean).map(withLexicalOwner),
         relations: [...selectedRelations.values()],
         externalFilteredNodeCount: filteredNodeIds.size,
         externalFilteredRelationCount: filteredRelationIds.size,
         reasons,
+        totalCount: reasons.length === 0 ? selectedRelations.size : null,
         truncated: reasons.length > 0,
       };
     }

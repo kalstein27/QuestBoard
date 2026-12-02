@@ -305,7 +305,7 @@ export function createCodeSourceSubsystemRead(
   graph: CodeGraphSnapshot,
   compatibilityProjection: CodeArchitectureProjection,
   providerCapabilities?: CodeMapProviderCapabilityReport,
-  options?: { unbounded?: boolean; directoryDepth?: number },
+  options?: { unbounded?: boolean; directoryDepth?: number; omitDetails?: boolean },
 ): CodeSourceSubsystemRead {
   const derived = deriveCodeSourceSubsystems(graph, options);
   const subsystemIds = new Map(
@@ -569,7 +569,8 @@ export function queryCodeSourceSubsystems(
     graph,
     compatibilityProjection,
     providerCapabilities,
-    { unbounded: true, ...(input.directoryDepth !== undefined ? { directoryDepth: input.directoryDepth } : {}) },
+    { unbounded: true, ...(input.directoryDepth !== undefined ? { directoryDepth: input.directoryDepth } : {}),
+      ...(input.operation === "list_subsystems" && input.includeNotableNodes === false ? { omitDetails: true } : {}) },
   );
 
   if (input.operation === "list_subsystems") {

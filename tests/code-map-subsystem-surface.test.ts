@@ -293,6 +293,34 @@ test("subsystem discovery pages the full deterministic universe and pins offset 
     const pinnedQueryId = firstSubsystemPage.body.query.queryId as string;
     assert.equal(boundedGet.body.subsystems.queryIds.subsystems, pinnedQueryId);
     assert.ok(pinnedSnapshotId);
+    const summary = await json(subsystemUrl + "?summaryOnly=true&limit=12");
+    assert.equal(summary.response.status, 200);
+    const summaryPage = summary.body.subsystems;
+    assert.equal(summaryPage.summaryOnly, true);
+    assert.equal(summaryPage.queryId, pinnedQueryId);
+    assert.equal(summaryPage.snapshotId, pinnedSnapshotId);
+    assert.equal(summaryPage.nextOffset, 12);
+    assert.equal(summaryPage.candidateCount, 14);
+    assert.deepEqual(summaryPage.nodes, firstSubsystemPage.body.query.nodes.map((node: any) => ({
+      id: node.id, pathPrefix: node.pathPrefix, fileCount: node.fileCount, symbolCount: node.symbolCount,
+      incomingCrossBoundaryCallCount: node.incomingCrossBoundaryCallCount,
+      outgoingCrossBoundaryCallCount: node.outgoingCrossBoundaryCallCount,
+    })));
+    assert.ok(!("relations" in summaryPage) && !("quality" in summaryPage));
+    const mcpSummary = await mcp(baseUrl, 31, "tools/call", {
+      name: "questboard_get_code_map_subsystems",
+      arguments: { projectId: project.id, summaryOnly: true, limit: 12 },
+    });
+    assert.deepEqual(JSON.parse((mcpSummary.result.content as Array<{ text: string }>)[0]?.text ?? "{}"), summary.body);
+    const summaryPins = new URLSearchParams({ summaryOnly: "true", offset: "12",
+      expectedSnapshotId: pinnedSnapshotId, expectedSourceIndexedAt: pinnedIndexedAt, expectedQueryId: pinnedQueryId });
+    const summaryNext = await json(subsystemUrl + "?" + summaryPins);
+    assert.equal(summaryNext.response.status, 200);
+    assert.equal(summaryNext.body.subsystems.returnedCount, 2);
+    assert.equal(summaryNext.body.subsystems.hasMore, false);
+    summaryPins.set("directoryDepth", "4");
+    assert.equal((await json(subsystemUrl + "?" + summaryPins)).response.status, 409);
+    assert.equal((await json(subsystemUrl + "?summaryOnly=true&offset=12")).response.status, 400);
 
     const secondSubsystemPage = await json(queryUrl, {
       method: "POST",

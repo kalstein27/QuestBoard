@@ -144,6 +144,19 @@ export interface CodeEvidence {
   receiverClass?: string;
 }
 
+/** Marks an existing containment fact proven by a PHP AST executable scope. */
+export const PHP_AST_CLOSURE_OWNER_EVIDENCE = "PHP AST verified immediate closure owner";
+
+export interface CodeClosureOwner {
+  id: string;
+  name: string;
+  kind: CodeNodeKind;
+  path: string;
+  line?: number;
+  relationId: string;
+  provenance: readonly CodeFactProvenance[];
+}
+
 export interface CodeNode {
   /** Stable QuestBoard-facing identity. Never expose a backend-native node id here. */
   id: string;
@@ -155,6 +168,8 @@ export interface CodeNode {
   location?: CodeSourceLocation;
   /** SCIP definition enclosingRange. Native lexical scope, not an inferred body. */
   lexicalExtent?: CodeSourceLocation | undefined;
+  /** Query-only annotation from a verified immediate containment edge, not a call. */
+  lexicalOwner?: CodeClosureOwner;
   signature?: string;
   exported?: boolean;
   /** One or more normalized sources that assert this exact fact. */

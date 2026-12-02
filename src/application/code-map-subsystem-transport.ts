@@ -1,7 +1,36 @@
-import type { CodeSourceSubsystemRead } from "./code-map-subsystem-read.js";
+import type { CodeSourceSubsystemRead, CodeSourceSubsystemQueryResult } from "./code-map-subsystem-read.js";
 
 /** Bound the shared HTTP/MCP overview; full evidence remains available in paged queries. */
 export const CODE_MAP_SUBSYSTEM_RESPONSE_MAX_BYTES = 48 * 1024;
+
+/** A count-only page uses the same candidate order and exact continuation pins. */
+export function summarizeCodeMapSubsystemPage(
+  page: CodeSourceSubsystemQueryResult,
+  maxBytes = CODE_MAP_SUBSYSTEM_RESPONSE_MAX_BYTES,
+) {
+  if (page.operation !== "list_subsystems") throw new Error("Expected subsystem list");
+  const { nodes, nextOffset: _nextOffset, reason: _reason, ...metadata } = page;
+  const summaryNodes = nodes.map(node => ({
+    id: node.id, pathPrefix: node.pathPrefix, fileCount: node.fileCount, symbolCount: node.symbolCount,
+    incomingCrossBoundaryCallCount: node.incomingCrossBoundaryCallCount,
+    outgoingCrossBoundaryCallCount: node.outgoingCrossBoundaryCallCount,
+  }));
+  const result = (count: number) => {
+    const hasMore = page.offset + count < page.candidateCount;
+    return {
+      ...metadata, summaryOnly: true as const, nodes: summaryNodes.slice(0, count),
+      returnedCount: count, hasMore, truncated: hasMore,
+      ...(hasMore ? { nextOffset: page.offset + count, reason: "page_cap" as const } : {}),
+      ...(count < summaryNodes.length ? { responseTruncation: { reason: "response_byte_cap" as const, maxBytes } } : {}),
+    };
+  };
+  for (let count = summaryNodes.length; count >= 0; count -= 1) {
+    if (count === 0 && summaryNodes.length > 0) break;
+    const summary = result(count);
+    if (Buffer.byteLength(JSON.stringify({ subsystems: summary }), "utf8") <= maxBytes) return summary;
+  }
+  throw new Error("Code Map subsystem summary entry exceeds the response byte cap");
+}
 
 type Overview = CodeSourceSubsystemRead & {
   responseTruncation?: { reason: "response_byte_cap"; maxBytes: number };

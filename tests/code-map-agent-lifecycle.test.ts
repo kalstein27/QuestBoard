@@ -162,6 +162,10 @@ test("agent Code Map lifecycle starts bounded jobs, reuses in-flight refresh, an
       groupCount: 0,
       relationCount: 0,
     });
+    assert.deepEqual(after.codeMap.legacyProjection, {
+      kind: "legacy_six_role", quality: after.codeMap.projectionQuality, measuresSourceStructure: false,
+    });
+    assert.equal((after.codeMap.sourceStructure as { qualityStatus: string }).qualityStatus, "not_evaluated_in_status");
     assert.deepEqual(after.codeMap.recommendedNextAction, {
       tool: "questboard_query_code_map",
       args: { projectId: project.id, operation: "find_nodes", limit: 20 },

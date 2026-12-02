@@ -157,6 +157,8 @@ export interface CodeSourceSubsystemDerivationOptions {
   unbounded?: boolean;
   /** Explicit directory depth, overriding language defaults for this derivation. */
   directoryDepth?: number;
+  /** Internal count-only discovery; preserve ranking but skip raw evidence and anchors. */
+  omitDetails?: boolean;
 }
 
 const MAX_SUBSYSTEMS = 12;
@@ -564,7 +566,7 @@ export function deriveCodeSourceSubsystems(
     const fromStats = nodeStats(stats, fromNode.id);
     const toStats = nodeStats(stats, toNode.id);
     fromStats.directOutgoingRelationCount += 1;
-    insertBoundedRelation(
+    if (!options?.omitDetails) insertBoundedRelation(
       fromStats.directOutgoingSamples,
       relation,
       MAX_NODE_DIRECT_EVIDENCE,
@@ -599,7 +601,7 @@ export function deriveCodeSourceSubsystems(
       samples: [],
     };
     aggregate.sourceRelationCount += 1;
-    insertBoundedRelation(aggregate.samples, relation, MAX_RELATION_EVIDENCE);
+    if (!options?.omitDetails) insertBoundedRelation(aggregate.samples, relation, MAX_RELATION_EVIDENCE);
     relationAggregates.set(key, aggregate);
   }
 
@@ -611,13 +613,27 @@ export function deriveCodeSourceSubsystems(
       const projected = notableNode(node, nodeStat, allowInternalFallback);
       return projected ? [projected] : [];
     });
-    const boundaryNotables = collectNotables(false);
+    const boundaryNotables = options?.omitDetails ? [] : collectNotables(false);
     // A self-contained subsystem may have many real calls but no boundary
     // anchors. Keep existing boundary rankings; surface direct raw owners only
     // as a fallback, never invent a subsystem self-edge or entrypoint role.
-    const candidateNotables = boundaryNotables.length > 0 ? boundaryNotables : collectNotables(true);
+    const candidateNotables = options?.omitDetails ? [] : boundaryNotables.length > 0 ? boundaryNotables : collectNotables(true);
+    let notableNodeCount = candidateNotables.length;
+    if (options?.omitDetails) {
+      let boundaryCount = 0;
+      let directOwnerCount = 0;
+      for (const nodeId of group.nodeIds) {
+        const stat = stats.get(nodeId);
+        const node = nodesById.get(nodeId);
+        if (!stat || !node) continue;
+        const direct = stat.directOutgoingRelationCount > 0;
+        if (direct) directOwnerCount += 1;
+        if (stat.targetSubsystems.size || stat.sourceSubsystems.size || (direct && isSourceRegistrationNode(node))) boundaryCount += 1;
+      }
+      notableNodeCount = boundaryCount || directOwnerCount;
+    }
     const notableNodes = boundedNotableNodes(candidateNotables);
-    const representativeNodes = [...group.nodeIds]
+    const representativeNodes = options?.omitDetails ? [] : [...group.nodeIds]
       .map((nodeId) => nodesById.get(nodeId))
       .filter((node): node is CodeNode => Boolean(node))
       .sort(nodeSourceOrder);
@@ -666,9 +682,9 @@ export function deriveCodeSourceSubsystems(
         )!,
       } : {}),
       selectionReasons: subsystemSelectionReasons(group),
-      notableNodeCount: candidateNotables.length,
+      notableNodeCount,
       notableNodes,
-      notableNodesTruncated: candidateNotables.length > notableNodes.length,
+      notableNodesTruncated: notableNodeCount > notableNodes.length,
       representativeNodeIds,
     };
   }).sort((left, right) => {

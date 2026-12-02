@@ -81,6 +81,64 @@ test("B1: compact call trace pages use exact snapshot pinning with stable offset
   assert.equal(legacy.compact,undefined);
 });
 
+test("C1 exact call trace count preserves page order and excludes non-call and non-local facts",()=>{
+  const g=graph(9);
+  g.nodes=g.nodes.map(n=>n.id==="n6"?{...n,canonicalIdentity:"scip-external:vendor"}:n.id==="n7"?{...n,location:{path:"../outside.php"}}:n);
+  const call=(id:string,from:string,to:string)=>({id,from,to,kind:"calls" as const,confidence:1});
+  g.relations=[
+    call("ab","n0","n1"),call("ac","n0","n2"),call("bc","n1","n2"),
+    call("ba","n1","n0"),call("cd","n2","n3"),call("self","n0","n0"),
+    call("da","n3","n0"),call("de","n3","n4"),call("ef","n4","n5"),
+    call("external","n0","n6"),call("outside","n0","n7"),call("missing","n0","absent"),
+    call("externalBridge","n6","n8"),call("outsideBridge","n7","n8"),
+    {...call("nonCall","n0","n8"),kind:"implements" as const},
+    call("ab","n0","n1"),
+  ];
+  const base={operation:"call_trace" as const,nodeId:"n0",compact:true,limit:2};
+  // Independent expected sets: cycles/self-loop count once by ID, and
+  // endpoints beyond the requested expansion depth are never expanded.
+  const cases=[
+    {direction:"outgoing" as const,depth:1,ids:["ab","ac","self"]},
+    {direction:"outgoing" as const,depth:2,ids:["ab","ac","bc","ba","cd","self"]},
+    {direction:"outgoing" as const,depth:4,ids:["ab","ac","bc","ba","cd","self","da","de","ef"]},
+    {direction:"incoming" as const,depth:1,ids:["ba","da","self"]},
+    {direction:"incoming" as const,depth:2,ids:["ba","da","self","ab","cd"]},
+    {direction:"both" as const,depth:1,ids:["ab","ac","ba","da","self"]},
+    {direction:"both" as const,depth:2,ids:["ab","ac","bc","ba","cd","da","de","self"]},
+  ];
+  for(const {direction,depth,ids} of cases){
+    const input={...base,direction,depth};
+    let offset=0;
+    const seen:string[]=[];
+    while(true){
+      const pins={offset,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt};
+      const bounded=queryCodeGraph(g,"scip-php",{...input,...pins});
+      const exact=queryCodeGraph(g,"scip-php",{...input,...pins,includeTotalCount:true});
+      assert.equal(bounded.operation,"call_trace");assert.equal(exact.operation,"call_trace");
+      assert.equal(exact.totalCount,ids.length);
+      assert.deepEqual(exact.compactRelations,bounded.compactRelations);
+      assert.deepEqual(exact.compactNodes,bounded.compactNodes);
+      assert.equal(exact.hasMore,bounded.hasMore);
+      assert.equal(exact.nextOffset,bounded.nextOffset);
+      assert.equal(bounded.totalCount,bounded.hasMore?null:ids.length);
+      seen.push(...exact.compactRelations!.map(r=>r.id));
+      if(!exact.hasMore)break;
+      offset=exact.nextOffset!;
+    }
+    assert.deepEqual(seen.sort(),ids.sort());
+    const beyond=queryCodeGraph(g,"scip-php",{...input,offset:50,expectedSnapshotId:"stable",expectedSourceIndexedAt:g.indexedAt,includeTotalCount:true});
+    assert.equal(beyond.operation,"call_trace");assert.equal(beyond.totalCount,ids.length);
+    assert.equal(beyond.returnedCount,0);assert.equal(beyond.hasMore,false);
+  }
+  const empty=queryCodeGraph(g,"scip-php",{...base,nodeId:"n8",direction:"outgoing",includeTotalCount:true});
+  assert.equal(empty.operation,"call_trace");assert.equal(empty.totalCount,0);
+  const legacy=queryCodeGraph(g,"scip-php",{operation:"call_trace",nodeId:"n0",direction:"outgoing",depth:1,limit:2});
+  assert.equal(legacy.operation,"call_trace");assert.equal(legacy.totalCount,null);
+  const verbose=queryCodeGraph(g,"scip-php",{operation:"call_trace",nodeId:"n0",direction:"outgoing",depth:1,limit:2,includeTotalCount:true});
+  assert.equal(verbose.operation,"call_trace");assert.equal(verbose.totalCount,3);assert.equal(verbose.relations.length,2);
+  assert.throws(()=>queryCodeGraph(g,"scip-php",{operation:"relations",nodeId:"n0",includeTotalCount:true}),/only for call_trace/);
+});
+
 test("B1: continuation refuses unpinned and changed snapshots and bad offsets",()=>{
   const g=graph();
   const base={operation:"call_trace" as const,nodeId:"n0",direction:"outgoing" as const,depth:3,limit:2,compact:true};
@@ -272,5 +330,12 @@ test("B2: 24 subsystem page can omit notableNodes without changing page identity
   assert.ok(compact.nodes.every(n=>n.notableNodes.length===0));
   assert.ok(defaultPage.nodes.some(n=>n.notableNodes.length>0));
   assert.ok(compact.nodes.some(n=>n.notableNodesOmitted));
+  assert.deepEqual(compact.nodes.slice(0,full.nodes.length).map(n=>{
+    const {notableNodes,notableNodesTruncated,notableNodesOmitted,...counts}=n;
+    return counts;
+  }),full.nodes.map(n=>{
+    const {notableNodes,notableNodesTruncated,notableNodesOmitted,...counts}=n;
+    return counts;
+  }));
   assert.ok(JSON.stringify(compact).length<JSON.stringify(full).length);
 });

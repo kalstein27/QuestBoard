@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { queryCodeGraph } from "../src/application/code-map-query.js";
+import { PHP_AST_CLOSURE_OWNER_EVIDENCE, type CodeGraphSnapshot } from "../src/application/code-intelligence.js";
 import {
   normalizeScipGraph,
   parseScipJsonIndex,
@@ -79,6 +81,27 @@ test("PHP AST native-name-aligned owner restores one direct call and one instant
   assert.ok(anonymous, "PHP AST anonymous owner must be preserved");
   const inside = calls.find(r => r.from === anonymous.id);
   assert.ok(direct && inside);
+  const ownerEdge = graph.relations.find(r => r.kind === "contains" && r.from === node(caller) && r.to === anonymous.id);
+  assert.equal(ownerEdge?.evidence?.[0]?.label, PHP_AST_CLOSURE_OWNER_EVIDENCE);
+  const exact = queryCodeGraph(graph, "scip-php", { operation: "get_node", nodeId: anonymous.id });
+  assert.equal(exact.operation, "get_node");
+  assert.equal(exact.node.lexicalOwner?.id, node(caller));
+  assert.equal(exact.node.lexicalOwner?.name, "caller");
+  assert.equal(exact.node.lexicalOwner?.kind, "function");
+  assert.equal(exact.node.lexicalOwner?.relationId, ownerEdge?.id);
+  for (const operation of ["relations", "neighborhood", "call_trace"] as const) {
+    const compact = queryCodeGraph(graph, "scip-php", {
+      operation, nodeId: node(callee)!, direction: "incoming", compact: true, limit: 10,
+    });
+    assert.ok(compact.operation === "relations" || compact.operation === "neighborhood" || compact.operation === "call_trace");
+    assert.equal(compact.compactNodes?.find(n => n.id === anonymous.id)?.lexicalOwner?.id, node(caller));
+    const edge: { from: string } | undefined = compact.compactRelations?.find((r): boolean => r.id === inside.id);
+    assert.equal(edge?.from, anonymous.id);
+  }
+  const found = queryCodeGraph(graph, "scip-php", { operation: "find_nodes", query: "closure@" });
+  assert.equal(found.operation, "find_nodes");
+  assert.equal(found.nodes[0]?.lexicalOwner?.id, node(caller));
+  assert.equal(anonymous.lexicalOwner, undefined, "query annotation must not mutate the saved graph");
   assert.equal(direct.to, node(callee));
   assert.equal(inside.to, node(callee));
   assert.equal(calls.filter(r => r.from === node(caller)).length, 1,
@@ -96,6 +119,9 @@ test("PHP graph never guesses calls without an AST owner", () => {
     ? { ...scope, name: "differentFunction" } : scope));
   const anonymous = wrongName.nodes.find(n => n.canonicalIdentity.startsWith("php-anonymous:"));
   assert.ok(anonymous);
+  const unmatched = queryCodeGraph(wrongName, "scip-php", { operation: "get_node", nodeId: anonymous.id });
+  assert.equal(unmatched.operation, "get_node");
+  assert.equal(unmatched.node.lexicalOwner, undefined);
   assert.equal(wrongName.relations.filter(r => r.kind === "calls").length, 1);
   assert.ok(wrongName.relations.some(r => r.kind === "calls" && r.from === anonymous.id),
     "verified anonymous owner survives a missing outer named owner");
@@ -116,6 +142,91 @@ test("PHP scopes with unknown named ownership block outer lexical attribution", 
   assert.ok(graph.relations.some(r => r.kind === "calls" && r.from === anonymous.id),
     "unknown nested named owner must still block its own call without suppressing the verified closure");
   assert.equal(graph.relations.filter(r => r.kind === "instantiates").length, 1);
+});
+
+test("C4 nearest unknown, class, equal or crossing scopes never invent an outer closure owner", () => {
+  const barriers: ScipPhpLexicalScope[][] = [
+    [{ type: "function", name: "unmatched", nameRange: [2, 2, 2, 8], range: [2, 0, 6, 16] }],
+    [{ type: "anonymous_class", range: [2, 0, 6, 16] }],
+    [{ type: "class", className: "Nested", nameRange: [2, 2, 2, 8], range: [2, 0, 6, 16] }],
+    [scopes[0]!],
+    [{ type: "function", name: "unmatched", nameRange: [3, 8, 3, 15], range: scopes[1]!.range }],
+    [{ type: "anonymous_class", range: [4, 0, 6, 16] }],
+  ];
+  for (const barrier of barriers) {
+    const graph = normalize([...scopes, ...barrier]);
+    const anonymous = graph.nodes.find(n => n.canonicalIdentity.startsWith("php-anonymous:"))!;
+    const query = queryCodeGraph(graph, "scip-php", { operation: "get_node", nodeId: anonymous.id });
+    assert.equal(query.operation, "get_node");
+    assert.equal(query.node.lexicalOwner, undefined, JSON.stringify(barrier));
+    assert.ok(!graph.relations.some(r => r.kind === "contains" && r.to === anonymous.id
+      && r.evidence?.some(e => e.label === PHP_AST_CLOSURE_OWNER_EVIDENCE)));
+  }
+});
+
+test("C4 method and nested arrow closures expose immediate owners without rewriting calls", () => {
+  const path = "src/Nested.php";
+  const lines = [
+    "<?php",
+    "class Runner {",
+    "  function run() {",
+    "    $outer = function() {",
+    "      $inner = fn() => callee();",
+    "      callee();",
+    "    };",
+    "    callee();",
+    "  }",
+    "}",
+    "function callee() {}",
+  ];
+  const method = "scip-php composer test/example 1.0.0 src/Nested.php/Runner#run().";
+  const target = "scip-php composer test/example 1.0.0 src/Nested.php/callee().";
+  const occ = (symbol: string, line: number, token: string, symbolRoles: number) => ({
+    symbol, symbolRoles, range: [line, lines[line]!.indexOf(token), lines[line]!.indexOf(token) + token.length],
+  });
+  const graph = normalizeScipGraph({
+    projectId: "nested-closure", rootPath: "/fixture", indexedAt: "2026-12-02T00:00:00Z",
+    providerId: "scip-php",
+    index: parseScipJsonIndex({ documents: [{ relativePath: path, language: "php",
+      symbols: [{ symbol: method, kind: "Method", displayName: "run" }, { symbol: target, kind: "Function", displayName: "callee" }],
+      occurrences: [occ(method, 2, "run", 1), occ(target, 4, "callee", 0), occ(target, 5, "callee", 0),
+        occ(target, 7, "callee", 0), occ(target, 10, "callee", 1)],
+    }] }),
+    sourceTextByPath: new Map([[path, lines.join("\n")]]),
+    phpLexicalScopes: new Map([[path, [
+      { type: "class", className: "Runner", nameRange: [1, 6, 1, 12], range: [1, 0, 9, 1] },
+      { type: "method", className: "Runner", name: "run", nameRange: [2, 11, 2, 14], range: [2, 2, 8, 3] },
+      { type: "anonymous", range: [3, 13, 6, 5] },
+      { type: "anonymous", range: [4, 15, 4, 30] },
+      { type: "function", name: "callee", nameRange: [10, 9, 10, 15], range: [10, 0, 10, 20] },
+    ]]]),
+  });
+  const run = graph.nodes.find(n => n.name === "run")!;
+  const callee = graph.nodes.find(n => n.name === "callee")!;
+  const outer = graph.nodes.find(n => n.name === "closure@4:14")!;
+  const inner = graph.nodes.find(n => n.name === "closure@5:16")!;
+  const owner = (id: string, snapshot: CodeGraphSnapshot = graph) => {
+    const result = queryCodeGraph(snapshot, "scip-php", { operation: "get_node", nodeId: id });
+    assert.equal(result.operation, "get_node");
+    return result.node.lexicalOwner;
+  };
+  assert.equal(owner(outer.id)?.id, run.id);
+  assert.equal(owner(outer.id)?.kind, "method");
+  assert.equal(owner(inner.id)?.id, outer.id);
+  const calls = graph.relations.filter(r => r.kind === "calls");
+  assert.deepEqual(calls.map(r => [r.from, r.to]).sort(), [run.id, outer.id, inner.id].map(id => [id, callee.id]).sort());
+  const raw = queryCodeGraph(graph, "scip-php", { operation: "call_trace", nodeId: callee.id, direction: "incoming", limit: 10 });
+  assert.equal(raw.operation, "call_trace");
+  assert.equal(raw.nodes.find(n => n.id === inner.id)?.lexicalOwner?.id, outer.id);
+  const marked = graph.relations.find(r => r.kind === "contains" && r.from === outer.id && r.to === inner.id)!;
+  const unmarked = { ...marked, id: "manual:fake-parent", from: run.id, provenance: [{ providerId: "manual", freshness: "fresh" as const }] };
+  assert.equal(owner(inner.id, { ...graph, relations: [...graph.relations, unmarked] })?.id, outer.id);
+  const conflicting = { ...marked, id: "conflict", from: run.id };
+  assert.equal(owner(inner.id, { ...graph, relations: [...graph.relations, conflicting] }), undefined);
+  const stale = { ...graph, relations: graph.relations.map(r => r.id === marked.id
+    ? { ...r, provenance: r.provenance?.map(p => ({ ...p, freshness: "stale" as const })) ?? [] } : r) };
+  assert.equal(owner(inner.id, stale)?.provenance[0]?.freshness, "stale");
+  assert.equal(owner(inner.id, { ...graph, relations: graph.relations.filter(r => r.id !== marked.id) }), undefined);
 });
 
 

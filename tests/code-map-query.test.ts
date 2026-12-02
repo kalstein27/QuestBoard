@@ -585,12 +585,14 @@ test("HTTP and MCP share the same bounded Code Map query surface", async () => {
     const mcpTracePayload = JSON.parse((mcpTrace.result.content as Array<{ text: string }>)[0]?.text ?? "{}");
     assert.deepEqual(mcpTracePayload.query, httpTrace.body.query);
     assert.equal(httpTrace.body.query.projectLocalOnly, true);
-    const dispatchInput = { ...traceInput, includeImplementations: true, compact: true };
+    const dispatchInput = { ...traceInput, includeImplementations: true, includeTotalCount: true, compact: true, limit: 1 };
     const httpDispatch = await json(queryUrl, { method: "POST", body: JSON.stringify(dispatchInput) });
     const mcpDispatch = await mcp(baseUrl, 6, "tools/call", {
       name: "questboard_query_code_map", arguments: { projectId: project.id, ...dispatchInput },
     });
     assert.equal(httpDispatch.response.status, 200);
+    assert.equal(typeof httpDispatch.body.query.totalCount, "number");
+    assert.ok(httpDispatch.body.query.totalCount >= httpDispatch.body.query.returnedCount);
     assert.equal(httpDispatch.body.query.dispatchNavigation.interpretation, "possible_dispatch_not_confirmed_calls");
     assert.deepEqual(JSON.parse((mcpDispatch.result.content as Array<{ text: string }>)[0]?.text ?? "{}").query,
       httpDispatch.body.query);

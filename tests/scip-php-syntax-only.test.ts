@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { queryCodeGraph } from "../src/application/code-map-query.js";
 import { normalizeScipGraph, parseScipJsonIndex, type ScipPhpLexicalScope } from "../src/adapters/code-intelligence/scip-normalizer.js";
 
 const migration = "database/migrations/2026_create_table.php";
@@ -52,6 +53,10 @@ test("unindexed executable PHP scopes add stable AST containment without semanti
   assert.ok(contains(namedClass.id, up.id));
   assert.ok(contains(namedClass.id, down.id));
   assert.ok(contains(up.id, closure.id));
+  const read = queryCodeGraph(first, "scip-php", { operation: "get_node", nodeId: closure.id });
+  assert.equal(read.operation, "get_node");
+  assert.equal(read.node.lexicalOwner?.id, up.id);
+  assert.equal(read.node.lexicalOwner?.provenance[0]?.fidelity, "syntax");
   const php = first.coverage?.languages.find(item => item.language === "php");
   assert.equal(php?.semanticEligibleFileCount, 5);
   assert.equal(php?.semanticIndexedFileCount, 1);

@@ -79,7 +79,7 @@ import {
   type CodeSourceSubsystemQueryInput,
 } from "../application/code-map-subsystem-read.js";
 import { CODE_SOURCE_SUBSYSTEM_RELATION_KINDS } from "../application/code-map-subsystems.js";
-import { boundCodeMapSubsystemOverview } from "../application/code-map-subsystem-transport.js";
+import { boundCodeMapSubsystemOverview, summarizeCodeMapSubsystemPage } from "../application/code-map-subsystem-transport.js";
 import type { SourceStructureFlowSyncService } from "../application/source-structure-flow-sync.js";
 import {
   SourceStructureChannelError,
@@ -1047,6 +1047,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
         receiverClass: { type: "string", minLength: 1, description: "A1: semantic callers only. Filter evidence by the AST-proven invocation receiver, including inherited static calls. Full PHP class name preferred." },
         compact: { type: "boolean", description: "relations, neighborhood and call_trace: return compactNodes/compactRelations instead of verbose raw facts; up to 8 evidence locations per edge with evidenceCount." },
         includeImplementations: { type: "boolean", description: "call_trace only: return separate dispatchNavigation candidates based on explicit method-level implements/overrides. Outgoing explores implementations; incoming explores declarations and their original caller edges. Does not assert or traverse synthetic calls." },
+        includeTotalCount: { type: "boolean", description: "call_trace only: true opts into paged traversal and an exact count of unique reachable project-local raw calls within the requested direction/depth. May scan the full reachable graph; default bounded pages return totalCount=null when traversal stops early." },
         offset: { type: "integer", minimum: 0, maximum: 9007199254740991, description: "list_files, relations or call_trace continuation offset (call_trace maximum 20000). Nonzero offsets require snapshot pins; relations also requires expectedRelationSetId." },
         expectedSourceIndexedAt: { type: "string", minLength: 1, description: "Source indexedAt returned by the first page." },
         expectedRelationSetId: { type: "string", minLength: 1, description: "relations continuation: relationSetId from the first page. Pins the ordered result including manual edges and filters." },
@@ -1076,12 +1077,19 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_get_code_map_subsystems",
-    description: "Read a response-byte-bounded Source subsystems / Calls overview without the raw graph. Large responses omit some notable/evidence samples and set responseTruncation.reason=response_byte_cap; retrieve full details using paged questboard_query_code_map_subsystems. Subsystems/relations use code-subsystem:* identities; calls are evidence-backed, not guessed from names or paths.",
+    description: "Read a response-byte-bounded Source subsystems / Calls overview without the raw graph. Set summaryOnly=true for a paged paths/counts-only view without notable nodes or evidence samples; continue with exact snapshot, sourceIndexedAt and queryId pins. Large detailed responses omit samples; retrieve full details using questboard_query_code_map_subsystems. Calls are evidence-backed.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
+        summaryOnly: { type: "boolean", description: "Return only a paged subsystem list with paths and counts." },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 24 },
+        directoryDepth: { type: "integer", minimum: 1, maximum: 4 },
+        expectedSnapshotId: { type: "string", minLength: 1 },
+        expectedSourceIndexedAt: { type: "string", minLength: 1 },
+        expectedQueryId: { type: "string", minLength: 1 },
       },
       required: ["projectId"],
     },
@@ -1977,6 +1985,17 @@ export function executeQuestBoardAgentTool(
           context.readAbortSignal,
         ).then((query) => ({ query }));
     case "questboard_get_code_map_subsystems":
+      if (optionalBooleanProperty(args, "summaryOnly").summaryOnly === true) {
+        return requireCodeMapService(context).querySourceSubsystemsAsync(
+          requireString(args, "projectId"),
+          codeMapSubsystemQueryInput({ ...args, operation: "list_subsystems", includeNotableNodes: false }),
+          context.readAbortSignal,
+        ).then(page => ({ subsystems: summarizeCodeMapSubsystemPage(page) }));
+      }
+      if (["offset", "limit", "directoryDepth", "expectedSnapshotId", "expectedSourceIndexedAt", "expectedQueryId"]
+        .some(key => args[key] !== undefined)) {
+        throw new CodeMapQueryError("code_map_query_invalid", "overview pagination requires summaryOnly=true");
+      }
       return requireCodeMapService(context).sourceSubsystemsAsync(
           requireString(args, "projectId"),
           context.readAbortSignal,
@@ -2452,7 +2471,13 @@ async function codeMapAgentStatus(
           relationCount: summary.relationCount,
           projectionQuality: summary.projectionQuality,
           projectionKind: "legacy_six_role",
+          legacyProjection: {
+            kind: "legacy_six_role",
+            quality: summary.projectionQuality,
+            measuresSourceStructure: false,
+          },
           sourceStructure: {
+            qualityStatus: "not_evaluated_in_status",
             overviewTool: "questboard_get_code_map_subsystems",
             queryTool: "questboard_query_code_map_subsystems",
             flowCandidatesTool: "questboard_list_source_structure_candidates",
@@ -2621,6 +2646,7 @@ function codeMapQueryInput(args: Record<string, unknown>): CodeMapQueryInput {
     ...optionalStringProperty(args, "receiverClass"),
     ...optionalBooleanProperty(args, "compact"),
     ...optionalBooleanProperty(args, "includeImplementations"),
+    ...optionalBooleanProperty(args, "includeTotalCount"),
     ...optionalFiniteNumberProperty(args, "offset"),
     ...optionalStringProperty(args, "expectedSourceIndexedAt"),
     ...optionalStringProperty(args, "expectedRelationSetId"),

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import ts from "typescript";
 import {
   CODE_GRAPH_SCHEMA_VERSION,
+  PHP_AST_CLOSURE_OWNER_EVIDENCE,
   assertValidCodeGraphSnapshot,
   normalizeCodeLanguage,
   type CodeFidelityLevel,
@@ -447,6 +448,25 @@ function rangeContains(outer: ScipRange, inner: ScipRange): boolean {
 
 function rangeSpan(range: ScipRange): number {
   return (range.endLine - range.startLine) * 1_000_000 + range.endCharacter - range.startCharacter;
+}
+
+/** Fail closed when nearest scopes are ambiguous; never jump over an unbound scope. */
+function immediateLexicalContainer<T extends { range: ScipRange }>(entries: readonly T[], inner: ScipRange): T | undefined {
+  // Exactly one scope describes the child itself. Equal or partially
+  // overlapping scopes are not a trustworthy AST nesting tree.
+  if (entries.filter(entry => rangeContains(entry.range, inner) && rangeContains(inner, entry.range)).length !== 1) return undefined;
+  if (entries.some(entry => comparePosition(entry.range.startLine, entry.range.startCharacter, inner.endLine, inner.endCharacter) < 0
+    && comparePosition(inner.startLine, inner.startCharacter, entry.range.endLine, entry.range.endCharacter) < 0
+    && !rangeContains(entry.range, inner) && !rangeContains(inner, entry.range))) return undefined;
+  const enclosing = entries.filter(entry => rangeContains(entry.range, inner) && !rangeContains(inner, entry.range));
+  let nearest: T | undefined;
+  for (const entry of enclosing) {
+    if (!nearest || rangeContains(nearest.range, entry.range)) nearest = entry;
+  }
+  if (!nearest) return undefined;
+  return enclosing.every(entry => entry === nearest
+    || (rangeContains(entry.range, nearest.range) && !rangeContains(nearest.range, entry.range)))
+    ? nearest : undefined;
 }
 
 function nativeLocation(path: string, range: ScipRange): CodeSourceLocation {
@@ -914,6 +934,9 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   const phpOwnersByDocument = new Map<ScipDocument, Array<{
     range: ScipRange; ownerId: string | undefined;
   }>>();
+  const phpClosureContainersByDocument = new Map<ScipDocument, Array<{
+    range: ScipRange; ownerId: string | undefined;
+  }>>();
   const phpInitializerOwnersByDocument = new Map<ScipDocument, Array<{
     range: ScipRange; ownerId: string;
   }>>();
@@ -1156,17 +1179,24 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       }).filter((scope): scope is { range: ScipRange; ownerId: string | undefined } => Boolean(scope))
         .sort((left, right) => rangeSpan(left.range) - rangeSpan(right.range));
       phpOwnersByDocument.set(document, owners);
+      if (scopes.some(scope => scope.type === "anonymous")) {
+        // Named classes are containment barriers, but do not change existing
+        // native call-site ownership resolution.
+        phpClosureContainersByDocument.set(document, [...owners, ...scopes
+          .filter(scope => scope.type === "class")
+          .map(scope => ({ range: tupleRange(scope.range), ownerId: undefined }))]);
+      }
     }
   }
 
   const relations = new Map<string, CodeRelation>();
   for (const anonymous of phpAnonymousScopes) {
-    const parent = (phpOwnersByDocument.get(anonymous.document) ?? [])
-      .filter((scope) => scope.ownerId && scope.ownerId !== anonymous.ownerId
-        && rangeSpan(scope.range) > rangeSpan(anonymous.range)
-        && rangeContains(scope.range, anonymous.range))
-      .sort((a, b) => rangeSpan(a.range) - rangeSpan(b.range))[0];
-    if (parent?.ownerId) addRelation(relations, parent.ownerId, anonymous.ownerId, "contains");
+    const parent = immediateLexicalContainer(phpClosureContainersByDocument.get(anonymous.document) ?? [], anonymous.range);
+    if (parent?.ownerId && parent.ownerId !== anonymous.ownerId) {
+      addRelation(relations, parent.ownerId, anonymous.ownerId, "contains", 1,
+        [{ location: nativeLocation(anonymous.document.relativePath, anonymous.range), label: PHP_AST_CLOSURE_OWNER_EVIDENCE }],
+        [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
+    }
   }
   for (const [id, classId] of phpConstantOwners) {
     addRelation(relations, classId, id, "contains");
@@ -1593,15 +1623,18 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
           provenance: syntaxProvenance,
         };
         phpSyntaxOnlyNodes.push(node);
-        return { node, range };
+        return { node, range, type: scope.type };
       });
       for (const entry of entries) {
-        const parent = entries.filter((candidate) => candidate !== entry
+        const parent = entry.type === "anonymous" ? immediateLexicalContainer(entries, entry.range) : entries.filter((candidate) => candidate !== entry
           && rangeSpan(candidate.range) > rangeSpan(entry.range)
           && rangeContains(candidate.range, entry.range))
           .sort((left, right) => rangeSpan(left.range) - rangeSpan(right.range))[0];
+        const executableOwner = entry.type === "anonymous" && parent
+          && ["anonymous", "method", "function"].includes(parent.type);
         addRelation(relations, parent?.node.id ?? fileId, entry.node.id, "contains", 1,
-          undefined, syntaxProvenance);
+          executableOwner ? [{ location: nativeLocation(path, entry.range), label: PHP_AST_CLOSURE_OWNER_EVIDENCE }] : undefined,
+          syntaxProvenance);
       }
     }
   }

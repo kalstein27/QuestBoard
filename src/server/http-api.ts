@@ -226,7 +226,14 @@ async function handleRequest(
         ...(options.codeMapService ? { codeMapService: options.codeMapService } : {}),
       },
       "questboard_get_code_map_subsystems",
-      { projectId },
+      { projectId,
+        ...(url.searchParams.has("summaryOnly") ? { summaryOnly: optionalQueryText(url, "summaryOnly") === "true" ? true
+          : optionalQueryText(url, "summaryOnly") === "false" ? false : optionalQueryText(url, "summaryOnly") ?? "" } : {}),
+        ...Object.fromEntries(["offset", "limit", "directoryDepth"].filter(key => url.searchParams.has(key))
+          .map(key => [key, Number(optionalQueryText(url, key) ?? NaN)])),
+        ...Object.fromEntries(["expectedSnapshotId", "expectedSourceIndexedAt", "expectedQueryId"]
+          .filter(key => url.searchParams.has(key)).map(key => [key, optionalQueryText(url, key) ?? ""])),
+      },
     ));
     return;
   }

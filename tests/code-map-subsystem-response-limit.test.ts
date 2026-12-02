@@ -6,10 +6,11 @@ import {
   type CodeNode,
   type CodeRelation,
 } from "../src/application/code-intelligence.js";
-import { createCodeSourceSubsystemRead } from "../src/application/code-map-subsystem-read.js";
+import { createCodeSourceSubsystemRead, queryCodeSourceSubsystems } from "../src/application/code-map-subsystem-read.js";
 import { projectCodeArchitecture } from "../src/application/code-map-projection.js";
 import {
   boundCodeMapSubsystemOverview,
+  summarizeCodeMapSubsystemPage,
   CODE_MAP_SUBSYSTEM_RESPONSE_MAX_BYTES,
 } from "../src/application/code-map-subsystem-transport.js";
 
@@ -61,6 +62,21 @@ test("large subsystem GET summary fits hard MCP/HTTP byte cap and marks omitted 
   assert.ok(limited.relations.every((relation) => relation.sourceRelationIds.length <= 1));
   assert.equal(full.nodes.some((node) => node.notableNodes.length > 1), true,
     "the original detailed graph is not modified");
+  const projection = projectCodeArchitecture(graph);
+  const page = queryCodeSourceSubsystems(graph, projection, {
+    operation: "list_subsystems", includeNotableNodes: false, limit: 24,
+  });
+  assert.equal(page.operation, "list_subsystems");
+  const summary = summarizeCodeMapSubsystemPage(page);
+  assert.equal(summary.returnedCount, 12);
+  assert.ok(size(summary) < size(limited));
+  const clipped = summarizeCodeMapSubsystemPage(page, 2048);
+  assert.ok(size(clipped) <= 2048);
+  assert.equal(clipped.responseTruncation?.reason, "response_byte_cap");
+  assert.equal(clipped.nextOffset, clipped.returnedCount);
+  assert.ok(clipped.returnedCount > 0 && clipped.returnedCount < 12);
+  assert.deepEqual(clipped.nodes, summary.nodes.slice(0, clipped.returnedCount));
+  assert.throws(() => summarizeCodeMapSubsystemPage(page, 10), /byte cap/);
 });
 
 test("small overview is returned unchanged and an invalid cap is rejected", () => {
