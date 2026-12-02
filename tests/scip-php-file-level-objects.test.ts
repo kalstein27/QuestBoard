@@ -87,6 +87,54 @@ test("C2: unindexed class instantiations are not fabricated", () => {
       node.id === relation.to && node.canonicalIdentity.startsWith("scip-external:"))).length, 0);
 });
 
+test("native target at an unresolved file call token is kept; ambiguous and nested sites are not promoted", () => {
+  const otherClass = prefix + "src/Other.php/Domain\\Other#";
+  const otherMethod = otherClass + "start().";
+  const script = "api-v2/entry.php";
+  const graph = normalizeScipGraph({
+    projectId: "native-file-owner", rootPath: "/tmp/native-file-owner",
+    indexedAt: "2026-12-02T00:00:00Z", providerId: "scip-php",
+    index: parseScipJsonIndex({documents: [
+      {relativePath: "src/Worker.php", language: "php", symbols: [
+        {symbol: klass, displayName: "Worker", kind: "Class"},
+        {symbol: method, displayName: "start", kind: "Method"},
+      ], occurrences: [
+        {symbol: klass, symbolRoles: 1, range: [1, 6, 12]},
+        {symbol: method, symbolRoles: 1, range: [2, 18, 23]},
+      ]},
+      {relativePath: "src/Other.php", language: "php", symbols: [
+        {symbol: otherClass, displayName: "Other", kind: "Class"},
+        {symbol: otherMethod, displayName: "start", kind: "Method"},
+      ], occurrences: [
+        {symbol: otherClass, symbolRoles: 1, range: [1, 6, 11]},
+        {symbol: otherMethod, symbolRoles: 1, range: [2, 18, 23]},
+      ]},
+      {relativePath: script, language: "php", symbols: [], occurrences: [
+        {symbol: method, symbolRoles: 0, range: [1, 9, 14]},
+        {symbol: method, symbolRoles: 0, range: [2, 9, 14]},
+        {symbol: otherMethod, symbolRoles: 0, range: [2, 9, 14]},
+        {symbol: method, symbolRoles: 0, range: [4, 9, 14]},
+        {symbol: method, symbolRoles: 0, range: [6, 9, 14]},
+      ]},
+    ]}),
+    phpLexicalScopes: new Map([[script, [
+      {type: "file", range: [0,0,8,0], unresolvedCalls: [
+        {name: "start", nameRange: [1,9,1,14]},
+        {name: "start", nameRange: [2,9,2,14]},
+        {name: "start", nameRange: [4,9,4,14]},
+      ]},
+      {type: "anonymous", range: [3,0,5,1]},
+    ]]]),
+  });
+  const owner = graph.nodes.find(node => node.canonicalIdentity === "file:" + script)!;
+  assert.ok(owner);
+  const edges = graph.relations.filter(edge => edge.from === owner.id && edge.kind === "calls");
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0]?.evidence?.length, 1);
+  assert.equal(edges[0]?.evidence?.[0]?.location?.startLine, 2);
+  assert.ok(edges[0]?.provenance?.some(item => item.providerId === "scip-php"));
+});
+
 test("rev5 indexed and omitted entry scripts trace through a native interface to the service", () => {
   const path = "public/index.php";
   const specs = [

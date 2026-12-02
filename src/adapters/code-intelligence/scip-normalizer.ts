@@ -958,6 +958,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   }>();
   const phpVirtualByQualifiedName = new Map<string, string | null>();
   const phpFileConstantSites = new Map<ScipDocument, Set<string>>();
+  const phpFileUnresolvedNativeSites = new Map<ScipDocument, Set<string>>();
   const tokenKey = (range: ScipRange): string => [range.startLine, range.startCharacter, range.endLine, range.endCharacter].join(":");
   const phpConstantNodeIds = new Set<string>();
   const phpConstantOwners = new Map<string, string>();
@@ -989,6 +990,9 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
         const extent = tupleRange(scope.range);
         if (scope.type === "file") {
           phpFileConstantSites.set(document, new Set((scope.fileConstantReads ?? []).map(range => tokenKey(tupleRange(range)))));
+          const typedSites = new Set((scope.calls ?? []).map(call => tokenKey(tupleRange(call.nameRange))));
+          phpFileUnresolvedNativeSites.set(document, new Set((scope.unresolvedCalls ?? [])
+            .map(call => tokenKey(tupleRange(call.nameRange))).filter(key => !typedSites.has(key))));
           for (const call of scope.calls ?? []) phpFileCalls.push({ document, call });
           for (const instantiation of scope.instantiations ?? []) {
             phpFileInstantiations.push({ document, ...instantiation });
@@ -1479,6 +1483,17 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     const documentDefinitions = definitionsByDocument.get(document) ?? [];
     const source = input.sourceTextByPath?.get(document.relativePath);
     const lineStarts = source ? lineStartOffsets(source) : undefined;
+    const fileNativeSites = phpFileUnresolvedNativeSites.get(document);
+    const uniqueFileTargets = new Map<string, string | null>();
+    if (fileNativeSites?.size) for (const occurrence of document.occurrences) {
+      if ((occurrence.symbolRoles & (SCIP_ROLE_DEFINITION | SCIP_ROLE_IMPORT | SCIP_ROLE_WRITE)) !== 0 || !occurrence.range) continue;
+      const key = tokenKey(occurrence.range);
+      if (!fileNativeSites.has(key)) continue;
+      const target = nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))
+        ?? externalNodeBySymbol.get(occurrence.symbol);
+      const id = target && ["method", "function"].includes(target.kind) ? target.id : null;
+      uniqueFileTargets.set(key, uniqueFileTargets.has(key) && uniqueFileTargets.get(key) !== id ? null : id);
+    }
     for (const occurrence of document.occurrences) {
       if ((occurrence.symbolRoles & SCIP_ROLE_DEFINITION) !== 0 || !occurrence.range) continue;
       const targetNode = nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))
@@ -1499,6 +1514,18 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       }
       const phpOwners = phpOwnersByDocument.get(document);
       const lexical = phpOwners?.find((scope) => rangeContains(scope.range, occurrence.range!));
+      // A native reference at an exact, AST-proven top-level call token does
+      // not need a second type inference. Never borrow a nested owner's call.
+      if (!lexical && (occurrence.symbolRoles & (SCIP_ROLE_IMPORT | SCIP_ROLE_WRITE)) === 0
+        && uniqueFileTargets.get(tokenKey(occurrence.range)) === target) {
+        resolvedPhpSites.add(siteKey(document, occurrence.range, targetNode?.name ?? ""));
+        addRelation(relations, phpFileNode(document).id, target, "calls", 1,
+          [{ location: nativeLocation(document.relativePath, occurrence.range),
+            label: "PHP AST file-level call token; SCIP native resolved target" }],
+          [{ providerId, fidelity, freshness: "fresh" },
+            { providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
+        continue;
+      }
       if (!lexical && phpFileConstantSites.get(document)?.has(tokenKey(occurrence.range))
         && phpConstantNodeIds.has(target) && (occurrence.symbolRoles & (SCIP_ROLE_IMPORT | SCIP_ROLE_WRITE)) === 0) {
         addRelation(relations, phpFileNode(document).id, target, "reads", 0.9,
@@ -1715,7 +1742,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   if (providerId === "scip-php" && input.phpSyntaxOnlyScopes) {
     const nativePaths = new Set(input.index.documents.map((document) => document.relativePath));
     for (const [path, scopes] of input.phpSyntaxOnlyScopes) {
-      if (nativePaths.has(path) || !/^(?:(?:database\/migrations|routes|bootstrap|dev|public)\/).+\.php$/.test(path)) continue;
+      if (nativePaths.has(path) || !path.toLowerCase().endsWith(".php") || path.toLowerCase().endsWith(".blade.php")) continue;
       const structural = scopes.filter((scope) => scope.type !== "file");
       const fileIdentity = "file:" + path;
       const fileId = stableId("node", fileIdentity);
@@ -1723,7 +1750,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       const fileScopes = scopes.filter(scope => scope.type === "file");
       const fileScope = fileScopes.length === 1 ? fileScopes[0] : undefined;
       let hasFileCalls = false;
-      if (fileScope && /^(?:public|routes|bootstrap|dev)\//.test(path)) {
+      if (fileScope) {
         const extent = tupleRange(fileScope.range);
         const barriers = structural.map(scope => tupleRange(scope.range));
         const topLevel = (range: ScipRange) => rangeContains(extent, range)
@@ -1769,7 +1796,8 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
             syntaxProvenance);
         }
       }
-      if (!structural.length && !hasFileCalls) continue;
+      const structuralPath = /^(?:(?:database\/migrations|routes|bootstrap|dev|public)\/).+\.php$/.test(path);
+      if (!hasFileCalls && (!structuralPath || !structural.length)) continue;
       phpSyntaxOnlyFiles.push({ id: fileId, kind: "file", name: path.split("/").at(-1)!,
         canonicalIdentity: fileIdentity, language: "php", location: { path }, provenance: syntaxProvenance });
       const entries = structural.map((scope) => {

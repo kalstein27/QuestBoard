@@ -12,6 +12,7 @@ import type {
   CodeIntelligenceProvider,
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
+import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { extractPhpLexicalScopes, phpFileStaticReturnContext } from "./php-lexical-scopes.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "./scip-normalizer.js";
@@ -225,10 +226,11 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
   const nativeSet = new Set(nativePaths);
   const syntaxOnlyPaths = input.providerId === "scip-php"
     ? (input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? []).filter((path) =>
-        /^(?:(?:database\/migrations|routes|bootstrap|dev|public)\/).+\.php$/.test(path) && !nativeSet.has(path))
+        path.toLowerCase().endsWith(".php") && !path.toLowerCase().endsWith(".blade.php")
+        && !nativeSet.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths))
     : [];
   // Reuse native factory signatures, never reparse the entire native set.
-  const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.some(path => /^(?:public|routes|bootstrap|dev)\//.test(path))
+  const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.length
     ? phpFileStaticReturnContext(phpLexicalScopes) : undefined;
   const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
     ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, fileStaticReturns ? { fileStaticReturns } : {})

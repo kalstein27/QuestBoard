@@ -1,4 +1,4 @@
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,7 @@ import type {
 } from "../../application/code-intelligence.js";
 import { CodeMapSemanticIndexFailureError } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
+import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph } from "./scip-normalizer.js";
 import {
@@ -36,11 +37,14 @@ function projectLocalExecutable(rootPath: string): string {
   return join(rootPath, "vendor", "bin", process.platform === "win32" ? "scip-php.bat" : "scip-php");
 }
 
-/** Keep custom indexers intact. Adapt only a standard project-local Windows install. */
+/** Standard project-local scip-php supports explicit native file selection. */
 export function scipPhpNativeInvocation(rootPath: string, executable: string, platform = process.platform):
   { executable: string; args: string[] } {
-  if (platform === "win32") {
-    const key = (path: string) => resolve(path).replaceAll("\\", "/").toLowerCase();
+  {
+    const key = (path: string) => {
+      const absolute = resolve(path).replaceAll("\\", "/");
+      return platform === "win32" ? absolute.toLowerCase() : absolute;
+    };
     const packageRoot = join(rootPath, "vendor", "davidrjenni", "scip-php");
     const entry = join(packageRoot, "bin", "scip-php");
     const local = [join(rootPath, "vendor", "bin", "scip-php.bat"),
@@ -48,7 +52,7 @@ export function scipPhpNativeInvocation(rootPath: string, executable: string, pl
     if (local.some(path => key(path) === key(executable))
       && existsSync(entry) && existsSync(join(packageRoot, "src", "Composer", "Composer.php"))) {
       const bridge = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../scripts/questboard-php-scip-native.php");
-      if (!existsSync(bridge)) throw new Error("SCIP PHP Windows native compatibility bridge is unavailable");
+      if (!existsSync(bridge)) throw new Error("SCIP PHP explicit native file selection bridge is unavailable");
       return { executable: process.env.QUESTBOARD_PHP_EXECUTABLE?.trim() || "php", args: [bridge] };
     }
   }
@@ -172,8 +176,17 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     const indexPath = join(outputDirectory, "index.scip");
     mkdirSync(dirname(indexPath), { recursive: true });
 
+    let selectionDirectory: string | undefined;
     try {
       const invocation = scipPhpNativeInvocation(request.rootPath, executable);
+      if (invocation.args.length) {
+        selectionDirectory = mkdtempSync(join(outputDirectory, "selection-"));
+        const selectionPath = join(selectionDirectory, "files.json");
+        writeFileSync(selectionPath, JSON.stringify(phpFiles
+          .map(entry => entry.path)
+          .filter(path => !isCodeMapPathExcluded(path, request.excludedPaths))), { flag: "wx", mode: 0o600 });
+        invocation.args.push(selectionPath);
+      }
       await this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath });
       if (!existsSync(generatedIndexPath)) {
         throw new Error("SCIP PHP completed without producing index.scip");
@@ -186,6 +199,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       // owns only files that did not exist before this run and removes that
       // generated artifact immediately after copying it to external storage.
       rmSync(generatedIndexPath, { force: true });
+      if (selectionDirectory) rmSync(selectionDirectory, { recursive: true, force: true });
     }
 
     try {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -49,15 +49,28 @@ test("native PHP indexing: Windows selector adaptation and script owner through 
   const emulatedEntry = join(storageRoot, "emulated.php");
   writeFileSync(emulatedEntry, "<?php require " + quote(autoload) + "; require " + quote(emulatedClass)
     + "; $_composer_autoload_path = " + quote(autoload) + "; require " + quote(entry) + ";");
+  const preload = join(storageRoot, "preload.php");
+  writeFileSync(preload, "<?php require " + quote(autoload) + "; require " + quote(emulatedClass) + ";");
+  const otherDirectory = join(rootPath, "api-v2");
+  const classless = join(rootPath, "tests", "Helper.php");
+  assert.ok(!existsSync(otherDirectory) && !existsSync(classless));
   try {
+    mkdirSync(otherDirectory);
+    writeFileSync(join(otherDirectory, "endpoint.php"), "<?php use App\\Factory; $handler = Factory::make(); $handler->handle();");
+    writeFileSync(classless, "<?php namespace Tests; function helper(): int { return 1; }");
     for (const repaired of [false, true]) {
       const request = { rootPath, projectId: repaired ? "native-repaired" : "native-emulated", excludedPaths: ["tests/data"] };
       const inventory = new FileSystemCodeFileInventory();
       const provider = new ScipPhpProvider({
-        run: async (_executable, _args, options) => {
+        run: async (executable, args, options) => {
+          if (repaired) {
+            assert.equal(executable, invocation.executable);
+            assert.equal(args[0], invocation.args[0]);
+            assert.ok(args[1] && JSON.parse(readFileSync(args[1], "utf8")).includes("tests/FeatureTest.php"));
+          }
           const result = await actual.run(invocation.executable,
-            repaired ? invocation.args : [emulatedEntry], options);
-          if (repaired) assert.match(result.stderr, /normalized native SCIP PHP PSR path separators/);
+            repaired ? ["-d", "auto_prepend_file=" + preload, ...args] : [emulatedEntry], options);
+          if (repaired) assert.match(result.stderr, /explicit native PHP file selection;.*declaredAdded=2; scriptsAdded=2/);
           return result;
         },
       }, { storageRoot });
@@ -66,6 +79,9 @@ test("native PHP indexing: Windows selector adaptation and script owner through 
       const native = await new BundledScipIndexReader().read(join(indexDirectory(storageRoot, request), "index.scip"));
       const nativePaths = native.documents.map(d => d.relativePath.replaceAll("\\", "/"));
       assert.equal(nativePaths.some(p => p.endsWith("tests/FeatureTest.php")), repaired);
+      assert.equal(nativePaths.includes("tests/Helper.php"), repaired);
+      assert.equal(nativePaths.includes("api-v2/endpoint.php"), repaired);
+      assert.equal(nativePaths.includes("public/index.php"), repaired);
       assert.ok(!nativePaths.some(p => p.endsWith("tests/data/Excluded.php")));
       const find = (name: string, file: string) => {
         const node = graph.nodes.find(n => n.name === name && n.location?.path === file);
@@ -76,18 +92,20 @@ test("native PHP indexing: Windows selector adaptation and script owner through 
       const tested = find("testedOnly", "src/Service.php");
       const execute = find("execute", "src/Service.php");
       const script = find("index.php", "public/index.php");
+      const otherScript = find("endpoint.php", "api-v2/endpoint.php");
       const callers = queryCodeGraph(graph, "scip-php", { operation: "relations", nodeId: contract.id, semantic: "callers" });
       assert.equal(callers.operation, "relations");
-      assert.equal(callers.totalCount, 1);
-      assert.equal(callers.entries[0]?.node.id, script.id);
+      assert.equal(callers.totalCount, 2);
+      assert.deepEqual(new Set(callers.entries.map(e => e.node.id)), new Set([script.id, otherScript.id]));
       const trace = queryCodeGraph(graph, "scip-php", { operation: "call_trace", nodeId: execute.id,
         direction: "incoming", depth: 3, includeImplementations: true, compact: true });
       assert.equal(trace.operation, "call_trace");
       assert.ok(trace.dispatchTrace?.paths.some(p => p.relatedNode.id === script.id
         && p.steps.map(s => s.kind).join(",") === "call,possible_dispatch,call"));
+      assert.ok(trace.dispatchTrace?.paths.some(p => p.relatedNode.id === otherScript.id));
       const files = queryCodeGraph(graph, "scip-php", { operation: "list_files", language: "php", path: "tests" });
       assert.equal(files.operation, "list_files");
-      assert.equal(files.counts.semantic, repaired ? 1 : 0);
+      assert.equal(files.counts.semantic, repaired ? 2 : 0);
       const tests = queryCodeGraph(graph, "scip-php", { operation: "relations", nodeId: tested.id, semantic: "callers" });
       assert.equal(tests.operation, "relations");
       assert.equal(tests.totalCount, repaired ? 1 : 0);
@@ -112,6 +130,8 @@ test("native PHP indexing: Windows selector adaptation and script owner through 
     }
     assert.deepEqual([manifestPath, join(rootPath, "composer.lock"), classFile, autoload].map(hash), before);
   } finally {
+    rmSync(otherDirectory, { recursive: true, force: true });
+    rmSync(classless, { force: true });
     rmSync(storageRoot, { recursive: true, force: true });
   }
 });
