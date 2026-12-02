@@ -122,8 +122,10 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
           const call = raw as Record<string, unknown>;
           if (!validName(call.className, 1024) || !validName(call.name, 255) || !isRange(call.nameRange)) throw new Error("Invalid file call");
           if (call.callStyle !== undefined && !["object", "static"].includes(String(call.callStyle))) throw new Error("Invalid file call style");
+          if (call.evidenceSource !== undefined && !["native", "docblock", "native-union", "docblock-union"].includes(String(call.evidenceSource))) throw new Error("Invalid file call evidence source");
           calls.push({ className: call.className, name: call.name, nameRange: call.nameRange,
-            ...(call.callStyle ? { callStyle: call.callStyle as "object" | "static" } : {}) });
+            ...(call.callStyle ? { callStyle: call.callStyle as "object" | "static" } : {}),
+            ...(call.evidenceSource ? { evidenceSource: call.evidenceSource as NonNullable<ScipPhpTypedMethodCall["evidenceSource"]> } : {}) });
           if (++totalCalls > MAX_CALL_REFERENCE_SITES) throw new Error("PHP call cap exceeded");
         }
         if (scope.instantiations !== undefined && !Array.isArray(scope.instantiations)) {

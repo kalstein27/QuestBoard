@@ -210,7 +210,7 @@ test("rev5 PHP Parser declaration context preserves assigned factory return, rej
     const result = await extractPhpLexicalScopes(root, ["public/index.php"], { fileStaticReturns: context });
     assert.deepEqual([...result.keys()], ["public/index.php"]);
     const file = result.get("public/index.php")!.find(s => s.type === "file")!;
-    assert.deepEqual(file.calls?.filter(c => c.name === "handle").map(c => [c.className, c.nameRange[0]]), [["Domain\\HandlerInterface", 3]]);
+    assert.deepEqual(file.calls?.filter(c => c.name === "handle").map(c => [c.className, c.nameRange[0], c.evidenceSource]), [["Domain\\HandlerInterface", 3, "native"]]);
     assert.equal(file.unresolvedCalls?.filter(c => c.name === "handle").length, 7);
     writeFileSync(join(root, "src/Factory.php"), "<?php namespace Domain; class A { public function handle() {} } class B { public function handle() {} } class Factory { public static function make(): A { return new A; } }");
     const cases = [

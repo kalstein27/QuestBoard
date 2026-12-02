@@ -1,6 +1,7 @@
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   CodeGraphSnapshot,
   CodeIndexRequest,
@@ -33,6 +34,25 @@ export interface ScipPhpProviderOptions {
 
 function projectLocalExecutable(rootPath: string): string {
   return join(rootPath, "vendor", "bin", process.platform === "win32" ? "scip-php.bat" : "scip-php");
+}
+
+/** Keep custom indexers intact. Adapt only a standard project-local Windows install. */
+export function scipPhpNativeInvocation(rootPath: string, executable: string, platform = process.platform):
+  { executable: string; args: string[] } {
+  if (platform === "win32") {
+    const key = (path: string) => resolve(path).replaceAll("\\", "/").toLowerCase();
+    const packageRoot = join(rootPath, "vendor", "davidrjenni", "scip-php");
+    const entry = join(packageRoot, "bin", "scip-php");
+    const local = [join(rootPath, "vendor", "bin", "scip-php.bat"),
+      join(rootPath, "vendor", "bin", "scip-php"), entry];
+    if (local.some(path => key(path) === key(executable))
+      && existsSync(entry) && existsSync(join(packageRoot, "src", "Composer", "Composer.php"))) {
+      const bridge = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../scripts/questboard-php-scip-native.php");
+      if (!existsSync(bridge)) throw new Error("SCIP PHP Windows native compatibility bridge is unavailable");
+      return { executable: process.env.QUESTBOARD_PHP_EXECUTABLE?.trim() || "php", args: [bridge] };
+    }
+  }
+  return { executable, args: [] };
 }
 
 /** Composer's declared first-party source roots, not every PHP-shaped repository file. */
@@ -153,7 +173,8 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     mkdirSync(dirname(indexPath), { recursive: true });
 
     try {
-      await this.#runner.run(executable, [], { cwd: request.rootPath });
+      const invocation = scipPhpNativeInvocation(request.rootPath, executable);
+      await this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath });
       if (!existsSync(generatedIndexPath)) {
         throw new Error("SCIP PHP completed without producing index.scip");
       }
