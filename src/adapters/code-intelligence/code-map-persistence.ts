@@ -19,6 +19,7 @@ import type {
   CodeMapPersistedSnapshotStore,
   CodeMapRefreshJobReceipt,
   CodeMapSourceStateProvider,
+  CodeMapSourceManifest,
   PersistedCodeMapSnapshotEnvelope,
 } from "../../application/code-map-persistence.js";
 import {
@@ -26,6 +27,7 @@ import {
   gitCodeMapPaths,
   safeCodeMapPath,
 } from "./file-inventory.js";
+import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 
 // Bounded configurable limit for large code snapshots.
 function maxSnapshotBytes(): number {
@@ -46,6 +48,49 @@ function sha256(value: string): string {
 
 function projectSnapshotPath(storageRoot: string, projectId: string): string {
   return join(storageRoot, "snapshots", sha256(projectId), "snapshot.json");
+}
+
+function stagedSnapshotPath(storageRoot: string, projectId: string, token: string): string {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(token)) {
+    throw new TypeError("Invalid isolated snapshot publication token");
+  }
+  return projectSnapshotPath(storageRoot, projectId) + "." + token + ".staged";
+}
+
+/** Child prepares the same durable envelope without replacing the last-good snapshot. */
+export function stageCodeMapSnapshot(storageRoot: string, projectId: string, token: string,
+  snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1]): void {
+  writeSnapshot(stagedSnapshotPath(storageRoot, projectId, token), snapshot);
+}
+
+/** Called synchronously by the parent only after the trusted root/scope fence. */
+export function publishStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
+  renameSync(stagedSnapshotPath(storageRoot, projectId, token), projectSnapshotPath(storageRoot, projectId));
+}
+
+export function discardStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
+  rmSync(stagedSnapshotPath(storageRoot, projectId, token), { force: true });
+}
+
+function writeSnapshot(path: string, snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporaryPath = path + "." + process.pid + "." + randomUUID() + ".tmp";
+  const serialized = JSON.stringify(snapshot) + "\n";
+  if (Buffer.byteLength(serialized) > maxSnapshotBytes()) {
+    throw new Error("Persisted Code Map snapshot exceeds the write limit");
+  }
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(temporaryPath, "wx", 0o600);
+    writeFileSync(descriptor, serialized, "utf8");
+    fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+    renameSync(temporaryPath, path);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    rmSync(temporaryPath, { force: true });
+  }
 }
 
 function projectRefreshJobPath(storageRoot: string, projectId: string): string {
@@ -139,25 +184,7 @@ export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersisted
 
   save(projectId: string, snapshot: PersistedCodeMapSnapshotEnvelope): void {
     const path = projectSnapshotPath(this.#storageRoot, projectId);
-    mkdirSync(dirname(path), { recursive: true });
-    const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    const serialized = `${JSON.stringify(snapshot)}\n`;
-    if (Buffer.byteLength(serialized) > maxSnapshotBytes()) {
-      throw new Error("Persisted Code Map snapshot exceeds the write limit");
-    }
-
-    let descriptor: number | undefined;
-    try {
-      descriptor = openSync(temporaryPath, "wx", 0o600);
-      writeFileSync(descriptor, serialized, "utf8");
-      fsyncSync(descriptor);
-      closeSync(descriptor);
-      descriptor = undefined;
-      renameSync(temporaryPath, path);
-    } finally {
-      if (descriptor !== undefined) closeSync(descriptor);
-      rmSync(temporaryPath, { force: true });
-    }
+    writeSnapshot(path, snapshot);
   }
 }
 
@@ -185,15 +212,22 @@ export class FileSystemCodeMapSourceStateProvider implements CodeMapSourceStateP
     return sha256(canonical);
   }
 
-  sourceManifestFingerprint(rootPath: string): string {
+  sourceManifestFingerprint(rootPath: string, excludedPaths?: readonly string[]): string {
+    return this.sourceManifest(rootPath, excludedPaths).fingerprint;
+  }
+
+  sourceManifest(rootPath: string, excludedPaths?: readonly string[]): CodeMapSourceManifest {
     const root = realpathSync.native(resolve(rootPath));
     const gitPaths = gitCodeMapPaths(root);
+    const entries: string[] = [];
+    const excludeComposerVendor = existsSync(join(root, "composer.json"))
+      && existsSync(join(root, "composer.lock"));
+    let truncated = false;
     if (gitPaths) {
       const hash = createHash("sha256");
-      const excludeComposerVendor = existsSync(join(root, "composer.json"))
-        && existsSync(join(root, "composer.lock"));
       let count = 0;
       for (const path of gitPaths) {
+        if (isCodeMapPathExcluded(path, excludedPaths)) continue;
         if (excludeComposerVendor && path.startsWith("vendor/")) continue;
         if (path.split("/").some((segment) => this.#ignoredDirectories.has(segment))) continue;
         const full = resolve(root, path);
@@ -203,6 +237,7 @@ export class FileSystemCodeMapSourceStateProvider implements CodeMapSourceStateP
         } catch { continue; }
         if (!metadata.isFile()) continue;
         if (++count > this.#maxFiles) {
+          truncated = true;
           hash.update("truncated:git:" + this.#maxFiles + "\n");
           process.emitWarning(
             "Code Map source manifest truncated to " + this.#maxFiles + " files; freshness is checked for a subset",
@@ -210,13 +245,13 @@ export class FileSystemCodeMapSourceStateProvider implements CodeMapSourceStateP
           );
           break;
         }
-        hash.update(path).update("\0").update(String(metadata.size)).update("\0")
-          .update(String(metadata.mtimeNs)).update("\n");
+        const entry = [path, String(metadata.size), String(metadata.mtimeNs)].join("\0");
+        entries.push(entry);
+        hash.update(entry).update("\n");
       }
-      return hash.digest("hex");
+      return { fingerprint: hash.digest("hex"), entries, truncated };
     }
     const directories = [root];
-    const entries: string[] = [];
 
     while (directories.length > 0) {
       const directory = directories.pop()!;
@@ -225,15 +260,19 @@ export class FileSystemCodeMapSourceStateProvider implements CodeMapSourceStateP
       for (const child of children) {
         if (child.isSymbolicLink()) continue;
         const absolutePath = resolve(directory, child.name);
+        const relativePath = portableRelativePath(root, absolutePath);
+        if (excludeComposerVendor && (relativePath === "vendor" || relativePath.startsWith("vendor/"))) continue;
         if (child.isDirectory()) {
-          if (!this.#ignoredDirectories.has(child.name)) directories.push(absolutePath);
+          // A wildcard matching a directory is not necessarily a recursive glob.
+          if (!this.#ignoredDirectories.has(child.name)
+            && !isCodeMapPathExcluded(relativePath, excludedPaths?.filter(path => !/[*?]/.test(path)))) directories.push(absolutePath);
           continue;
         }
         if (!child.isFile()) continue;
-        const relativePath = portableRelativePath(root, absolutePath);
-        if (!safeCodeMapPath(relativePath)) continue;
+        if (!safeCodeMapPath(relativePath) || isCodeMapPathExcluded(relativePath, excludedPaths)) continue;
         const metadata = statSync(absolutePath, { bigint: true });
         if (entries.length >= this.#maxFiles) {
+          truncated = true;
           entries.push("truncated:filesystem:" + this.#maxFiles);
           process.emitWarning(
             "Code Map source manifest truncated to " + this.#maxFiles + " files; freshness is checked for a subset",
@@ -249,6 +288,6 @@ export class FileSystemCodeMapSourceStateProvider implements CodeMapSourceStateP
     entries.sort();
     const hash = createHash("sha256");
     for (const entry of entries) hash.update(entry).update("\n");
-    return hash.digest("hex");
+    return { fingerprint: hash.digest("hex"), entries: entries.filter(entry => entry.includes("\0")), truncated };
   }
 }

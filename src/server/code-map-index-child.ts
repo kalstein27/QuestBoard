@@ -11,10 +11,10 @@ import { isolatedWorkerDiagnostic } from "./code-map-isolated-env.js";
 /**
  * Dedicated, single-use Code Map index process.
  * No operational SQLite handle, network server, or Flow write APIs are created.
- * The full graph never crosses IPC. The normal persistence store atomically
- * publishes the final snapshot outside of the checked-out repository.
+ * The full graph never crosses IPC. The child stages the durable envelope;
+ * the parent checks trusted project identity before atomic publication.
  */
-type Start = { type: "start"; request: CodeIndexRequest };
+type Start = { type: "start"; request: CodeIndexRequest; publicationToken: string };
 type Finish =
   | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
   | { type: "failed"; code: "index_failed"; message: string };
@@ -39,6 +39,8 @@ process.once("message", (data: unknown) => {
       throw new Error("Invalid isolated Code Map start message");
     }
     const request = (data as Start).request;
+    const publicationToken = (data as Start).publicationToken;
+    if (typeof publicationToken !== "string") throw new Error("Missing isolated snapshot publication token");
     if (!request || typeof request.projectId !== "string"
       || request.projectId.length < 1 || request.projectId.length > 120
       || typeof request.rootPath !== "string" || !isAbsolute(request.rootPath)) {
@@ -56,9 +58,9 @@ process.once("message", (data: unknown) => {
     const rootReader = {
       listCodeMapManualRelations: () => [],
       getProject: (id: string) =>
-        id === request.projectId ? { id, rootPath: request.rootPath } : undefined,
+        id === request.projectId ? { id, rootPath: request.rootPath, codeMapExcludedPaths: excludedPaths } : undefined,
     } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
-    const runtime = createConfiguredCodeMapRuntime(process.env, rootReader);
+    const runtime = createConfiguredCodeMapRuntime(process.env, rootReader, publicationToken);
     if (!runtime.service) throw new Error("Isolated Code Map runtime is not configured");
     const result = await runtime.service.refresh({ ...request, excludedPaths });
     const snapshotId = runtime.service.snapshotIdentity(request.projectId)?.snapshotId;

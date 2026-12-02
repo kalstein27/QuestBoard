@@ -856,6 +856,7 @@ async function loadMoreCodeMapSubsystems(operation) {
         limit: kind === "subsystems" ? 12 : 24,
         expectedSnapshotId: snapshotId,
         expectedSourceIndexedAt: current.sourceIndexedAt,
+        expectedQueryId: current.queryIds?.[kind],
       },
     });
     if (state.projectId !== projectId || state.codeMap.snapshotId !== snapshotId
@@ -863,6 +864,7 @@ async function loadMoreCodeMapSubsystems(operation) {
     if (query.snapshotId !== snapshotId || query.sourceIndexedAt !== current.sourceIndexedAt) {
       throw new Error("Source subsystem snapshot changed during pagination");
     }
+    if (query.queryId !== current.queryIds?.[kind]) throw new Error("Source subsystem query changed during pagination");
     const next = kind === "subsystems" ? query.nodes : query.relations;
     if (!Array.isArray(next) || query.offset !== previous.length) throw new Error("Unexpected subsystem page");
     const seen = new Set(previous.map((item) => item.id));
@@ -2422,6 +2424,7 @@ async function loadSourceStructurePage(offset, pathPrefix) {
     if (offset > 0 && sameFilter && priorPage?.snapshotId && priorPage.sourceIndexedAt) {
       search.set("expectedSnapshotId", priorPage.snapshotId);
       search.set("expectedSourceIndexedAt", priorPage.sourceIndexedAt);
+      if (priorPage.queryId) search.set("expectedQueryId", priorPage.queryId);
     }
     const { candidates } = await api(`${sourceStructureEndpoint("candidates")}?${search}`, { signal: cancellation.signal });
     if (sequence !== current.requestVersion || current.projectId !== state.projectId) return;
@@ -2466,6 +2469,7 @@ async function previewSourceStructure() {
         ...(current.pathPrefix ? { pathPrefix: current.pathPrefix } : {}),
         expectedSnapshotId: page.snapshotId,
         expectedSourceIndexedAt: page.sourceIndexedAt,
+        expectedQueryId: page.queryId,
       },
     });
     if (sequence !== current.requestVersion || current.projectId !== state.projectId) return;
@@ -4896,7 +4900,12 @@ async function moveTask(taskId, status) {
   }
 }
 
+let taskDrawerReadGeneration = 0;
 async function openTask(taskId) {
+  const generation = ++taskDrawerReadGeneration;
+  const projectId = state.projectId;
+  const isCurrent = () => generation === taskDrawerReadGeneration
+    && state.selectedTaskId === taskId && state.projectId === projectId;
   const previousTaskId = state.selectedTaskId;
   const drawerOwner = state.agentFocusApplying
     ? "agent"
@@ -4911,6 +4920,7 @@ async function openTask(taskId) {
       api(`/tasks/${encodeURIComponent(taskId)}/relations`),
       api(`/projects/${encodeURIComponent(state.projectId)}/code-scope-bindings`),
     ]);
+    if (!isCurrent()) return;
     state.claims.set(taskId, claim);
     state.activities = activities;
     state.artifacts = artifacts;
@@ -4922,7 +4932,7 @@ async function openTask(taskId) {
     el["drawer-scrim"].classList.remove("hidden");
     renderBoard();
   } catch (error) {
-    fail(error);
+    if (isCurrent()) fail(error);
   }
 }
 
@@ -5587,6 +5597,7 @@ async function createGroupAroundTask(taskId, title) {
 }
 
 function closeDrawer() {
+  ++taskDrawerReadGeneration;
   const selectedTask = state.tasks.find((task) => task.id === state.selectedTaskId);
   if (selectedTask?.status === "done") markDoneTaskSeen(selectedTask.id);
   state.selectedTaskId = null;

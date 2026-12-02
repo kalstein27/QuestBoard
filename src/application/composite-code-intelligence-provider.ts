@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { projectCodeMapExclusionPrefixes, isConfiguredCodeMapExcluded } from "./code-map-exclusions.js";
-import { scopedCodeMapFiles, scopedCodeMapGraph } from "./code-map-path-scope.js";
+import { normalizeCodeMapExcludedPaths, scopedCodeMapFiles, scopedCodeMapGraph } from "./code-map-path-scope.js";
 import {
   CODE_GRAPH_SCHEMA_VERSION,
   CODE_FIDELITY_LEVELS,
@@ -27,6 +28,8 @@ import { addConservativeSourceDeclarations } from "./code-map-lexical-declaratio
 
 export interface CompositeCodeIntelligenceProviderOptions {
   now?: () => string;
+  /** Inject only for synthetic inventory/provider fixtures. */
+  rootIdentity?: (rootPath: string) => string;
 }
 
 interface ProviderContribution {
@@ -304,6 +307,9 @@ function languageCoverage(
         ...(semanticExcludedFileCount ? { semanticExclusionReason: "provider_project_scope" as const } : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFileGapReasons
           ? { semanticFileGapReasons: semanticScopes[0].semanticFileGapReasons } : {}),
+        ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFileDiagnostics
+          ? { semanticFileDiagnostics: semanticScopes[0].semanticFileDiagnostics.filter(entry => paths.has(normalizedPath(entry.path))) }
+          : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFunctionDiagnostics
           ? { semanticFunctionDiagnostics: semanticScopes[0].semanticFunctionDiagnostics } : {}),
         fidelity,
@@ -339,7 +345,8 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
   readonly #providers: readonly CodeIntelligenceProvider[];
   readonly #fileInventory: CodeFileInventory;
   readonly #now: () => string;
-  readonly #lastGood = new Map<string, Map<string, CodeGraphSnapshot>>();
+  readonly #rootIdentity: (rootPath: string) => string;
+  readonly #lastGood = new Map<string, Map<string, { scope: string; graph: CodeGraphSnapshot }>>();
 
   constructor(
     providers: readonly CodeIntelligenceProvider[],
@@ -351,6 +358,7 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     this.#providers = providers;
     this.#fileInventory = fileInventory;
     this.#now = options.now ?? (() => new Date().toISOString());
+    this.#rootIdentity = options.rootIdentity ?? (rootPath => realpathSync.native(rootPath));
     this.providerId = providers.length === 0
       ? "file-inventory"
       : providers.length === 1
@@ -363,12 +371,24 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     };
   }
 
+  #resolveRoot(rootPath: string): string | undefined {
+    try { return this.#rootIdentity(rootPath); } catch { return undefined; }
+  }
+
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
+    const rootIdentity = this.#resolveRoot(request.rootPath);
     const allFiles = await this.#fileInventory.listFiles(request.rootPath);
     const inventory = scopedCodeMapFiles(allFiles, request);
     const prefixes = allFiles.truncated ? [] : projectCodeMapExclusionPrefixes(request.rootPath);
+    const scope = JSON.stringify([rootIdentity, request.rootPath, normalizeCodeMapExcludedPaths(request.excludedPaths ?? []), [...prefixes].sort()]);
     const excludedLanguages = new Set<string>();
     const includedLanguages = new Set<string>();
+    if (!allFiles.truncated) {
+      for (const file of allFiles) {
+        const language = (file.language ?? inferCodeLanguageFromPath(file.path))?.toLowerCase();
+        if (language) excludedLanguages.add(language);
+      }
+    }
     for (const file of inventory) {
       const language = (file.language ?? inferCodeLanguageFromPath(file.path))?.toLowerCase();
       if (!language) continue;
@@ -392,8 +412,10 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
           throw new Error(`Code intelligence provider ${providerId} returned root ${graph.rootPath} for ${request.rootPath}`);
         }
         assertValidCodeGraphSnapshot(graph);
-        const byProject = this.#lastGood.get(providerId) ?? new Map<string, CodeGraphSnapshot>();
-        byProject.set(request.projectId, graph);
+        const byProject = this.#lastGood.get(providerId) ?? new Map<string, { scope: string; graph: CodeGraphSnapshot }>();
+        if (rootIdentity !== undefined && this.#resolveRoot(request.rootPath) === rootIdentity) {
+          byProject.set(request.projectId, { scope, graph });
+        }
         this.#lastGood.set(providerId, byProject);
         contributions.push({ provider, providerId, status: "fresh", graph });
         providerCoverage.push({
@@ -411,7 +433,8 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
         if (error instanceof CodeMapSemanticIndexFailureError) throw error;
         if ((error as { code?: string } | null)?.code === "code_map_semantic_index_failed") throw error;
         const previous = this.#lastGood.get(providerId)?.get(request.projectId);
-        const stale = previous ? scopedCodeMapGraph(previous, request) : undefined;
+        const stale = rootIdentity !== undefined && this.#resolveRoot(request.rootPath) === rootIdentity
+          && previous?.scope === scope ? previous.graph : undefined;
         if (stale) {
           contributions.push({ provider, providerId, status: "stale", graph: stale });
           providerCoverage.push({
@@ -435,6 +458,9 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
       }
     }
 
+    if (rootIdentity !== undefined && this.#resolveRoot(request.rootPath) !== rootIdentity) {
+      throw new Error("Code Map project root changed during provider indexing");
+    }
     const merged = mergeProviderGraphs(request, contributions);
     const withFiles = materializeCodeFileHierarchy(
       { ...merged, indexedAt: this.#now() },

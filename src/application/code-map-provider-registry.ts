@@ -284,14 +284,15 @@ function preflightLanguageReports(
     ...preflight.languages.map((entry) => ({
       language: normalizeCodeLanguage(entry.language),
       discoveredFileCount: entry.discoveredFileCount,
+      excludedFileCount: entry.excludedFileCount ?? (entry.outsideProjectScope ? entry.discoveredFileCount : 0),
       outsideProjectScope: Boolean(entry.outsideProjectScope),
     })),
     ...(preflight.unknownFileCount > 0
-      ? [{ language: "unknown", discoveredFileCount: preflight.unknownFileCount, outsideProjectScope: false }]
+      ? [{ language: "unknown", discoveredFileCount: preflight.unknownFileCount, excludedFileCount: 0, outsideProjectScope: false }]
       : []),
   ].sort((left, right) => left.language.localeCompare(right.language));
 
-  return discovered.map(({ language, discoveredFileCount, outsideProjectScope }): CodeLanguageCapabilityReport => {
+  return discovered.map(({ language, discoveredFileCount, excludedFileCount, outsideProjectScope }): CodeLanguageCapabilityReport => {
     const configuredForLanguage = providers.filter((provider) =>
       provider.configured && provider.languages.map(normalizeCodeLanguage).includes(language));
     const installOptions = outsideProjectScope ? [] : providers
@@ -318,8 +319,8 @@ function preflightLanguageReports(
       discoveredFileCount,
       eligibleFileCount,
       indexedFileCount: 0,
-      excludedFileCount: outsideProjectScope ? discoveredFileCount : 0,
-      exclusionReason: outsideProjectScope ? "provider_project_scope" : null,
+      excludedFileCount,
+      exclusionReason: excludedFileCount > 0 ? "provider_project_scope" : null,
       symbolCount: 0,
       fidelity: "file-only",
       providerIds: [],

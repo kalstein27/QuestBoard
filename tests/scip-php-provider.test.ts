@@ -4,13 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
+import { normalizePhpScipDocumentPaths } from "../src/adapters/code-intelligence/scip-provider.js";
+import { materializeCodeFileHierarchy, queryCodeGraph } from "../src/index.js";
 import type {
   ScipIndexReader,
   ScipProcessRunOptions,
   ScipProcessRunResult,
   ScipProcessRunner,
 } from "../src/adapters/code-intelligence/scip-provider.js";
-import { parseScipJsonIndex, type ScipJsonIndex } from "../src/adapters/code-intelligence/scip-normalizer.js";
+import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "../src/adapters/code-intelligence/scip-normalizer.js";
 
 class FakeRunner implements ScipProcessRunner {
   readonly calls: Array<{ executable: string; args: readonly string[]; options: ScipProcessRunOptions }> = [];
@@ -176,6 +178,16 @@ test("Composer source scope excludes views and translations without hiding nativ
     assert.equal(php?.semanticExcludedFileCount, 5,
       "Blade inside a PSR-4 root and out-of-scope translation/migration/route remain file-only");
     assert.equal(php?.semanticExclusionReason, "provider_project_scope");
+    const files = queryCodeGraph(materializeCodeFileHierarchy(graph,
+      [...samples.keys(), "src/functions.php"].map(path => ({ path }))), "scip-php", { operation: "list_files" });
+    if (files.operation !== "list_files") throw Error("wrong operation");
+    const byPath = new Map(files.files.map(file => [file.path, file]));
+    assert.equal(byPath.get("tests/FeatureTest.php")?.reason, "scip_php_document_missing");
+    assert.equal(byPath.get("tests/FeatureTest.php")?.analysisState, "included");
+    assert.equal(byPath.get("lang/en/messages.php")?.reason, "scip_php_outside_composer_scope");
+    assert.equal(byPath.get("lang/en/messages.php")?.analysisState, "excluded");
+    assert.equal(byPath.get("app/views/panel.blade.php")?.reason, "scip_php_template_excluded");
+    assert.equal(byPath.get("app/views/panel.blade.php")?.analysisState, "excluded");
     writeFileSync(join(root, "composer.json"), JSON.stringify({
       autoload: { classmap: ["app/*/src"] },
     }));
@@ -186,6 +198,50 @@ test("Composer source scope excludes views and translations without hiding nativ
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(storageRoot, { recursive: true, force: true });
+  }
+});
+
+test("P2 PHP coverage counts scoped native documents including documents without definitions", () => {
+  const graph = normalizeScipGraph({
+    projectId: "scope-php", rootPath: "/workspace/project", indexedAt: "2026-12-02T00:00:00Z",
+    providerId: "scip-php",
+    index: { documents: ["src/empty.php", "Tests/empty.php"].map(relativePath => ({
+      relativePath, language: "php", occurrences: [], symbols: [],
+    })), externalSymbols: [] },
+    phpEligibleFilePaths: ["src/empty.php", "src/missing.php", "Tests/empty.php", "Tests/missing.php"],
+    phpDiscoveredFilePaths: ["src/empty.php", "src/missing.php", "Tests/empty.php", "Tests/missing.php", "templates/main.blade.php"],
+    excludedPaths: ["Tests", "**/*.blade.php"],
+  });
+  const coverage = graph.coverage?.languages.find(entry => entry.language === "php");
+  assert.equal(coverage?.fileCount, 2);
+  assert.equal(coverage?.semanticEligibleFileCount, 2);
+  assert.equal(coverage?.semanticIndexedFileCount, 1);
+  assert.equal(coverage?.semanticExcludedFileCount, 0);
+  assert.deepEqual(coverage?.semanticFileDiagnostics, [{ path: "src/missing.php", reason: "scip_php_document_missing" }]);
+});
+
+test("SCIP PHP Windows absolute and backslash document paths restore real test call facts", () => {
+  const index = phpIndex();
+  const original = index.documents[0]!;
+  const projectRoot = "C:\\Workspace\\Demo";
+  const testPath = "Tests/FeatureTest.php";
+  for (const relativePath of ["c:\\workspace\\demo\\tests\\FeatureTest.php", "Tests\\FeatureTest.php", "C:/Workspace/Demo/Tests/FeatureTest.php"]) {
+    const input = { ...index, documents: [{ ...original, relativePath }] };
+    const normalized = normalizePhpScipDocumentPaths(input, projectRoot, [testPath]);
+    assert.equal(normalized.documents[0]?.relativePath, testPath);
+    const graph = normalizeScipGraph({ projectId: "win-php", rootPath: projectRoot,
+      indexedAt: "2026-12-02T00:00:00Z", providerId: "scip-php", index: normalized,
+      sourceTextByPath: new Map([[testPath, "<?php\nfunction caller() {\n    target();\n}\nfunction target() {}"]]),
+      phpEligibleFilePaths: [testPath], phpDiscoveredFilePaths: [testPath] });
+    assert.equal(graph.coverage?.languages[0]?.semanticIndexedFileCount, 1);
+    assert.deepEqual(graph.coverage?.languages[0]?.semanticFileDiagnostics, []);
+    assert.equal(graph.relations.filter(edge => edge.kind === "calls").length, 1);
+    assert.ok(graph.nodes.every(node => !node.location || node.location.path === testPath));
+    assert.ok(graph.relations.flatMap(edge => edge.evidence ?? []).every(evidence => evidence.location.path === testPath));
+  }
+  for (const relativePath of ["C:\\Workspace\\DemoSibling\\Test.php", "D:\\Demo\\Test.php", "..\\outside.php", "C:relative.php"]) {
+    assert.throws(() => normalizePhpScipDocumentPaths({ ...index, documents: [{ ...original, relativePath }] },
+      projectRoot, [testPath]), /not safely relative/);
   }
 });
 

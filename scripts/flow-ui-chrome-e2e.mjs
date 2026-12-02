@@ -10,6 +10,11 @@ import { QuestBoardService } from "../dist/src/application/quest-board-service.j
 import { SqliteQuestBoardRepository } from "../dist/src/storage/sqlite/sqlite-quest-board-repository.js";
 import { createQuestBoardMcpHandler } from "../dist/src/adapters/mcp/mcp-server.js";
 import { flowLayoutScene } from "../dist/src/application/flow-visual-layout.js";
+import { withMeasuredFlowGeometry } from "../dist/src/application/flow-visual-layout.js";
+import { measureFlowView } from "../dist/src/adapters/mcp/flow-capture.js";
+import { renderFlowSvg } from "../dist/src/adapters/mcp/flow-svg-render.js";
+import { renderFlowPng } from "../dist/src/adapters/mcp/flow-png-render.js";
+import { executeQuestBoardAgentTool } from "../dist/src/adapters/agent-tools.js";
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 class CDP {
@@ -150,6 +155,87 @@ try {
   assert.equal(result.richWidth,330,"Flow card width must match the MCP layout width");
   assert.equal(result.smallWidth,330,"short Flow card width must match the MCP layout width");
   const initialScene=flowLayoutScene(project.id,service.getInvestigationGraph(project.id));
+  const measured=await measureFlowView(project.id,{
+    viewportWidth:1440,viewportHeight:900,
+    baseUrl:"http://127.0.0.1:"+server.address().port,
+  });
+  assert.equal(measured.cards.length,2,"measurement must return each actual rendered card");
+  assert.equal(measured.cards.find(e=>e.entityId===rich.id)?.height,result.richHeight,
+    "DOM geometry must match the live browser rich-card height");
+  assert.equal(measured.cards.find(e=>e.entityId===compact.id)?.height,result.smallHeight,
+    "DOM geometry must match the live browser small-card height");
+  const measuredScene=withMeasuredFlowGeometry(initialScene,measured);
+  assert.equal(measuredScene.elements.find(e=>e.entityId===rich.id)?.sizeSource,"browser_dom");
+  // Compare an independently generated, browser-free SVG against live Chrome.
+  // It is a semantic diagram, not a screenshot; record discrepancies explicitly.
+  const generatedSvg=renderFlowSvg(initialScene,{width:1440,height:900});
+  const generatedRich=generatedSvg.cards.find(e=>e.entityId===rich.id);
+  const generatedSmall=generatedSvg.cards.find(e=>e.entityId===compact.id);
+  const generatedGroup=generatedSvg.groups.find(e=>e.entityId===group.id);
+  assert.ok(generatedSvg.svg.includes('<svg') && generatedSvg.svg.includes('marker-end='),
+    "generated image must contain SVG content and directed arrows");
+  assert.equal(generatedSvg.geometry.source,"svg_layout");
+  assert.equal(generatedGroup.width,measured.groups[0].width);
+  assert.equal(generatedGroup.height,measured.groups[0].height);
+  assert.equal(generatedRich.width,measured.cards.find(e=>e.entityId===rich.id).width);
+  assert.equal(generatedSmall.width,measured.cards.find(e=>e.entityId===compact.id).width);
+  const linkedItemIdJson=JSON.stringify(linkedItem.id);
+  const observedSvg=await cdp.eval(`(() => {
+    const rows=[...document.querySelectorAll('#investigation-nodes [data-investigation-item-id]')];
+    const titleLines=rows.map(row=>{const title=row.querySelector('.investigation-item-title');
+      return {id:row.dataset.investigationItemId,lines:title
+        ?Math.round(title.offsetHeight/parseFloat(getComputedStyle(title).lineHeight)):0};});
+    const index=state.investigationItemLinks.findIndex(link=>link.fromItemId===${linkedItemIdJson});
+    const paths=[...document.querySelectorAll('#investigation-edges path.investigation-flow-line')];
+    return {titleLines,path:index>=0?paths[index]?.getAttribute('d'):null};
+  })()`);
+  const parseEndpoints=(d)=>{const nums=(d||"").match(/-?\d+(?:\.\d+)?/g)?.map(Number)||[];
+    return nums.length>=4?{start:{x:nums[0],y:nums[1]},
+      end:{x:nums[nums.length-2],y:nums[nums.length-1]}}:null;};
+  const actualEnds=parseEndpoints(observedSvg.path);
+  const generatedArrow=generatedSvg.connections.find(e=>e.fromItemId===linkedItem.id);
+  assert.ok(actualEnds && generatedArrow,"browser and direct SVG must both contain the known directed arrow");
+  const error=(a,b)=>Math.round(Math.hypot(a.x-b.x,a.y-b.y)*10)/10;
+  const generatedComparison={
+    cardWidthDeltaPx:{rich:generatedRich.width-result.richWidth,small:generatedSmall.width-result.smallWidth},
+    cardHeightDeltaPx:{rich:generatedRich.height-result.richHeight,small:generatedSmall.height-result.smallHeight},
+    groupWidthDeltaPx:generatedGroup.width-measured.groups[0].width,
+    groupHeightDeltaPx:generatedGroup.height-measured.groups[0].height,
+    itemTitleLineCounts:{generated:generatedRich.itemLineCounts,actual:observedSvg.titleLines
+      .filter(e=>[linkedItem.id,...initialScene.elements.find(e=>e.entityId===rich.id).previewItems.map(i=>i.id)].includes(e.id))
+      .map(e=>e.lines)},
+    arrowStartDeviationPx:error(generatedArrow.start,actualEnds.start),
+    arrowEndDeviationPx:error(generatedArrow.end,actualEnds.end),
+    svgBytes:Buffer.byteLength(generatedSvg.svg),imageSource:generatedSvg.geometry.source,
+  };
+  console.log("FLOW_SVG_COMPARISON="+JSON.stringify(generatedComparison));
+  const pngModuleName="@resvg/resvg-js";
+  if(await import(pngModuleName).then(()=>true).catch(()=>false)){
+    const generatedPng=await renderFlowPng(initialScene,{width:1440,height:900});
+    const pngBytes=Buffer.from(generatedPng.imageBase64,"base64");
+    assert.equal(pngBytes.subarray(0,8).toString("hex"),"89504e470d0a1a0a",
+      "Direct PNG generation must return real PNG bytes without using Chrome");
+    assert.equal(pngBytes.readUInt32BE(16),1440);
+    assert.equal(pngBytes.readUInt32BE(20),900);
+    console.log("FLOW_DIRECT_PNG="+JSON.stringify({status:"PASS",bytes:pngBytes.length,
+      source:generatedPng.geometry.source}));
+  }else{
+    console.log("FLOW_DIRECT_PNG="+JSON.stringify({status:"NOT_VERIFIED",
+      reason:"SVG rasterizer dependency unavailable"}));
+  }
+  const previousPort=process.env.QUESTBOARD_PORT;
+  process.env.QUESTBOARD_PORT=String(server.address().port);
+  try {
+    const exact=await executeQuestBoardAgentTool(service,"questboard_get_flow_visual_layout",{
+      projectId:project.id,geometryMode:"browser_dom",limit:10,
+    });
+    assert.equal(exact.geometry.cardDimensions,"browser_dom");
+    assert.equal(exact.geometry.overlapAccuracy,"browser_dom");
+    assert.equal(exact.elements.find(e=>e.entityId===rich.id)?.height,result.richHeight);
+  } finally {
+    if(previousPort===undefined)delete process.env.QUESTBOARD_PORT;
+    else process.env.QUESTBOARD_PORT=previousPort;
+  }
   const richEstimate=initialScene.elements.find(e=>e.entityId===rich.id);
   const smallEstimate=initialScene.elements.find(e=>e.entityId===compact.id);
   assert.ok(richEstimate.height>=result.richHeight,

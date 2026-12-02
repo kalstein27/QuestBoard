@@ -54,6 +54,21 @@ test("bounded list_files preserves exact evidence level, scope exclusions, and u
     offset: 1, expectedSnapshotId: "snapshot-1", expectedSourceIndexedAt: "stale" }), /exact snapshot/);
 });
 
+test("list_files path matches complete root-relative segments including Windows separators", () => {
+  const paths = ["Core/A.php", "vendor/FooCore/B.php", "src/Design/C.php", "src/DesignHelper.php"];
+  const input = { ...graph, nodes: paths.map((path, i) => file("f" + i, path, "php")) };
+  for (const [path, expected] of [
+    ["Core/", ["Core/A.php"]],
+    ["src/Design", ["src/Design/C.php"]],
+    ["src\\Design\\", ["src/Design/C.php"]],
+    ["src/DesignHelper.php", ["src/DesignHelper.php"]],
+  ] as const) {
+    const result = queryCodeGraph(input, "composite", { operation: "list_files", path });
+    if (result.operation !== "list_files") throw Error("wrong operation");
+    assert.deepEqual(result.files.map(entry => entry.path), expected);
+  }
+});
+
 test("scope excluded path cannot be assigned when native paths do not reconcile", () => {
   const altered = structuredClone(graph);
   altered.coverage!.languages = [{ ...altered.coverage!.languages[0]!, semanticIndexedFileCount: 2,

@@ -15,6 +15,7 @@ import {
   BundledScipIndexReader,
   WorkerScipGraphLoader,
   indexDirectory,
+  normalizePhpScipDocumentPaths,
   readIndexedSourceText,
   scipArtifactSha256,
   type ScipGraphLoader,
@@ -182,7 +183,8 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
           eligiblePhpPaths, discoveredPhpPaths,
         });
       }
-      const index = await this.#indexReader.read(indexPath);
+      const index = normalizePhpScipDocumentPaths(
+        await this.#indexReader.read(indexPath), request.rootPath, discoveredPhpPaths);
       return normalizeScipGraph({
         projectId: request.projectId,
         rootPath: request.rootPath,
@@ -193,6 +195,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         indexArtifactSha256,
         phpEligibleFilePaths: eligiblePhpPaths,
         phpDiscoveredFilePaths: discoveredPhpPaths,
+        ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
       });
     } catch (error) {
       throw new CodeMapSemanticIndexFailureError(this.providerId, error);

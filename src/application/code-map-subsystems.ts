@@ -155,6 +155,8 @@ export interface CodeSourceSubsystemDerivation {
 export interface CodeSourceSubsystemDerivationOptions {
   /** Internal discovery mode: preserve deterministic derivation but skip only top-level 12/24 slicing. */
   unbounded?: boolean;
+  /** Explicit directory depth, overriding language defaults for this derivation. */
+  directoryDepth?: number;
 }
 
 const MAX_SUBSYSTEMS = 12;
@@ -229,11 +231,11 @@ function normalizeSourcePath(path: string): string | undefined {
   return parts.join("/");
 }
 
-function sourceSubsystemDescriptor(path: string, language?: string): SubsystemDescriptor | undefined {
+export function sourceSubsystemDescriptor(path: string, language?: string, directoryDepth?: number): SubsystemDescriptor | undefined {
   // PHP's common Core/DAO/Handler hierarchies need one extra level by default.
   // Retain the previous depth for other languages unless explicitly configured.
   const defaultDepth = language?.toLowerCase() === "php" ? 2 : 1;
-  const configuredDepth = Number(process.env.QUESTBOARD_CODE_MAP_SUBSYSTEM_DEPTH ?? defaultDepth);
+  const configuredDepth = directoryDepth ?? Number(process.env.QUESTBOARD_CODE_MAP_SUBSYSTEM_DEPTH ?? defaultDepth);
   const depth = Number.isInteger(configuredDepth) && configuredDepth >= 1 && configuredDepth <= 4
     ? configuredDepth : defaultDepth;
   const normalized = normalizeSourcePath(path);
@@ -515,6 +517,10 @@ export function deriveCodeSourceSubsystems(
   graph: CodeGraphSnapshot,
   options?: CodeSourceSubsystemDerivationOptions,
 ): CodeSourceSubsystemDerivation {
+  if (options?.directoryDepth !== undefined && (!Number.isInteger(options.directoryDepth)
+    || options.directoryDepth < 1 || options.directoryDepth > 4)) {
+    throw new TypeError("directoryDepth must be an integer between 1 and 4");
+  }
   const nodesById = new Map(graph.nodes.map((node) => [node.id, node] as const));
   const subsystemByNodeId = new Map<string, string>();
   const subsystems = new Map<string, MutableSubsystem>();
@@ -522,7 +528,7 @@ export function deriveCodeSourceSubsystems(
 
   for (const node of graph.nodes) {
     if (!isProjectArchitectureCandidate(node)) continue;
-    const descriptor = sourceSubsystemDescriptor(node.location!.path, node.language);
+    const descriptor = sourceSubsystemDescriptor(node.location!.path, node.language, options?.directoryDepth);
     if (!descriptor) continue;
     const existing = subsystems.get(descriptor.pathPrefix) ?? {
       descriptor,

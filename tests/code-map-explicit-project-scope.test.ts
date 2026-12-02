@@ -84,6 +84,14 @@ test("explicit project scope skips only fully out-of-scope providers and retains
     const failed = await composite.indexProject(request);
     assert.equal(phpCalls, 1);
     assert.equal(registry.report(failed).health, "degraded");
+    const scoped = await composite.indexProject({ ...request, excludedPaths: ["**/*.php"] });
+    assert.equal(phpCalls, 1, "completely excluded PHP does not start its provider");
+    assert.ok(!scoped.nodes.some(node => node.location?.path.endsWith(".php")));
+    assert.equal(scoped.coverage?.providers.some(provider => provider.providerId === "php"), false);
+    assert.equal(scoped.coverage?.languages.some(language => language.language === "php"), false);
+    const scopedPreflight = await inspectCodeMapPreflight(root, inventory, ["**/*.php"]);
+    assert.equal(scopedPreflight.languages.find(language => language.language === "php")?.excludedFileCount, 2);
+    assert.equal(registry.report(undefined, root, scopedPreflight).providers[1]?.requirement, "not_needed");
     rmSync(join(root, "fixtures-other/main.php"));
     writeFileSync(scopePath, JSON.stringify({ excludePrefixes: ["fixtures", "../src"] }));
     assert.deepEqual(projectCodeMapExclusionPrefixes(root), []);

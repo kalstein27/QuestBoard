@@ -28,6 +28,7 @@ import type {
   CreateInvestigationLinkedTaskInput,
   CreateInvestigationNodeInput,
   CreateProjectInput,
+  UpdateProjectInput,
   CreateRelationInput,
   CreateTaskInput,
   QuestBoardService,
@@ -53,8 +54,10 @@ import {
   type CodeMapProviderCapabilityReport,
 } from "../application/code-map-provider-registry.js";
 import { recommendCodeMapNextAction } from "../application/code-map-next-action.js";
-import { flowLayoutScene, planFlowArrangement, type FlowLayoutChange } from "../application/flow-visual-layout.js";
-import { captureFlowView } from "./mcp/flow-capture.js";
+import { flowLayoutScene, planFlowArrangement, withMeasuredFlowGeometry, type FlowLayoutChange, type FlowLayoutScene } from "../application/flow-visual-layout.js";
+import { captureFlowView, measureFlowView } from "./mcp/flow-capture.js";
+import { renderFlowPng } from "./mcp/flow-png-render.js";
+import { renderFlowSvg } from "./mcp/flow-svg-render.js";
 import { AGENT_FOCUS_SURFACES, AGENT_NAVIGATION_INTENTS, type AgentFocusService } from "../application/agent-focus.js";
 import {
   CODE_MAP_HIERARCHY_DIRECTIONS,
@@ -253,8 +256,31 @@ export const QUESTBOARD_AGENT_TOOLS = [
     },
   },
   {
+    name: "questboard_update_project",
+    description: "Update selected Project metadata fields, using the same transaction as HTTP PATCH. Omitted fields are preserved. An empty rootPath clears it; changing rootPath requires a fresh Code Map index before using it. No source changes or implicit refresh.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        name: { type: "string", minLength: 1 },
+        description: { type: "string" },
+        rootPath: { type: "string" },
+        status: { type: "string", enum: ["active", "archived"] },
+        codeMapExcludedPaths: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 259 } },
+        requestId: { type: "string", minLength: 8, maxLength: 128 },
+        actor: actorSchema,
+      },
+      required: ["projectId", "actor"],
+    },
+  },
+  {
+    name: "questboard_get_code_map_runtime_settings",
+    description: "Read bounded Code Map runtime settings and daemon environment configuration indicators. No arbitrary environment lookup, secret values, filesystem paths, or index refresh. Client-side MCP timeout is configured separately.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
     name: "questboard_set_code_map_excluded_paths",
-    description: "Replace a project's Code Map excluded directory/file prefixes. Saved for future indexes; does not reindex or change source/Git.",
+    description: "Replace (default), add or remove project Code Map excluded directory/file prefixes and globs. Add/remove is atomic; remove matches exact normalized rules. Saved for future indexes; does not reindex or change source/Git.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -262,6 +288,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
         projectId: { type: "string", minLength: 1 },
         excludedPaths: { type: "array", maxItems: 64, uniqueItems: true,
           items: { type: "string", minLength: 1, maxLength: 259 } },
+        mode: { type: "string", enum: ["replace", "add", "remove"] },
         requestId: { type: "string", minLength: 8, maxLength: 128 },
         actor: actorSchema,
       },
@@ -596,12 +623,13 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_get_flow_visual_layout",
-    description: "Read the Flow canvas as a paginated, browser-free spatial scene: persisted group geometry, complete group goal text (goal), selectable collision-avoiding canvasHeader metadata, card positions and estimated sizes, item previews, directed connections, overlaps and layout digest. The full goal is read from the selected group's details, not displayed inline over cards. Page both elements and connections until nextOffset is null. Never treat estimated card dimensions or the auto-placed browser header as exact DOM measurements.",
+    description: "Read paginated Flow spatial geometry, connections, groups and collisions. Default geometryMode=estimated is fast and browser-free: card heights are estimates, and possible height-only group escapes are not asserted. Set geometryMode=browser_dom for precise live card/group dimensions and boundary checks without downloading a screenshot (requires local Chrome and daemon; slower). Page elements and connections until nextOffset is null.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
         viewportWidth: { type: "integer", minimum: 320, maximum: 3840 },
+        geometryMode: { type: "string", enum: ["estimated", "browser_dom"] },
         limit: { type: "integer", minimum: 1, maximum: 80 },
         offset: { type: "integer", minimum: 0 },
         connectionLimit: { type: "integer", minimum: 1, maximum: 100 },
@@ -624,8 +652,22 @@ export const QUESTBOARD_AGENT_TOOLS = [
     },
   },
   {
+    name: "questboard_generate_flow_image",
+    description: "Generate a browser-free Flow diagram from persisted scene data. Default format=png returns image/png; format=svg returns image/svg+xml without rasterization dependencies. Both return card/group geometry. SVG image-display support varies by MCP client; use PNG as a compatibility fallback. These estimates are not exact browser DOM measurements.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        format: { type: "string", enum: ["png", "svg"] },
+        width: { type: "integer", minimum: 320, maximum: 8192 },
+        height: { type: "integer", minimum: 320, maximum: 8192 },
+      },
+      required: ["projectId"],
+    },
+  },
+  {
     name: "questboard_arrange_flow_visual_layout",
-    description: "Preview a deterministic browser-free Flow arrangement without modifying data. grid balances cards into columns; flow places linked source-to-target nodes left-to-right. Group-scoped planning leaves unrelated content fixed. Pass returned changes and layoutDigest to questboard_apply_flow_visual_layout to persist the layout.",
+    description: "Preview a deterministic browser-free Flow arrangement without modifying data. Changes are paginated, up to 100 per response; use changeOffset/changeLimit to inspect large projects. For a whole-project plan of any size, call questboard_apply_project_flow_arrangement with the same mode/options and expectedLayoutDigest, avoiding large coordinate payloads. Explicit change batches remain limited to 100.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -634,6 +676,8 @@ export const QUESTBOARD_AGENT_TOOLS = [
         groupId: { type: "string", minLength: 1 },
         columns: { type: "integer", minimum: 1, maximum: 8 },
         resizeGroup: { type: "boolean" },
+        changeLimit: { type: "integer", minimum: 1, maximum: 100 },
+        changeOffset: { type: "integer", minimum: 0 },
       },
       required: ["projectId", "mode"],
     },
@@ -666,6 +710,23 @@ export const QUESTBOARD_AGENT_TOOLS = [
         requestId: { type: "string", minLength: 8, maxLength: 128 },
       },
       required: ["projectId", "changes", "actor"],
+    },
+  },
+  {
+    name: "questboard_apply_project_flow_arrangement",
+    description: "Atomically calculate and apply an entire project's grid/flow arrangement inside the QuestBoard service, including more than 100 elements. Pass expectedLayoutDigest from the preview to reject stale scenes. No coordinate-array upload, no partial chunk writes; never changes semantic relations. Returns counts and warnings. For group-only or manual coordinates use the bounded explicit layout API.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        mode: { type: "string", enum: ["grid", "flow"] },
+        columns: { type: "integer", minimum: 1, maximum: 8 },
+        resizeGroup: { type: "boolean" },
+        expectedLayoutDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        actor: actorSchema,
+        requestId: { type: "string", minLength: 8, maxLength: 128 },
+      },
+      required: ["projectId", "mode", "actor"],
     },
   },
   {
@@ -984,9 +1045,11 @@ export const QUESTBOARD_AGENT_TOOLS = [
         includeExternalDependencies: { type: "boolean", description: "Neighborhood only: include broad depends_on edges to external SCIP symbols. Default false; explicit relationKinds including depends_on also includes them." },
         semantic: { type: "string", enum: [...CODE_MAP_RELATION_SEMANTICS] },
         receiverClass: { type: "string", minLength: 1, description: "A1: semantic callers only. Filter evidence by the AST-proven invocation receiver, including inherited static calls. Full PHP class name preferred." },
-        compact: { type: "boolean", description: "B1: call_trace only. Return compactNodes/compactRelations in place of verbose raw graph entries; relation evidence is sampled with evidenceCount." },
-        offset: { type: "integer", minimum: 0, maximum: 20000, description: "B1: call_trace continuation offset. Nonzero offsets require both exact snapshot pins." },
-        expectedSourceIndexedAt: { type: "string", minLength: 1, description: "B1: call_trace source indexedAt returned by the first page." },
+        compact: { type: "boolean", description: "relations, neighborhood and call_trace: return compactNodes/compactRelations instead of verbose raw facts; up to 8 evidence locations per edge with evidenceCount." },
+        includeImplementations: { type: "boolean", description: "call_trace only: return separate dispatchNavigation candidates based on explicit method-level implements/overrides. Outgoing explores implementations; incoming explores declarations and their original caller edges. Does not assert or traverse synthetic calls." },
+        offset: { type: "integer", minimum: 0, maximum: 9007199254740991, description: "list_files, relations or call_trace continuation offset (call_trace maximum 20000). Nonzero offsets require snapshot pins; relations also requires expectedRelationSetId." },
+        expectedSourceIndexedAt: { type: "string", minLength: 1, description: "Source indexedAt returned by the first page." },
+        expectedRelationSetId: { type: "string", minLength: 1, description: "relations continuation: relationSetId from the first page. Pins the ordered result including manual edges and filters." },
         nodeIds: { type: "array", minItems: 1, maxItems: CODE_MAP_QUERY_MAX_SEEDS, uniqueItems: true, items: { type: "string", minLength: 1 } },
         depth: { type: "integer", minimum: 1, maximum: CODE_MAP_QUERY_MAX_DEPTH },
         limit: { type: "integer", minimum: 1, maximum: CODE_MAP_QUERY_MAX_LIMIT },
@@ -1037,6 +1100,8 @@ export const QUESTBOARD_AGENT_TOOLS = [
         toPathPrefix: { type: "string" },
         relationKinds: { type: "array", uniqueItems: true, items: { type: "string", enum: [...CODE_SOURCE_SUBSYSTEM_RELATION_KINDS] } },
         includeNotableNodes: { type: "boolean", description: "B2: list_subsystems only. Set false to omit verbose notableNodes and request up to 24 compact groups; full-detail pages preserve the prior 12-group limit." },
+        directoryDepth: { type: "integer", minimum: 1, maximum: 4, description: "Override directory grouping depth for this read; repeat it on subsequent pages and Source Structure selection." },
+        expectedQueryId: { type: "string", minLength: 1, description: "Required for nonzero offset: queryId from the first page; repeat the original grouping depth and filters." },
         offset: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1, maximum: 24 },
         expectedSourceIndexedAt: { type: "string", minLength: 1 },
@@ -1308,6 +1373,8 @@ export const QUESTBOARD_AGENT_TOOLS = [
         offset: { type: "integer", minimum: 0, maximum: 1000000 },
         limit: { type: "integer", minimum: 1, maximum: 12 },
         pathPrefix: { type: "string", maxLength: 256 },
+        directoryDepth: { type: "integer", minimum: 1, maximum: 4 },
+        expectedQueryId: { type: "string", minLength: 1, maxLength: 128 },
         expectedSnapshotId: { type: "string", minLength: 1, maxLength: 256 },
         expectedSourceIndexedAt: { type: "string", minLength: 1, maxLength: 128 },
       },
@@ -1325,6 +1392,8 @@ export const QUESTBOARD_AGENT_TOOLS = [
         offset: { type: "integer", minimum: 0, maximum: 1000000 },
         limit: { type: "integer", minimum: 1, maximum: 12 },
         pathPrefix: { type: "string", maxLength: 256 },
+        directoryDepth: { type: "integer", minimum: 1, maximum: 4 },
+        expectedQueryId: { type: "string", minLength: 1, maxLength: 128 },
         selectedSubsystemIds: { type: "array", minItems: 1, maxItems: 12,
           uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 512 } },
         selectedRawAnchorIds: { type: "array", maxItems: 12,
@@ -1349,6 +1418,8 @@ export const QUESTBOARD_AGENT_TOOLS = [
         offset: { type: "integer", minimum: 0, maximum: 1000000 },
         limit: { type: "integer", minimum: 1, maximum: 12 },
         pathPrefix: { type: "string", maxLength: 256 },
+        directoryDepth: { type: "integer", minimum: 1, maximum: 4 },
+        expectedQueryId: { type: "string", minLength: 1, maxLength: 128 },
         selectedSubsystemIds: { type: "array", minItems: 1, maxItems: 12,
           uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 512 } },
         selectedRawAnchorIds: { type: "array", maxItems: 12,
@@ -1452,11 +1523,28 @@ export function executeQuestBoardAgentTool(
       };
       return { project: service.createProject(inputValue, requireActor(args), mutationOptions(args)) };
     }
+    case "questboard_update_project": {
+      const patch: UpdateProjectInput = {
+        ...optionalStringProperty(args, "name"),
+        ...optionalStringProperty(args, "description"),
+        ...optionalStringProperty(args, "rootPath"),
+        ...optionalEnumProperty(args, "status", ["active", "archived"] as const),
+        ...optionalStringArrayProperty(args, "codeMapExcludedPaths"),
+      };
+      if (!Object.keys(patch).length) throw new TypeError("At least one project field is required");
+      return { project: service.updateProject(requireString(args, "projectId"), patch, requireActor(args), mutationOptions(args)) };
+    }
+    case "questboard_get_code_map_runtime_settings": {
+      return { runtimeSettings: codeMapRuntimeSettings(context.codeMapService) };
+    }
     case "questboard_set_code_map_excluded_paths": {
       const excludedPaths = args.excludedPaths;
       if (!Array.isArray(excludedPaths) || !excludedPaths.every(value => typeof value === "string")) {
         throw new TypeError("excludedPaths must be an array of strings");
       }
+      const mode = optionalEnum(args, "mode", ["replace", "add", "remove"] as const) ?? "replace";
+      if (mode !== "replace") return { project: service.editCodeMapExcludedPaths(requireString(args, "projectId"),
+        mode, excludedPaths as string[], requireActor(args), mutationOptions(args)) };
       return { project: service.updateProject(requireString(args, "projectId"),
         { codeMapExcludedPaths: excludedPaths as string[] }, requireActor(args), mutationOptions(args)) };
     }
@@ -1623,15 +1711,28 @@ export function executeQuestBoardAgentTool(
       const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId), viewportWidth);
       const elementArgs = { limit: args.limit ?? 30, offset: args.offset ?? 0 };
       const connectionArgs = { limit: args.connectionLimit ?? 60, offset: args.connectionOffset ?? 0 };
-      const elements = agentListPage("elements", scene.elements, elementArgs);
-      const connections = agentListPage("connections", scene.connections, connectionArgs);
-      return {
-        projectId, layoutDigest: scene.digest, graphMode: scene.graphMode,
-        geometry: { unit: "unscaled_canvas_css_px", cardDimensions: "estimated",
-          groupDimensions: "persisted", viewportWidthAssumption: viewportWidth },
-        bounds: scene.bounds, overlapCount: scene.overlaps.length, overlaps: scene.overlaps.slice(0, 30),
-        ...elements, connectionPage: connections.page, connections: connections.connections,
+      const toPage = (layout: FlowLayoutScene, measured: boolean) => {
+        const elements = agentListPage("elements", layout.elements, elementArgs);
+        const connections = agentListPage("connections", layout.connections, connectionArgs);
+        return {
+          projectId, layoutDigest: layout.digest, graphMode: layout.graphMode,
+          geometry: { unit: "unscaled_canvas_css_px",
+            cardDimensions: measured ? "browser_dom" : "estimated",
+            groupDimensions: measured ? "browser_dom" : "persisted",
+            overlapAccuracy: measured ? "browser_dom" : "conservative_estimate",
+            viewportWidthAssumption: viewportWidth },
+          bounds: layout.bounds, overlapCount: layout.overlaps.length, overlaps: layout.overlaps.slice(0, 30),
+          ...elements, connectionPage: connections.page, connections: connections.connections,
+        };
       };
+      if (args.geometryMode === undefined || args.geometryMode === "estimated") return toPage(scene, false);
+      if (args.geometryMode !== "browser_dom") throw new TypeError("Unknown Flow geometry mode");
+      // Verify the canonical scene did not change while Chrome was rendering.
+      return measureFlowView(projectId, { viewportWidth }).then(dom => {
+        const current = flowLayoutScene(projectId, service.getInvestigationGraph(projectId), viewportWidth);
+        if (current.digest !== scene.digest) throw new TypeError("Flow changed during DOM measurement; reload the layout");
+        return toPage(withMeasuredFlowGeometry(current, dom), true);
+      });
     }
     case "questboard_capture_flow_view": {
       const projectId = requireString(args, "projectId");
@@ -1640,6 +1741,32 @@ export function executeQuestBoardAgentTool(
         ...(args.viewportWidth === undefined ? {} : { viewportWidth: requirePositiveInteger(args, "viewportWidth") }),
         ...(args.viewportHeight === undefined ? {} : { viewportHeight: requirePositiveInteger(args, "viewportHeight") }),
       });
+    }
+    case "questboard_generate_flow_image": {
+      const projectId = requireString(args, "projectId");
+      service.getProject(projectId);
+      const width = args.width === undefined ? undefined : requirePositiveInteger(args, "width");
+      const height = args.height === undefined ? undefined : requirePositiveInteger(args, "height");
+      if (width !== undefined && (width < 320 || width > 8192)) {
+        throw new TypeError("width must be 320..8192");
+      }
+      if (height !== undefined && (height < 320 || height > 8192)) {
+        throw new TypeError("height must be 320..8192");
+      }
+      const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId));
+      const viewport = {
+        ...(width === undefined ? {} : { width }),
+        ...(height === undefined ? {} : { height }),
+      };
+      if (args.format === "svg") {
+        const { svg, ...metadata } = renderFlowSvg(scene, viewport);
+        if (Buffer.byteLength(svg, "utf8") > 1024 * 1024) {
+          throw new TypeError("Generated Flow SVG exceeds the 1 MiB MCP image budget");
+        }
+        return { ...metadata, imageBase64: Buffer.from(svg, "utf8").toString("base64") };
+      }
+      if (args.format !== undefined && args.format !== "png") throw new TypeError("Unknown Flow image format");
+      return renderFlowPng(scene, viewport);
     }
     case "questboard_arrange_flow_visual_layout": {
       const projectId = requireString(args, "projectId");
@@ -1652,7 +1779,19 @@ export function executeQuestBoardAgentTool(
         ...optionalBooleanProperty(args, "resizeGroup"),
       };
       const plan = planFlowArrangement(scene, options);
-      return { preview: true, mode, layoutDigest: scene.digest, ...plan };
+      const changeLimit = args.changeLimit === undefined ? 100 : requirePositiveInteger(args, "changeLimit");
+      const changeOffset = args.changeOffset === undefined ? 0 : requireFiniteNumber(args, "changeOffset");
+      if (!Number.isInteger(changeOffset) || changeOffset < 0) {
+        throw new TypeError("changeOffset must be a non-negative integer");
+      }
+      if (changeLimit > 100) throw new TypeError("changeLimit must be at most 100");
+      const nextOffset = changeOffset + changeLimit < plan.changes.length ? changeOffset + changeLimit : null;
+      return {
+        preview: true, mode, layoutDigest: scene.digest, warnings: plan.warnings,
+        changeCount: plan.changes.length,
+        changePage: { offset: changeOffset, limit: changeLimit, total: plan.changes.length, nextOffset },
+        changes: plan.changes.slice(changeOffset, changeOffset + changeLimit),
+      };
     }
     case "questboard_apply_flow_visual_layout": {
       const projectId = requireString(args, "projectId");
@@ -1672,6 +1811,14 @@ export function executeQuestBoardAgentTool(
       });
       return service.applyFlowLayout(projectId, changes, requireActor(args),
         mutationOptions(args), optionalString(args, "expectedLayoutDigest"));
+    }
+    case "questboard_apply_project_flow_arrangement": {
+      const projectId = requireString(args, "projectId");
+      const mode = requireEnum(args, "mode", ["grid", "flow"] as const);
+      return service.arrangeProjectFlowLayout(projectId, {
+        mode, ...optionalPositiveIntegerProperty(args, "columns"),
+        ...optionalBooleanProperty(args, "resizeGroup"),
+      }, requireActor(args), mutationOptions(args), optionalString(args, "expectedLayoutDigest"));
     }
     case "questboard_create_flow_work_group": {
       const inputValue = {
@@ -1885,6 +2032,24 @@ export function executeQuestBoardAgentTool(
       const projectId = requireString(args, "projectId");
       const project = service.getProject(projectId);
       const codeMap = requireCodeMapService(context);
+      // Reuse the existing bounded status read, which evaluates coverage and
+      // freshness inside the pinned reader instead of hydrating the daemon.
+      if (codeMap.isolatedReadsEnabled && project.rootPath) {
+        return codeMap.snapshotReadSummary(projectId, context.readAbortSignal).then(async summary => {
+          const capabilities = summary.indexed ? summary.providerCapabilities
+            : await codeMap.unindexedProviderCapabilities(projectId, project.rootPath, project.codeMapExcludedPaths);
+          const refresh = codeMap.refreshJob(projectId);
+          return { capabilities: capabilities ? {
+            ...capabilities,
+            recommendedNextAction: recommendCodeMapNextAction({
+              projectId, surface: "capabilities", enabled: true,
+              rootPathConfigured: true, indexed: summary.indexed,
+              ...(summary.snapshotState ?? {}), providerCapabilities: capabilities,
+              ...(refresh ? { refresh } : {}),
+            }),
+          } : capabilities };
+        });
+      }
       return codeMap
         .providerCapabilitiesWithPreflight(projectId, project.rootPath)
         .then((capabilities) => ({
@@ -2278,6 +2443,7 @@ async function codeMapAgentStatus(
     available: Boolean(codeMap),
     rootPathConfigured: Boolean(project.rootPath),
     indexed: summary.indexed,
+    excludedPaths: project.codeMapExcludedPaths ?? [],
     ...(codeMap ? { provider: codeMap.providerId, capabilities: codeMap.capabilities } : {}),
     ...(summary.indexed
       ? {
@@ -2285,6 +2451,14 @@ async function codeMapAgentStatus(
           nodeCount: summary.nodeCount,
           relationCount: summary.relationCount,
           projectionQuality: summary.projectionQuality,
+          projectionKind: "legacy_six_role",
+          sourceStructure: {
+            overviewTool: "questboard_get_code_map_subsystems",
+            queryTool: "questboard_query_code_map_subsystems",
+            flowCandidatesTool: "questboard_list_source_structure_candidates",
+            directoryDepthRange: [1, 4],
+            note: "Legacy projection quality does not measure source-subsystem coverage. Use evidence-backed Source Structure for general projects.",
+          },
         }
       : {}),
     ...(snapshotState ?? {}),
@@ -2387,6 +2561,46 @@ const CODE_MAP_QUERY_INPUT_DIRECTIONS = [
   "children",
 ] as const;
 
+/** Deliberately report configuration indicators rather than raw paths or arbitrary env values. */
+function codeMapRuntimeSettings(codeMap: CodeMapService | undefined) {
+  const numeric = (key: string, min: number, max: number, defaultValue: number) => {
+    const raw = process.env[key]?.trim();
+    if (!raw) return { state: "unset", defaultValue };
+    const value = Number(raw);
+    return /^\d+$/.test(raw) && Number.isSafeInteger(value) && value >= min && value <= max
+      ? { state: "configured", value, defaultValue } : { state: "invalid", defaultValue };
+  };
+  const presenceKeys = [
+    "QUESTBOARD_CODE_MAP_PROVIDER", "QUESTBOARD_CODE_MAP_PROVIDERS",
+    "QUESTBOARD_CODE_MAP_STORAGE_ROOT", "QUESTBOARD_CODE_MAP_EXCLUDE_PREFIXES",
+    "QUESTBOARD_SCIP_PHP_EXECUTABLE", "QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE",
+    "QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE",
+  ];
+  return {
+    scope: "serving_runtime",
+    enabled: Boolean(codeMap),
+    providerId: codeMap?.providerId ?? null,
+    capabilities: codeMap?.capabilities ?? null,
+    isolatedReadEnabled: codeMap?.isolatedReadsEnabled ?? false,
+    isolatedRefreshEnabled: codeMap?.isolatedRefreshEnabled ?? false,
+    // These are current process environment indicators, not a claim about
+    // startup-captured settings or options supplied by another process.
+    environment: {
+      presence: Object.fromEntries(presenceKeys.map(key => [key, Boolean(process.env[key]?.trim())])),
+      numeric: {
+        QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB: numeric("QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB", 16, 2048, 128),
+        QUESTBOARD_CODE_MAP_ISOLATED_HEAP_MIB: numeric("QUESTBOARD_CODE_MAP_ISOLATED_HEAP_MIB", 64, 4096, 512),
+        QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB: numeric("QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB", 64, 4096, 512),
+        QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB: numeric("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB", 64, 4096, 512),
+        QUESTBOARD_CODE_MAP_ISOLATED_READ_IDLE_MS: numeric("QUESTBOARD_CODE_MAP_ISOLATED_READ_IDLE_MS", 0, 2147483647, 600000),
+        QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: numeric("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS", 100, 900000, 240000),
+      },
+      note: "Environment indicators are not effective startup overrides. Specific worker heap settings override the shared heap setting.",
+    },
+    clientTimeout: { setting: "QUESTBOARD_DAEMON_REQUEST_TIMEOUT_MS", scope: "MCP proxy/client process", defaultMs: 5000, minMs: 1000, maxMs: 120000 },
+  };
+}
+
 function codeMapQueryInput(args: Record<string, unknown>): CodeMapQueryInput {
   const kinds = optionalEnumArray(args, "kinds", CODE_NODE_KINDS);
   const relationKinds = optionalEnumArray(args, "relationKinds", CODE_RELATION_KINDS);
@@ -2406,8 +2620,10 @@ function codeMapQueryInput(args: Record<string, unknown>): CodeMapQueryInput {
     ...optionalEnumProperty(args, "semantic", CODE_MAP_RELATION_SEMANTICS),
     ...optionalStringProperty(args, "receiverClass"),
     ...optionalBooleanProperty(args, "compact"),
+    ...optionalBooleanProperty(args, "includeImplementations"),
     ...optionalFiniteNumberProperty(args, "offset"),
     ...optionalStringProperty(args, "expectedSourceIndexedAt"),
+    ...optionalStringProperty(args, "expectedRelationSetId"),
     ...(nodeIds ? { nodeIds } : {}),
     ...optionalPositiveIntegerProperty(args, "depth"),
     ...optionalPositiveIntegerProperty(args, "limit"),
@@ -2432,6 +2648,8 @@ function codeMapSubsystemQueryInput(args: Record<string, unknown>): CodeSourceSu
   );
   return {
     ...optionalBooleanProperty(args, "includeNotableNodes"),
+    ...optionalPositiveIntegerProperty(args, "directoryDepth"),
+    ...optionalStringProperty(args, "expectedQueryId"),
     operation: requireEnum(args, "operation", CODE_SOURCE_SUBSYSTEM_QUERY_OPERATIONS),
     ...optionalStringProperty(args, "pathPrefix"),
     ...optionalStringProperty(args, "fromPathPrefix"),

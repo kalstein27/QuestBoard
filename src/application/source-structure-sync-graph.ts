@@ -7,7 +7,7 @@ import {
   type CodeSourceSubsystemQueryResult,
   type CodeSourceSubsystemReadRelation,
 } from "./code-map-subsystem-read.js";
-import type { CodeSourceSubsystemRelationKind } from "./code-map-subsystems.js";
+import { sourceSubsystemDescriptor, type CodeSourceSubsystemRelationKind } from "./code-map-subsystems.js";
 
 /**
  * S2 is a pure, opt-in projection. No repository, Flow, SQLite, adapter or
@@ -98,7 +98,7 @@ export interface SourceStructureSyncGraph {
   evidenceFingerprint: string;
   selection: {
     subsystemPage: {
-      offset: number; limit: number; candidateCount: number;
+      offset: number; limit: number; candidateCount: number; directoryDepth?: number;
       returnedCount: number; hasMore: boolean; truncated: boolean;
     };
     selectedSubsystemIds: readonly string[];
@@ -145,12 +145,11 @@ function eligible(node: CodeNode | undefined): node is CodeNode {
   return Boolean(node && ELIGIBLE_KINDS.has(node.kind) && sourcePath(node.location?.path)
     && !node.canonicalIdentity.includes(":local ") && node.id.startsWith("code:node:"));
 }
-function containedBy(node: CodeNode, group: { pathPrefix: string; classification: string }): boolean {
+function containedBy(node: CodeNode, group: { pathPrefix: string; classification: string }, directoryDepth?: number): boolean {
   const path = sourcePath(node.location?.path);
   if (!path) return false;
-  return group.classification === "root_source_file"
-    ? path === group.pathPrefix
-    : path.startsWith(group.pathPrefix + "/");
+  const descriptor = sourceSubsystemDescriptor(path, node.language, directoryDepth);
+  return descriptor?.classification === group.classification && descriptor.pathPrefix === group.pathPrefix;
 }
 function error(code: string, message: string): never {
   throw new SourceStructureSelectionError(code, message);
@@ -232,7 +231,8 @@ export function deriveSourceStructureSyncGraph(
     error("selection_node_cap", "A selection may contain at most 12 total nodes");
 
   const compatibility = projectCodeArchitecture(graph); // read-only compatibility; no contract writes
-  const full = createCodeSourceSubsystemRead(graph, compatibility, undefined, { unbounded: true });
+  const full = createCodeSourceSubsystemRead(graph, compatibility, undefined,
+    { unbounded: true, ...(page.directoryDepth !== undefined ? { directoryDepth: page.directoryDepth } : {}) });
   const pathFilter = input.pathPrefixFilter?.trim();
   const filteredGroups = pathFilter
     ? full.nodes.filter((group) => group.pathPrefix.startsWith(pathFilter))
@@ -253,7 +253,7 @@ export function deriveSourceStructureSyncGraph(
   const selectedGroups = groupIds.map((groupId) => allGroups.get(groupId)!);
   const rawNodeById = new Map(graph.nodes.map((node) => [node.id, node]));
   const selectedGroupForRaw = (node: CodeNode) =>
-    selectedGroups.find((group) => containedBy(node, group));
+    selectedGroups.find((group) => containedBy(node, group, page.directoryDepth));
   const parents = new Map<string, string[]>();
   for (const relation of graph.relations) {
     if (relation.kind !== "contains") continue;
@@ -349,6 +349,7 @@ export function deriveSourceStructureSyncGraph(
   const selectionFingerprint = digest([
     SOURCE_STRUCTURE_SYNC_SCHEMA_VERSION, graph.projectId, currentSnapshotId, graph.indexedAt,
     groupIds, rawIds, selected.map((relation) => relation.sourceId).sort(), evidenceFingerprint,
+    ...(page.directoryDepth !== undefined ? [page.directoryDepth] : []),
   ]);
   const localNodes = new Set(graph.nodes.filter(eligible).map((node) => node.id));
   const rawLocalCallCount = graph.relations.filter((r) =>
@@ -364,6 +365,7 @@ export function deriveSourceStructureSyncGraph(
     selection: {
       subsystemPage: {
         offset: page.offset, limit: page.limit, candidateCount: page.candidateCount,
+        ...(page.directoryDepth !== undefined ? { directoryDepth: page.directoryDepth } : {}),
         returnedCount: page.returnedCount, hasMore: page.hasMore, truncated: page.truncated,
       },
       selectedSubsystemIds: groupIds, selectedRawAnchorIds: rawIds,

@@ -113,6 +113,23 @@ function providerRegistry(availableProviderIds: readonly string[] = []): CodeMap
   }));
 }
 
+test("P2 saved exclusion rules apply to both preflight and provider discovery", async () => {
+  const inventory = new FakeInventory([
+    { path: "src/main.ts" }, { path: "src/generated.ts" }, { path: "Tests/Feature.php" },
+  ]);
+  const provider = new NeverIndexProvider();
+  const service = new CodeMapService(provider, inventory, providerRegistry(), undefined, {
+    ...persistence("/workspace/project"), excludedPathsForProject: () => ["Tests", "src/generated.ts"],
+  });
+  const preflight = await service.preflight("project-1");
+  assert.equal(preflight.languages.find(entry => entry.language === "php")?.outsideProjectScope, true);
+  assert.equal(preflight.languages.find(entry => entry.language === "typescript")?.excludedFileCount, 1);
+  const capabilities = await service.unindexedProviderCapabilities("project-1");
+  assert.equal(capabilities?.providers.find(entry => entry.providerId === "scip-php")?.requirement, "not_needed");
+  assert.equal(capabilities?.languages.find(entry => entry.language === "typescript")?.excludedFileCount, 1);
+  assert.equal(provider.calls, 0);
+});
+
 test("Code Map preflight detects normalized project languages without semantic indexing", async () => {
   const inventory = new FakeInventory([
     { path: "src/main.ts" },

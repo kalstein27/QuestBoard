@@ -1,8 +1,116 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { networkInterfaces, tmpdir } from "node:os";
+import { delimiter, join, win32 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+
+/** Choose an installed Chrome/Edge binary without a shell or PATH command
+ * execution. Use win32 paths even when tests emulate Windows on macOS. */
+export function resolveFlowBrowserExecutable(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  const configured = env.QUESTBOARD_FLOW_BROWSER_EXECUTABLE;
+  if (configured) {
+    if (exists(configured)) return configured;
+    throw new Error("Configured Flow browser executable does not exist");
+  }
+  let candidates: string[];
+  if (platform === "win32") {
+    const value = (name: string) => Object.entries(env)
+      .find(([key]) => key.toUpperCase() === name)?.[1];
+    const programFolders = [
+      value("PROGRAMW6432"), value("PROGRAMFILES"), value("PROGRAMFILES(X86)"),
+      "C:\\Program Files", "C:\\Program Files (x86)",
+    ].filter((folder): folder is string => Boolean(folder));
+    const local = value("LOCALAPPDATA");
+    const roots = [...new Set(programFolders.map(folder => folder.toLowerCase()))];
+    const actualRoots = roots.map(root => programFolders.find(folder => folder.toLowerCase() === root)!);
+    candidates = [
+      ...actualRoots.map(root => win32.join(root, "Google", "Chrome", "Application", "chrome.exe")),
+      ...(local ? [win32.join(local, "Google", "Chrome", "Application", "chrome.exe")] : []),
+      ...actualRoots.map(root => win32.join(root, "Microsoft", "Edge", "Application", "msedge.exe")),
+      ...(local ? [win32.join(local, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
+      ...(value("PATH") ?? "").split(";").filter(Boolean).flatMap(root => [
+        win32.join(root, "chrome.exe"), win32.join(root, "msedge.exe"),
+      ]),
+    ];
+  } else if (platform === "darwin") {
+    candidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ];
+  } else {
+    candidates = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+      "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"];
+    candidates.push(...(env.PATH ?? "").split(delimiter).filter(Boolean).flatMap(root => [
+      join(root, "google-chrome"), join(root, "chromium"), join(root, "microsoft-edge"),
+    ]));
+  }
+  const found = candidates.find(exists);
+  if (!found) throw new Error("Flow capture requires an installed Chrome or Edge browser");
+  return found;
+}
+
+/** taskkill /T is necessary on Windows: child.kill() may leave Chromium's
+ * renderer processes holding the disposable profile directory open. */
+async function killWindowsBrowserTree(pid: number): Promise<boolean> {
+  return new Promise(resolve => {
+    const taskkill = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore", windowsHide: true,
+    });
+    let finished = false;
+    const done = (ok: boolean) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      resolve(ok);
+    };
+    const timeout = setTimeout(() => {
+      try { taskkill.kill("SIGKILL"); } catch { /* best effort */ }
+      done(false);
+    }, 5000);
+    taskkill.once("error", () => done(false));
+    taskkill.once("exit", code => done(code === 0));
+  });
+}
+
+export async function stopFlowBrowser(
+  browser: Pick<ChildProcess, "pid" | "kill"> | undefined,
+  platform: NodeJS.Platform = process.platform,
+  killTree: (pid: number) => Promise<boolean> = killWindowsBrowserTree,
+): Promise<void> {
+  if (!browser?.pid) return;
+  if (platform === "win32") {
+    if (await killTree(browser.pid)) return;
+  } else {
+    try { process.kill(-browser.pid, "SIGKILL"); return; }
+    catch { /* process group exited or unavailable */ }
+  }
+  try { browser.kill("SIGKILL"); } catch { /* already exited */ }
+}
+
+/** Browser navigation is restricted to interfaces of this daemon host.
+ * Managed Tailnet services bind Web/API on a local Tailscale interface rather
+ * than loopback; port 4318 is only their health endpoint, not the Web UI. */
+export function resolveFlowCaptureBaseUrl(
+  value: string,
+  localAddresses: readonly string[] = Object.values(networkInterfaces())
+    .flatMap(entries => (entries ?? []).map(entry => entry.address)),
+): string {
+  let url: URL;
+  try { url = new URL(value); }
+  catch { throw new TypeError("Flow capture requires a local HTTP Web/API URL"); }
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol !== "http:" || url.username || url.password ||
+      (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash ||
+      !url.port || !/^[0-9]+$/.test(url.port) ||
+      !new Set(["127.0.0.1", "::1", "localhost", ...localAddresses]).has(host)) {
+    throw new TypeError("Flow capture requires the QuestBoard Web/API on a local interface");
+  }
+  return url.origin;
+}
 
 /** Read-only screenshot of the actual browser Flow screen, with measured card sizes. */
 export interface FlowImageCapture {
@@ -13,6 +121,10 @@ export interface FlowImageCapture {
   cards: Array<{ entityType: string; entityId: string; x: number; y: number; width: number; height: number }>;
   groups: Array<{ entityId: string; x: number; y: number; width: number; height: number }>;
 }
+/** Geometry-only variant avoids allocating/transporting a PNG for layout reads. */
+export type FlowDomGeometry = Omit<FlowImageCapture, "kind" | "imageBase64"> & {
+  kind: "flow_dom_geometry";
+};
 class ChromeDebug {
   private serial = 0;
   private pending = new Map<number, {
@@ -56,16 +168,31 @@ export async function captureFlowView(
   projectId: string,
   options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string } = {},
 ): Promise<FlowImageCapture> {
+  return captureBrowserFlow(projectId, options, true) as Promise<FlowImageCapture>;
+}
+
+export async function measureFlowView(
+  projectId: string,
+  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string } = {},
+): Promise<FlowDomGeometry> {
+  return captureBrowserFlow(projectId, options, false) as Promise<FlowDomGeometry>;
+}
+
+async function captureBrowserFlow(
+  projectId: string,
+  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string },
+  includeScreenshot: boolean,
+): Promise<FlowImageCapture | FlowDomGeometry> {
   const width = options.viewportWidth ?? 1440;
   const height = options.viewportHeight ?? 900;
   if (!Number.isInteger(width) || width < 400 || width > 1920 ||
       !Number.isInteger(height) || height < 320 || height > 1200) {
     throw new TypeError("Flow image viewport must be 400..1920 wide and 320..1200 high");
   }
-  const executable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  if (!existsSync(executable)) throw new Error("Flow screenshot requires locally installed Google Chrome");
-  const baseUrl = options.baseUrl ?? "http://127.0.0.1:" + (process.env.QUESTBOARD_PORT ?? "4318");
-  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) throw new TypeError("Flow capture requires loopback");
+  const executable = resolveFlowBrowserExecutable();
+  const baseUrl = resolveFlowCaptureBaseUrl(options.baseUrl ??
+    process.env.QUESTBOARD_FLOW_CAPTURE_URL ??
+    "http://127.0.0.1:" + (process.env.QUESTBOARD_PORT ?? "4317"));
   if (captureActive) throw new Error("Another Flow screenshot is already running");
   const directory = mkdtempSync(join(tmpdir(), "questboard-flow-capture-"));
   captureActive = true;
@@ -138,6 +265,12 @@ export async function captureFlowView(
       '})()',
     ].join("\n");
     const measurements = await cdp.eval(measurementExpr) as Pick<FlowImageCapture, "cards" | "groups">;
+    const geometry = {
+      viewport: { width, height },
+      geometry: { unit: "unscaled_canvas_css_px" as const, source: "browser_dom" as const },
+      ...measurements,
+    };
+    if (!includeScreenshot) return { kind: "flow_dom_geometry", ...geometry };
     const response = await cdp.call("Page.captureScreenshot", {
       format: "png", fromSurface: true, captureBeyondViewport: false,
     });
@@ -147,17 +280,15 @@ export async function captureFlowView(
     }
     return {
       kind: "flow_png_capture", imageBase64,
-      viewport: { width, height },
-      geometry: { unit: "unscaled_canvas_css_px", source: "browser_dom" },
-      ...measurements,
+      ...geometry,
     };
   } finally {
     try { socket?.close(); } catch { /* close best-effort */ }
-    if (browser?.pid) {
-      try { process.kill(-browser.pid, "SIGKILL"); }
-      catch { try { browser.kill("SIGKILL"); } catch { /* exited */ } }
+    try {
+      await stopFlowBrowser(browser);
+    } finally {
+      try { rmSync(directory, { recursive: true, force: true }); }
+      finally { captureActive = false; }
     }
-    rmSync(directory, { recursive: true, force: true });
-    captureActive = false;
   }
 }

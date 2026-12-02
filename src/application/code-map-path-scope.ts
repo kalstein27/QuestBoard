@@ -1,18 +1,23 @@
 import type { CodeGraphSnapshot, CodeIndexRequest } from "./code-intelligence.js";
 import type { CodeFileInventoryEntry } from "./code-map-hierarchy.js";
+import { posix } from "node:path";
 
-/** Project-owned paths are literal repository-relative prefixes, not arbitrary globs. */
+/** Literal prefixes and a bounded repository-relative glob subset (*, ?, **). */
 export function normalizeCodeMapExcludedPaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > 64) {
     throw new TypeError("Code Map excluded paths must be an array of at most 64 paths");
   }
   const paths = value.map((entry: unknown) => {
     if (typeof entry !== "string") throw new TypeError("Code Map excluded path must be a string");
-    const path = entry.trim().replace(/\\/g, "/").replace(/\/\*\*$/, "").replace(/\/$/, "");
+    const input = entry.trim().replace(/\\/g, "/").replace(/\/$/, "");
+    const path = input.endsWith("/**") && !/[*?]/.test(input.slice(0, -3))
+      ? input.slice(0, -3) : input;
     if (!path || path.length > 256 || path.startsWith("/") || /^[A-Za-z]:/.test(path)
-      || /[\u0000-\u001f:*?\[\]{}]/.test(path)
+      || /[\u0000-\u001f:\[\]{}!()]/.test(path)
+      || path === "**" || path === "*"
+      || path.split("/").some(part => part.includes("**") && part !== "**")
       || path.split("/").some(part => !part || part === "." || part === "..")) {
-      throw new TypeError("Code Map excluded path must be a safe project-relative literal prefix");
+      throw new TypeError("Code Map excluded path must be a safe project-relative prefix or glob");
     }
     return path;
   });
@@ -21,7 +26,9 @@ export function normalizeCodeMapExcludedPaths(value: unknown): string[] {
 
 export function isCodeMapPathExcluded(path: string, excluded: readonly string[] | undefined): boolean {
   const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "");
-  return Boolean(excluded?.some(prefix => normalized === prefix || normalized.startsWith(prefix + "/")));
+  return Boolean(excluded?.some(prefix => /[*?]/.test(prefix)
+    ? posix.matchesGlob(normalized, prefix)
+    : normalized === prefix || normalized.startsWith(prefix + "/")));
 }
 
 export function scopedCodeMapFiles<T extends CodeFileInventoryEntry>(

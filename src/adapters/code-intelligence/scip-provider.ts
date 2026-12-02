@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import type {
@@ -187,8 +187,37 @@ export class BundledScipIndexReader implements ScipIndexReader {
   }
 }
 
+/** scip-php can emit Windows absolute/backslash paths despite SCIP's relative-path contract. */
+export function normalizePhpScipDocumentPaths(
+  index: ScipJsonIndex, rootPath: string, discoveredPaths: readonly string[] = [],
+): ScipJsonIndex {
+  const windowsRoot = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(rootPath);
+  if (!windowsRoot) return index;
+  const inventory = new Map<string, string | null>();
+  for (const path of discoveredPaths) {
+    const key = path.toLowerCase();
+    inventory.set(key, inventory.has(key) && inventory.get(key) !== path ? null : path);
+  }
+  const documents = index.documents.map(document => {
+    const raw = document.relativePath;
+    const relativePath = (win32.isAbsolute(raw) ? win32.relative(rootPath, raw) : raw)
+      .replaceAll("\\", "/").replace(/^\.\//, "");
+    if (!relativePath || /^[A-Za-z]:/.test(relativePath) || relativePath.startsWith("/")
+      || relativePath.split("/").some(part => !part || part === "." || part === "..")
+      || /[\u0000-\u001f]/.test(relativePath)) {
+      throw new Error("SCIP PHP document path is not safely relative to the project root");
+    }
+    const path = inventory.get(relativePath.toLowerCase()) ?? relativePath;
+    return path === raw ? document : { ...document, relativePath: path };
+  });
+  return { ...index, documents };
+}
+
 export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot> {
-  const index = await new BundledScipIndexReader().read(input.indexPath);
+  const nativeIndex = await new BundledScipIndexReader().read(input.indexPath);
+  const index = input.providerId === "scip-php"
+    ? normalizePhpScipDocumentPaths(nativeIndex, input.request.rootPath, input.discoveredPhpPaths)
+    : nativeIndex;
   const nativePaths = index.documents.map((document) => document.relativePath);
   const phpLexicalScopes = input.providerId === "scip-php"
     ? await extractPhpLexicalScopes(input.request.rootPath, nativePaths)
@@ -208,6 +237,7 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     indexedAt: input.indexedAt,
     index,
     sourceTextByPath: readIndexedSourceText(input.request.rootPath, index),
+    ...(input.request.excludedPaths ? { excludedPaths: input.request.excludedPaths } : {}),
     ...(input.eligiblePhpPaths ? { phpEligibleFilePaths: input.eligiblePhpPaths } : {}),
     ...(input.discoveredPhpPaths ? { phpDiscoveredFilePaths: input.discoveredPhpPaths } : {}),
     ...(phpLexicalScopes ? { phpLexicalScopes } : {}),
@@ -363,6 +393,7 @@ export class ScipTypeScriptCodeIntelligenceProvider implements CodeIntelligenceP
       indexedAt,
       index,
       sourceTextByPath: readIndexedSourceText(request.rootPath, index),
+      ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
       providerId: this.providerId,
       indexArtifactSha256,
     });

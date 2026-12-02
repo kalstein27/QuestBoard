@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, existsSync, symlinkSync, copyFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, existsSync, symlinkSync, copyFileSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -98,6 +99,9 @@ test("isolated Code Map refresh publishes a pinned file-only snapshot without gr
     writeFileSync(join(root, "src", "Handler.php"), "<?php final class Handler {}\n");
     const projectId = "isolated-php-fixture";
     const canonicalRoot = realpathSync.native(root);
+    let scope: string[] = [];
+    let changeScopeAtPublication = false;
+    const snapshotDirectory = join(storage, "snapshots", createHash("sha256").update(projectId).digest("hex"));
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
@@ -107,7 +111,11 @@ test("isolated Code Map refresh publishes a pinned file-only snapshot without gr
     };
     const projectReader = {
       listCodeMapManualRelations: () => [],
-      getProject: (id: string) => id === projectId ? { id, rootPath: canonicalRoot } : undefined,
+      getProject: (id: string) => {
+        if (changeScopeAtPublication && existsSync(snapshotDirectory)
+          && readdirSync(snapshotDirectory).some(file => file.endsWith(".staged"))) scope = ["src"];
+        return id === projectId ? { id, rootPath: canonicalRoot, codeMapExcludedPaths: scope } : undefined;
+      },
     } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
     const service = createConfiguredCodeMapRuntime(env, projectReader).service!;
     let childMaxRssMiB: number | undefined;
@@ -133,6 +141,15 @@ test("isolated Code Map refresh publishes a pinned file-only snapshot without gr
     assert.equal(restored.snapshotIdentity(projectId)?.snapshotId,
       service.snapshotIdentity(projectId)?.snapshotId, "persisted snapshot is reusable after process exit");
     assert.equal(restored.getCached(projectId)?.graph.nodes.length, snapshot.graph.nodes.length);
+    const oldRevision = service.snapshotRevisionToken(projectId);
+    changeScopeAtPublication = true;
+    service.startRefresh({ projectId, rootPath: canonicalRoot });
+    const rejected = await terminal(service, projectId);
+    assert.equal(rejected?.state, "failed", JSON.stringify(rejected));
+    assert.match(rejected?.error?.message ?? "", /Project root or index scope changed/);
+    assert.deepEqual(scope, ["src"]);
+    assert.equal(service.snapshotRevisionToken(projectId), oldRevision, "staged worker must not replace last-good");
+    assert.ok(!readdirSync(snapshotDirectory).some(file => file.endsWith(".staged")));
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(storage, { recursive: true, force: true });
@@ -146,6 +163,7 @@ test("failed isolated refresh does not overwrite unrelated last-good snapshots",
     writeFileSync(join(root, "composer.json"), '{"name":"example/preserved"}\n');
     writeFileSync(join(root, "Main.php"), "<?php class Main {}\n");
     const projectId = "isolated-last-good";
+    const wrongProject = "registered-invalid-root";
     const canonicalRoot = realpathSync.native(root);
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
@@ -156,7 +174,8 @@ test("failed isolated refresh does not overwrite unrelated last-good snapshots",
     };
     const projectReader = {
       listCodeMapManualRelations: () => [],
-      getProject: (id: string) => id === projectId ? { id, rootPath: canonicalRoot } : undefined,
+      getProject: (id: string) => id === projectId ? { id, rootPath: canonicalRoot }
+        : id === wrongProject ? { id, rootPath: join(canonicalRoot, "Main.php") } : undefined,
     } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
     const service = createConfiguredCodeMapRuntime(env, projectReader).service!;
     service.setIsolatedRefreshExecutor(createIsolatedCodeMapRefreshExecutor(env, { timeoutMs: 20_000 }));
@@ -165,10 +184,11 @@ test("failed isolated refresh does not overwrite unrelated last-good snapshots",
     const beforeId = service.snapshotIdentity(projectId)?.snapshotId
       ?? (service.getCached(projectId), service.snapshotIdentity(projectId)?.snapshotId);
     assert.ok(beforeId);
-    const wrongProject = "nonexistent-isolated-project";
+    assert.throws(() => service.startRefresh({ projectId: "nonexistent-isolated-project", rootPath: canonicalRoot }),
+      /Project root or index scope changed/);
     // Existing path that is a file, not a directory: passes the parent's
     // storage-root guard but fails inside the isolated index subprocess.
-    service.startRefresh({ projectId: wrongProject, rootPath: join(root, "Main.php") });
+    service.startRefresh({ projectId: wrongProject, rootPath: join(canonicalRoot, "Main.php") });
     const failed = await terminal(service, wrongProject);
     assert.equal(failed?.state, "failed");
     assert.equal(service.getCached(projectId)?.graph.projectId, projectId);

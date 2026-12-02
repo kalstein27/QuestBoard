@@ -15,6 +15,8 @@ export const MCP_TOOL_CATALOG_REVISION = createHash("sha256")
   .digest("hex");
 const MUTATING_TOOLS = new Set([
   "questboard_create_project",
+  "questboard_update_project",
+  "questboard_set_code_map_excluded_paths",
   "questboard_checkpoint_task",
   "questboard_create_task",
   "questboard_update_task",
@@ -27,6 +29,7 @@ const MUTATING_TOOLS = new Set([
   "questboard_add_relation",
   "questboard_delete_relation",
   "questboard_apply_flow_visual_layout",
+  "questboard_apply_project_flow_arrangement",
   "questboard_create_flow_work_group",
   "questboard_update_flow_work_group",
   "questboard_delete_flow_work_group",
@@ -248,12 +251,16 @@ function rpcError(id: string | number | null, code: number, message: string, dat
 }
 
 function toolResult(value: unknown, name: string): Record<string, unknown> {
-  if (name === "questboard_capture_flow_view" && value && typeof value === "object" &&
-      "kind" in value && value.kind === "flow_png_capture" &&
+  if ((name === "questboard_capture_flow_view" || name === "questboard_generate_flow_image") &&
+      value && typeof value === "object" &&
+      "kind" in value && (value.kind === "flow_png_capture" || value.kind === "flow_generated_png" ||
+        value.kind === "flow_generated_svg") &&
       "imageBase64" in value && typeof value.imageBase64 === "string") {
     const { imageBase64, ...measurements } = value as { imageBase64: string; [key: string]: unknown };
     return {
-      content: [{ type: "image", mimeType: "image/png", data: imageBase64 }],
+      content: [{ type: "image",
+        mimeType: value.kind === "flow_generated_svg" ? "image/svg+xml" : "image/png",
+        data: imageBase64 }],
       structuredContent: measurements,
     };
   }

@@ -13,6 +13,7 @@ import {
   type CodeRelationKind,
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
+import { isCodeMapPathExcluded, scopedCodeMapGraph } from "../../application/code-map-path-scope.js";
 
 const SCIP_ROLE_DEFINITION = 1;
 const SCIP_ROLE_IMPORT = 2;
@@ -138,6 +139,8 @@ export interface NormalizeScipGraphInput {
   rootPath: string;
   indexedAt: string;
   index: ScipJsonIndex;
+  /** Project-visible coverage is computed from exact native document paths, not node counts. */
+  excludedPaths?: readonly string[];
   sourceTextByPath?: ReadonlyMap<string, string>;
   /** Optional first-party PHP file inventory. Installed dependency SCIP docs remain facts, not indexed first-party coverage. */
   phpEligibleFilePaths?: readonly string[];
@@ -790,14 +793,15 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
 
   const semanticFileCountByLanguage = new Map<string, number>();
   for (const document of input.index.documents) {
+    if (isCodeMapPathExcluded(document.relativePath, input.excludedPaths)) continue;
     const language = normalizeCodeLanguage(document.language ?? inferCodeLanguageFromPath(document.relativePath));
     semanticFileCountByLanguage.set(language, (semanticFileCountByLanguage.get(language) ?? 0) + 1);
   }
   const eligiblePhpPaths = input.phpEligibleFilePaths
-    ? new Set(input.phpEligibleFilePaths.map((path) => path.replaceAll("\\", "/").replace(/^\.\//, "")))
+    ? new Set(input.phpEligibleFilePaths.filter(path => !isCodeMapPathExcluded(path, input.excludedPaths)).map((path) => path.replaceAll("\\", "/").replace(/^\.\//, "")))
     : undefined;
   const discoveredPhpPaths = input.phpDiscoveredFilePaths
-    ? new Set(input.phpDiscoveredFilePaths.map((path) => path.replaceAll("\\", "/").replace(/^\.\//, "")))
+    ? new Set(input.phpDiscoveredFilePaths.filter(path => !isCodeMapPathExcluded(path, input.excludedPaths)).map((path) => path.replaceAll("\\", "/").replace(/^\.\//, "")))
     : eligiblePhpPaths;
   const nativeIndexedFirstPartyPhpPaths = discoveredPhpPaths
     ? new Set(input.index.documents
@@ -813,6 +817,15 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     : eligiblePhpPaths;
   const excludedPhpCount = discoveredPhpPaths && effectiveEligiblePhpPaths
     ? Math.max(0, discoveredPhpPaths.size - effectiveEligiblePhpPaths.size) : 0;
+  const phpFileDiagnostics: NonNullable<import("../../application/code-intelligence.js").CodeLanguageCoverage["semanticFileDiagnostics"]>[number][] = [];
+  if (providerId === "scip-php" && discoveredPhpPaths && effectiveEligiblePhpPaths) {
+    for (const path of [...discoveredPhpPaths].sort()) {
+      if (nativeIndexedFirstPartyPhpPaths?.has(path)) continue;
+      phpFileDiagnostics.push({ path, reason: effectiveEligiblePhpPaths.has(path)
+        ? "scip_php_document_missing" : path.endsWith(".blade.php")
+          ? "scip_php_template_excluded" : "scip_php_outside_composer_scope" });
+    }
+  }
   if (eligiblePhpPaths && !semanticFileCountByLanguage.has("php")) {
     semanticFileCountByLanguage.set("php", 0);
   }
@@ -1643,6 +1656,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
           ...(language === "php" && discoveredPhpPaths ? {
             semanticExcludedFileCount: excludedPhpCount,
             ...(excludedPhpCount ? { semanticExclusionReason: "provider_project_scope" as const } : {}),
+            semanticFileDiagnostics: phpFileDiagnostics,
           } : {}),
           fidelity,
           providerIds: [providerId],
@@ -1651,5 +1665,11 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     },
   };
   assertValidCodeGraphSnapshot(snapshot);
-  return snapshot;
+  if (!input.excludedPaths?.length) return snapshot;
+  const scoped = scopedCodeMapGraph(snapshot, input);
+  // This is the native provider contribution, before inventory/lexical enrichment.
+  // Do not replace these counts with composite graph totals in later scope passes.
+  return { ...scoped, coverage: { ...snapshot.coverage!, providers: snapshot.coverage!.providers.map(provider => ({
+    ...provider, nodeCount: scoped.nodes.length, relationCount: scoped.relations.length,
+  })) } };
 }

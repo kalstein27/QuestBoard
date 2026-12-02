@@ -266,6 +266,33 @@ test("a late Code Map response cannot overwrite the newer relinked binding", asy
   assert.equal(sandbox.__loading, false);
 });
 
+test("late task drawer reads cannot replace a newer Work Group or reopen a closed drawer", async () => {
+  const sandbox: any = { window: { addEventListener() {} }, location: { search: "" },
+    localStorage: { getItem() { return null; }, setItem() {} }, URLSearchParams };
+  await runInNewContext(`${app}\n
+    ;(async () => {
+      const pending = [], rendered = [];
+      state.projectId = "project-a";
+      api = () => new Promise(resolve => pending.push(resolve));
+      renderBoard = () => {};
+      renderDrawer = task => rendered.push(task.id);
+      const element = { classList: {add(){},remove(){}}, setAttribute(){} };
+      el["task-drawer"] = element; el["drawer-scrim"] = element;
+      const finish = (offset,id) => [{task:{id}},{claim:null},{activities:[]},{artifacts:[]},{relations:[]},{codeScopeBindings:[]}]
+        .forEach((value,i)=>pending[offset+i](value));
+      const older = openTask("child"), newer = openTask("group");
+      finish(6,"group"); await newer;
+      finish(0,"child"); await older;
+      const closing = openTask("child"); closeDrawer();
+      finish(12,"child"); await closing;
+      globalThis.__rendered = rendered.join(",");
+      globalThis.__selected = state.selectedTaskId;
+    })()
+  `, sandbox);
+  assert.equal(sandbox.__rendered, "group");
+  assert.equal(sandbox.__selected, null);
+});
+
 test("Phase 5 Flow Code lens is derived from canonical bindings and stays hard bounded for large groups", () => {
   const sandbox: any = {
     window: { addEventListener() {} },

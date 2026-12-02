@@ -27,7 +27,7 @@ import {
   materializeCodeFileHierarchy,
   type CodeFileInventory,
 } from "./code-map-hierarchy.js";
-import { scopedCodeMapFiles, scopedCodeMapGraph } from "./code-map-path-scope.js";
+import { normalizeCodeMapExcludedPaths, scopedCodeMapFiles, scopedCodeMapGraph } from "./code-map-path-scope.js";
 import {
   inspectCodeMapPreflight,
   type CodeMapPreflightReport,
@@ -62,6 +62,7 @@ import {
   type CodeMapHydrationRejectReason,
   type CodeMapPersistenceConfig,
   type CodeMapSnapshotLifecycleState,
+  type CodeMapSourceManifest,
   type PersistedCodeMapSnapshotEnvelope,
 } from "./code-map-persistence.js";
 import type { CodeMapRefreshJobReceipt } from "./code-map-persistence.js";
@@ -94,6 +95,7 @@ export interface CodeMapIsolatedReadRequest {
   snapshotRevision?: string;
   input?: unknown;
   manualRelations: readonly ReturnType<CodeMapManualRelationReader["listCodeMapManualRelations"]>[number][];
+  excludedPaths?: readonly string[];
 }
 export type CodeMapIsolatedReadExecutor = (request: CodeMapIsolatedReadRequest, signal?: AbortSignal) => Promise<unknown>;
 
@@ -137,7 +139,7 @@ export interface CodeMapIsolatedRefreshReceipt {
   changedArchitectureNodeCount: number;
 }
 export type CodeMapIsolatedRefreshExecutor =
-  (request: CodeIndexRequest) => Promise<CodeMapIsolatedRefreshReceipt>;
+  (request: CodeIndexRequest, assertCurrent?: () => void) => Promise<CodeMapIsolatedRefreshReceipt>;
 
 export interface CodeMapSnapshot {
   /** Canonical provider-neutral Code Map source of truth. */
@@ -331,6 +333,12 @@ function persistedEnvelopeOrReason(
   if (raw.rootIdentity !== expectedRootIdentity) return { reason: "root_changed" };
   if (raw.providerConfigFingerprint !== expectedProviderFingerprint) return { reason: "provider_changed" };
   if (!isRecord(raw.graph)) return { reason: "corrupt" };
+  if (raw.indexedExcludedPaths !== undefined) {
+    try {
+      if (JSON.stringify(normalizeCodeMapExcludedPaths(raw.indexedExcludedPaths)) !== JSON.stringify(raw.indexedExcludedPaths))
+        return { reason: "corrupt" };
+    } catch { return { reason: "corrupt" }; }
+  }
   return { envelope: raw as unknown as PersistedCodeMapSnapshotEnvelope };
 }
 
@@ -344,15 +352,19 @@ export class CodeMapService {
   readonly #cache = new Map<string, CodeMapSnapshot>();
   readonly #snapshotStates = new Map<string, CodeMapSnapshotLifecycleState>();
   readonly #snapshotIdentities = new Map<string, CodeMapSnapshotIdentity>();
+  readonly #indexedRootIdentities = new Map<string, string>();
   readonly #sourceManifestFingerprints = new Map<string, string | undefined>();
+  readonly #sourceManifests = new Map<string, CodeMapSourceManifest>();
+  readonly #indexedExcludedPaths = new Map<string, readonly string[]>();
   readonly #hydrationDiagnostics = new Map<string, CodeMapHydrationDiagnostic>();
   readonly #hydrationAttempted = new Set<string>();
   readonly #refreshJobs = new Map<string, CodeMapRefreshJobReceipt>();
   readonly #refreshTasks = new Map<string, Promise<void>>();
+  readonly #refreshScopes = new Map<string, string>();
   #isolatedRefreshExecutor: CodeMapIsolatedRefreshExecutor | undefined;
   #isolatedReadExecutor: CodeMapIsolatedReadExecutor | undefined;
   #prewarmOnRefresh = false;
-  readonly #verifiedSnapshotAvailability = new Map<string, { rootPath: string; revision: string; indexed: boolean }>();
+  readonly #verifiedSnapshotAvailability = new Map<string, { rootIdentity: string; revision: string; indexed: boolean }>();
 
   /** Refresh polling only needs availability, not the complete graph summary. */
   async lastGoodSnapshotAvailableAsync(projectId: string): Promise<boolean> {
@@ -362,7 +374,8 @@ export class CodeMapService {
       const revision = store.revisionToken(projectId);
       if (!revision) return false;
       const verified = this.#verifiedSnapshotAvailability.get(projectId);
-      if (verified?.rootPath === rootPath && verified.revision === revision) return verified.indexed;
+      const rootIdentity = this.#currentRootIdentity(rootPath);
+      if (rootIdentity && verified?.rootIdentity === rootIdentity && verified.revision === revision) return verified.indexed;
     }
     return (await this.snapshotReadSummary(projectId)).indexed;
   }
@@ -393,6 +406,10 @@ export class CodeMapService {
     return Boolean(this.#isolatedReadExecutor);
   }
 
+  get isolatedRefreshEnabled(): boolean {
+    return Boolean(this.#isolatedRefreshExecutor);
+  }
+
   async #isolatedRead<T>(
     projectId: string, operation: CodeMapIsolatedReadOperation, input?: unknown,
     signal?: AbortSignal,
@@ -404,18 +421,26 @@ export class CodeMapService {
     const rootPath = this.#persistence?.rootPathForProject?.(projectId);
     if (!rootPath) throw new CodeMapQueryError("code_map_not_indexed",
       "Code Map has no trusted project root for isolated read");
+    const rootIdentity = this.#currentRootIdentity(rootPath);
+    if (!rootIdentity) throw new CodeMapQueryError("code_map_not_indexed", "Code Map project root is unavailable");
     const snapshotRevision = this.#persistence?.store.revisionToken?.(projectId);
+    const excludedPaths = this.#persistence?.excludedPathsForProject?.(projectId);
     const result = await executor({
       projectId, rootPath, operation,
+      ...(excludedPaths !== undefined ? { excludedPaths } : {}),
       ...(snapshotRevision ? { snapshotRevision } : {}),
       ...(input !== undefined ? { input } : {}),
       manualRelations: this.#manualRelations?.listCodeMapManualRelations(projectId) ?? [],
     }, signal) as T;
+    const currentRoot = this.#persistence?.rootPathForProject?.(projectId);
+    if (!currentRoot || this.#currentRootIdentity(currentRoot) !== rootIdentity) {
+      throw new CodeMapQueryError("code_map_snapshot_changed", "Code Map project root changed during read");
+    }
     if (operation === "status" && snapshotRevision
       && this.#persistence?.store.revisionToken?.(projectId) === snapshotRevision
       && this.#persistence?.rootPathForProject?.(projectId) === rootPath) {
       const indexed = (result as { indexed?: unknown } | undefined)?.indexed;
-      if (typeof indexed === "boolean") this.#verifiedSnapshotAvailability.set(projectId, { rootPath, revision: snapshotRevision, indexed });
+      if (typeof indexed === "boolean") this.#verifiedSnapshotAvailability.set(projectId, { rootIdentity, revision: snapshotRevision, indexed });
     }
     return result;
   }
@@ -634,7 +659,7 @@ export class CodeMapService {
   /** Pre-index provider discovery does not hydrate any giant cached raw graph. */
   async unindexedProviderCapabilities(
     projectId: string, canonicalRootPath?: string,
-    excludedPaths: readonly string[] = [],
+    excludedPaths: readonly string[] = this.#persistence?.excludedPathsForProject?.(projectId) ?? [],
   ): Promise<CodeMapProviderCapabilityReport | undefined> {
     const rootPath = canonicalRootPath ?? this.#persistence?.rootPathForProject?.(projectId);
     if (!this.#providerRegistry) return undefined;
@@ -667,6 +692,14 @@ export class CodeMapService {
   }
 
   getCached(projectId: string): CodeMapSnapshot | undefined {
+    const cached = this.#cache.get(projectId);
+    const rootForProject = this.#persistence?.rootPathForProject;
+    if (cached && this.#persistence) {
+      const registered = rootForProject ? rootForProject(projectId) : cached.graph.rootPath;
+      const indexedRoot = this.#indexedRootIdentities.get(projectId);
+      if (!registered || !indexedRoot || this.#currentRootIdentity(registered) !== indexedRoot
+        || this.#currentRootIdentity(cached.graph.rootPath) !== indexedRoot) this.invalidate(projectId);
+    }
     if (!this.#cache.has(projectId)) this.#hydrate(projectId);
     return this.#cache.get(projectId);
   }
@@ -690,7 +723,8 @@ export class CodeMapService {
   async preflight(projectId: string): Promise<CodeMapPreflightReport> {
     const cached = this.getCached(projectId)?.graph;
     const rootPath = cached?.rootPath ?? this.#persistence?.rootPathForProject?.(projectId);
-    return inspectCodeMapPreflight(rootPath, this.#preflightInventory);
+    return inspectCodeMapPreflight(rootPath, this.#preflightInventory,
+      this.#persistence?.excludedPathsForProject?.(projectId) ?? []);
   }
 
   providerCapabilities(projectId: string): CodeMapProviderCapabilityReport | undefined {
@@ -742,7 +776,8 @@ export class CodeMapService {
     const cached = this.getCached(projectId)?.graph;
     const rootPath = cached?.rootPath ?? canonicalRootPath ?? this.#persistence?.rootPathForProject?.(projectId);
     if (cached) return this.#providerRegistry.report(cached, rootPath);
-    const preflight = await inspectCodeMapPreflight(rootPath, this.#preflightInventory);
+    const preflight = await inspectCodeMapPreflight(rootPath, this.#preflightInventory,
+      this.#persistence?.excludedPathsForProject?.(projectId) ?? []);
     return this.#providerRegistry.report(undefined, rootPath, preflight);
   }
 
@@ -806,9 +841,17 @@ export class CodeMapService {
   }
 
   startRefresh(request: CodeIndexRequest): CodeMapRefreshJobReceipt {
+    request = this.#normalizedRefreshRequest(request);
     this.#persistence?.validateStorageRootForProject?.(request.rootPath);
+    const assertCurrent = this.#refreshFence(request);
+    const scope = JSON.stringify([request.rootPath, request.excludedPaths]);
     const existing = this.refreshJob(request.projectId);
-    if (existing?.state === "running") return existing;
+    if (existing?.state === "running") {
+      if (this.#refreshScopes.get(request.projectId) !== scope) {
+        throw new CodeMapQueryError("code_map_snapshot_changed", "A refresh for a different project root or scope is running; retry after it finishes");
+      }
+      return existing;
+    }
 
     const now = this.#now();
     const receipt: CodeMapRefreshJobReceipt = {
@@ -821,13 +864,17 @@ export class CodeMapService {
       updatedAt: now,
     };
     this.#refreshJobs.set(request.projectId, receipt);
+    this.#refreshScopes.set(request.projectId, scope);
     this.#persistRefreshJob(receipt);
 
     queueMicrotask(() => {
-      const task = this.#runRefreshJob(request, receipt.jobId);
+      const task = this.#runRefreshJob(request, receipt.jobId, assertCurrent);
       this.#refreshTasks.set(request.projectId, task);
       void task.finally(() => {
-        if (this.#refreshTasks.get(request.projectId) === task) this.#refreshTasks.delete(request.projectId);
+        if (this.#refreshTasks.get(request.projectId) === task) {
+          this.#refreshTasks.delete(request.projectId);
+          this.#refreshScopes.delete(request.projectId);
+        }
       });
     });
     return receipt;
@@ -842,10 +889,46 @@ export class CodeMapService {
     );
   }
 
+  #currentRootIdentity(rootPath: string): string | undefined {
+    try { return this.#persistence?.sourceState.rootIdentity(rootPath); }
+    catch { return undefined; }
+  }
+
+  #normalizedRefreshRequest(request: CodeIndexRequest): CodeIndexRequest {
+    return { ...request, excludedPaths: normalizeCodeMapExcludedPaths(request.excludedPaths
+      ?? this.#persistence?.excludedPathsForProject?.(request.projectId) ?? []) };
+  }
+
+  #refreshFence(request: CodeIndexRequest): () => void {
+    const persistence = this.#persistence;
+    const rootIdentity = persistence?.sourceState.rootIdentity(request.rootPath);
+    const scope = JSON.stringify(request.excludedPaths ?? []);
+    const assertCurrent = () => {
+      const registered = persistence?.rootPathForProject?.(request.projectId);
+      if (persistence?.rootPathForProject && (!registered
+        || persistence.sourceState.rootIdentity(registered) !== rootIdentity)
+        || persistence && persistence.sourceState.rootIdentity(request.rootPath) !== rootIdentity
+        || persistence?.excludedPathsForProject && JSON.stringify(normalizeCodeMapExcludedPaths(
+          persistence.excludedPathsForProject(request.projectId) ?? [])) !== scope) {
+        throw new CodeMapQueryError("code_map_snapshot_changed", "Project root or index scope changed during refresh; retry");
+      }
+    };
+    assertCurrent();
+    return assertCurrent;
+  }
+
   async refresh(request: CodeIndexRequest): Promise<CodeMapRefreshResult> {
+    request = this.#normalizedRefreshRequest(request);
     this.#persistence?.validateStorageRootForProject?.(request.rootPath);
+    const assertCurrent = this.#refreshFence(request);
     const cached = this.getCached(request.projectId);
-    if (cached && request.changes && request.changes.length === 0) {
+    const sameScope = cached && (this.#persistence
+      ? this.#indexedRootIdentities.get(request.projectId) === this.#currentRootIdentity(request.rootPath)
+      : cached.graph.rootPath === request.rootPath)
+      && JSON.stringify(this.#indexedExcludedPaths.get(request.projectId) ?? []) === JSON.stringify(request.excludedPaths);
+    const incremental = Boolean(sameScope && this.#provider.capabilities.incrementalIndexing && request.changes !== undefined);
+    if (incremental && cached && request.changes?.length === 0
+      && (!this.#persistence || this.#refreshFreshness(request.projectId, request.rootPath).freshness === "current")) {
       return {
         ...cached,
         mode: "cache-hit",
@@ -854,6 +937,19 @@ export class CodeMapService {
       };
     }
 
+    // A change hint is not proof of provider delta support. Never send it for a full pass.
+    if (!incremental || request.changes?.length === 0) {
+      const { changes: _ignored, ...full } = request;
+      request = full;
+    }
+    const sourceState = this.#persistence?.sourceState;
+    let before: string | undefined;
+    let beforeTruncated = false;
+    try {
+      const manifest = sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths);
+      before = manifest?.fingerprint ?? sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths);
+      beforeTruncated = manifest?.truncated ?? false;
+    } catch { /* No verified baseline: persist unknown, not current. */ }
     const providerGraph = scopedCodeMapGraph(await this.#provider.indexProject(request), request);
     if (providerGraph.projectId !== request.projectId) {
       throw new Error(
@@ -880,20 +976,21 @@ export class CodeMapService {
     const snapshot: CodeMapSnapshot = { graph, projection };
     // Publish only after a durable write succeeds. Otherwise a restart
     // exposes the previous snapshot while the daemon claims "current".
-    this.#recordFreshIndex(request.projectId, request.rootPath, graph);
+    assertCurrent();
+    this.#recordFreshIndex(request.projectId, request.rootPath, graph, request.excludedPaths ?? [], before, beforeTruncated, assertCurrent);
     this.#cache.set(request.projectId, snapshot);
     this.#hydrationAttempted.add(request.projectId);
     this.#hydrationDiagnostics.delete(request.projectId);
 
     return {
       ...snapshot,
-      mode: cached && request.changes ? "incremental" : "full",
+      mode: request.changes?.length ? "incremental" : "full",
       changedCodeNodeIds: changedRawNodeIds,
       changedArchitectureNodeIds: changedMacroNodeIds,
     };
   }
 
-  async #runRefreshJob(request: CodeIndexRequest, jobId: string): Promise<void> {
+  async #runRefreshJob(request: CodeIndexRequest, jobId: string, assertCurrent: () => void): Promise<void> {
     const current = this.#refreshJobs.get(request.projectId);
     if (!current || current.jobId !== jobId) return;
     const indexing: CodeMapRefreshJobReceipt = {
@@ -905,13 +1002,15 @@ export class CodeMapService {
     this.#persistRefreshJob(indexing);
 
     try {
+      assertCurrent();
       const isolated = this.#isolatedRefreshExecutor
-        ? await this.#isolatedRefreshExecutor(request)
+        ? await this.#isolatedRefreshExecutor(request, assertCurrent)
         : undefined;
       // Child has already written a fully pinned immutable snapshot. Do not
       // pass or deserialize the graph through IPC. Existing sync readers still
       // hydrate lazily on their next request (migration to child read API is P2).
       if (isolated) {
+        assertCurrent();
         if (isolated.projectId !== request.projectId || !isolated.snapshotId
           || !isolated.indexedAt || !Number.isSafeInteger(isolated.nodeCount)
           || isolated.nodeCount < 0 || !Number.isSafeInteger(isolated.relationCount)
@@ -1021,23 +1120,33 @@ export class CodeMapService {
     this.#cache.delete(projectId);
     this.#snapshotStates.delete(projectId);
     this.#snapshotIdentities.delete(projectId);
+    this.#indexedRootIdentities.delete(projectId);
+    this.#verifiedSnapshotAvailability.delete(projectId);
     this.#sourceManifestFingerprints.delete(projectId);
+    this.#sourceManifests.delete(projectId);
+    this.#indexedExcludedPaths.delete(projectId);
     this.#hydrationDiagnostics.delete(projectId);
     this.#hydrationAttempted.delete(projectId);
   }
 
-  #recordFreshIndex(projectId: string, rootPath: string, graph: CodeGraphSnapshot): void {
+  #recordFreshIndex(projectId: string, rootPath: string, graph: CodeGraphSnapshot, excludedPaths: readonly string[],
+    before: string | undefined, beforeTruncated: boolean, assertCurrent: () => void): void {
     const persistence = this.#persistence;
     if (!persistence) {
+      this.#indexedExcludedPaths.set(projectId, normalizeCodeMapExcludedPaths(excludedPaths));
       this.#snapshotStates.set(projectId, { snapshotSource: "fresh-index", freshness: "unknown" });
       return;
     }
 
     let sourceManifestFingerprint: string | undefined;
+    let sourceManifest: CodeMapSourceManifest | undefined;
+    const indexedExcludedPaths = normalizeCodeMapExcludedPaths(excludedPaths);
     let state: CodeMapSnapshotLifecycleState;
     try {
-      sourceManifestFingerprint = persistence.sourceState.sourceManifestFingerprint(rootPath);
-      state = { snapshotSource: "fresh-index", freshness: "current" };
+      sourceManifest = persistence.sourceState.sourceManifest?.(rootPath, indexedExcludedPaths);
+      sourceManifestFingerprint = sourceManifest?.fingerprint
+        ?? persistence.sourceState.sourceManifestFingerprint(rootPath, indexedExcludedPaths);
+      state = { snapshotSource: "fresh-index", freshness: sourceManifest?.truncated || beforeTruncated ? "unknown" : "current" };
     } catch {
       state = {
         snapshotSource: "fresh-index",
@@ -1045,26 +1154,42 @@ export class CodeMapService {
         staleReason: "source_check_failed",
       };
     }
+    if (before !== undefined && sourceManifestFingerprint !== undefined && before !== sourceManifestFingerprint) {
+      throw new CodeMapQueryError("code_map_snapshot_changed", "Source changed during indexing; previous snapshot preserved, retry refresh");
+    }
+    if (before === undefined || beforeTruncated) {
+      sourceManifestFingerprint = undefined;
+      sourceManifest = undefined;
+      state = { snapshotSource: "fresh-index", freshness: "unknown", staleReason: "source_check_failed" };
+    }
+    assertCurrent();
     try {
+      const rootIdentity = persistence.sourceState.rootIdentity(rootPath);
       const envelope: PersistedCodeMapSnapshotEnvelope = {
         formatVersion: CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION,
         graphSchemaVersion: graph.schemaVersion,
         projectId,
-        rootIdentity: persistence.sourceState.rootIdentity(rootPath),
+        rootIdentity,
         providerConfigFingerprint: persistence.providerConfigFingerprint,
         ...computeCodeMapSnapshotIdentity({
           projectId,
-          rootIdentity: persistence.sourceState.rootIdentity(rootPath),
+          rootIdentity,
           providerConfigFingerprint: persistence.providerConfigFingerprint,
           sourceManifestFingerprint,
           graph,
         }),
         ...(sourceManifestFingerprint ? { sourceManifestFingerprint } : {}),
+        ...(sourceManifest ? { sourceManifest } : {}),
+        indexedExcludedPaths,
         persistedAt: persistence.now?.() ?? new Date().toISOString(),
         graph,
       };
       persistence.store.save(projectId, envelope);
+      this.#indexedRootIdentities.set(projectId, rootIdentity);
       this.#sourceManifestFingerprints.set(projectId, sourceManifestFingerprint);
+      if (sourceManifest) this.#sourceManifests.set(projectId, sourceManifest);
+      else this.#sourceManifests.delete(projectId);
+      this.#indexedExcludedPaths.set(projectId, indexedExcludedPaths);
       this.#snapshotStates.set(projectId, state);
       this.#snapshotIdentities.set(projectId, {
         graphDigest: envelope.graphDigest!,
@@ -1091,6 +1216,15 @@ export class CodeMapService {
     if (currentState.staleReason === "snapshot_save_failed") return currentState;
     const persistence = this.#persistence;
     if (!persistence) return currentState;
+    const indexedExcludedPaths = this.#indexedExcludedPaths.get(projectId) ?? [];
+    const configured = persistence.excludedPathsForProject?.(projectId);
+    if (configured !== undefined
+      && JSON.stringify(normalizeCodeMapExcludedPaths(configured)) !== JSON.stringify(indexedExcludedPaths)) {
+      const next: CodeMapSnapshotLifecycleState = { snapshotSource: currentState.snapshotSource,
+        freshness: "stale", staleReason: "index_scope_changed" };
+      this.#snapshotStates.set(projectId, next);
+      return next;
+    }
 
     if (!this.#sourceManifestFingerprints.has(projectId)) {
       const unknown: CodeMapSnapshotLifecycleState = {
@@ -1113,10 +1247,14 @@ export class CodeMapService {
     }
 
     try {
-      const current = persistence.sourceState.sourceManifestFingerprint(rootPath);
+      const manifest = persistence.sourceState.sourceManifest?.(rootPath, indexedExcludedPaths);
+      const current = manifest?.fingerprint ?? persistence.sourceState.sourceManifestFingerprint(rootPath, indexedExcludedPaths);
+      const previous = this.#sourceManifests.get(projectId);
+      const diagnostics = current !== baseline && previous && manifest && !previous.truncated && !manifest.truncated
+        ? changedManifestPaths(previous, manifest) : {};
       const next: CodeMapSnapshotLifecycleState = current === baseline
-        ? { snapshotSource: currentState.snapshotSource, freshness: "current" }
-        : { snapshotSource: currentState.snapshotSource, freshness: "stale", staleReason: "source_changed" };
+        ? { snapshotSource: currentState.snapshotSource, freshness: previous?.truncated || manifest?.truncated ? "unknown" : "current" }
+        : { snapshotSource: currentState.snapshotSource, freshness: "stale", staleReason: "source_changed", ...diagnostics };
       this.#snapshotStates.set(projectId, next);
       return next;
     } catch {
@@ -1229,9 +1367,36 @@ export class CodeMapService {
       projection: projectCodeArchitecture(graph),
     };
     this.#cache.set(projectId, snapshot);
+    this.#indexedRootIdentities.set(projectId, rootIdentity);
     this.#sourceManifestFingerprints.set(projectId, envelope.sourceManifestFingerprint);
+    if (envelope.sourceManifest && envelope.sourceManifest.fingerprint === envelope.sourceManifestFingerprint
+      && Array.isArray(envelope.sourceManifest.entries)
+      && envelope.sourceManifest.entries.every(entry => typeof entry === "string" && entry.includes("\0"))) {
+      this.#sourceManifests.set(projectId, envelope.sourceManifest);
+    }
+    if (envelope.indexedExcludedPaths !== undefined) {
+      this.#indexedExcludedPaths.set(projectId, normalizeCodeMapExcludedPaths(envelope.indexedExcludedPaths));
+    }
     this.#snapshotStates.set(projectId, { snapshotSource: "persisted", freshness: "unknown" });
     this.#hydrationDiagnostics.delete(projectId);
     this.#refreshFreshness(projectId, rootPath);
   }
+}
+
+function changedManifestPaths(before: CodeMapSourceManifest, after: CodeMapSourceManifest):
+  Pick<CodeMapSnapshotLifecycleState, "changedPaths" | "changedPathCount" | "changedPathsTruncated"> {
+  const byPath = (entries: readonly string[]) => new Map(entries.map(entry => {
+    const split = entry.indexOf("\0");
+    return [entry.slice(0, split), entry.slice(split + 1)] as const;
+  }));
+  const previous = byPath(before.entries), current = byPath(after.entries);
+  const changedPaths: NonNullable<CodeMapSnapshotLifecycleState["changedPaths"]>[number][] = [];
+  let changedPathCount = 0;
+  for (const path of [...new Set([...previous.keys(), ...current.keys()])].sort()) {
+    if (previous.get(path) === current.get(path)) continue;
+    changedPathCount += 1;
+    if (changedPaths.length < 64) changedPaths.push({ path, change: !previous.has(path) ? "added"
+      : !current.has(path) ? "deleted" : "modified" });
+  }
+  return { changedPaths, changedPathCount, changedPathsTruncated: changedPathCount > changedPaths.length };
 }

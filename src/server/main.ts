@@ -108,6 +108,12 @@ const httpRuntime = await startQuestBoardHttpRuntime(service, {
   codeMapAvailability: codeMapRuntime.availability,
   log: (message) => console.log(message),
 });
+// Headless Flow captures must use the real Web/API listener, not the separate
+// managed-service health port (4318). This is a daemon-internal setting.
+process.env.QUESTBOARD_FLOW_CAPTURE_URL =
+  httpRuntime.host === "0.0.0.0" || httpRuntime.host === "::"
+    ? `http://127.0.0.1:${httpRuntime.port}`
+    : httpRuntime.url;
 const managedHealthRuntime = managedServiceMode
   ? await startManagedServiceHealthRuntime(
       () => httpRuntime.server.listening,

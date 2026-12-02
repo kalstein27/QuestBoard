@@ -197,8 +197,10 @@ export async function runQuestBoardCli(
           projectId: requiredFlag(parsed.flags, "project"),
           offset: optionalBoundedIntegerFlag(parsed.flags, "offset", 0, 1000000),
           limit: optionalBoundedIntegerFlag(parsed.flags, "limit", 1, 12),
+          directoryDepth: optionalBoundedIntegerFlag(parsed.flags, "directory-depth", 1, 4),
           pathPrefix: parsed.flags.get("path-prefix"),
           expectedSnapshotId: parsed.flags.get("snapshot"),
+          expectedQueryId: parsed.flags.get("query-id"),
           expectedSourceIndexedAt: parsed.flags.get("indexed-at"),
         }));
         break;
@@ -305,11 +307,13 @@ function sourceStructureFlags(flags: Map<string, string>): Record<string, unknow
     selectionKey: requiredFlag(flags, "selection-key"),
     offset: optionalBoundedIntegerFlag(flags, "offset", 0, 1000000),
     limit: optionalBoundedIntegerFlag(flags, "limit", 1, 12),
+    directoryDepth: optionalBoundedIntegerFlag(flags, "directory-depth", 1, 4),
     pathPrefix: flags.get("path-prefix"),
     selectedSubsystemIds: csv("subsystems") ?? [],
     selectedRawAnchorIds: csv("anchors"),
     selectedRelationIds: csv("relations"),
     expectedSnapshotId: requiredFlag(flags, "snapshot"),
+    expectedQueryId: flags.get("query-id"),
     expectedSourceIndexedAt: requiredFlag(flags, "indexed-at"),
   });
 }

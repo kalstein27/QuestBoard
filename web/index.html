@@ -309,7 +309,7 @@
         <label class="field wide">Exclude paths (one per line)
           <textarea id="code-map-excluded-paths" rows="7" placeholder="Labs/**&#10;docs/evidence/**&#10;Tools/VideoPerfAudit/**"></textarea>
         </label>
-        <p>Project-relative paths only. Each path excludes that file or directory and all descendants. Changes apply after the next Index code; no files or Git settings are changed.</p>
+        <p>Project-relative file or directory prefixes, or globs such as **/*.sql. Literal directories exclude descendants. Changes apply after the next Index code; no files or Git settings are changed.</p>
         <div class="dialog-actions">
           <button class="button secondary" type="button" data-close-dialog="code-map-scope-dialog">Cancel</button>
           <button class="button primary" type="submit">Save scope</button>

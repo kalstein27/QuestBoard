@@ -1,4 +1,5 @@
 import { accessSync, constants } from "node:fs";
+import { stageCodeMapSnapshot } from "../adapters/code-intelligence/code-map-persistence.js";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import type { CodeFidelityLevel, CodeIntelligenceProvider } from "../application/code-intelligence.js";
@@ -250,7 +251,8 @@ function configuredCodeMapPersistence(
     providerConfigFingerprint: codeMapProviderContractFingerprint(config),
     validateStorageRootForProject: (rootPath: string) => assertCodeMapStorageRootOutsideProject(config.storageRoot, rootPath),
     ...(getProject
-      ? { rootPathForProject: (projectId: string) => getProject.call(candidate, projectId)?.rootPath }
+      ? { rootPathForProject: (projectId: string) => getProject.call(candidate, projectId)?.rootPath,
+          excludedPathsForProject: (projectId: string) => getProject.call(candidate, projectId)?.codeMapExcludedPaths }
       : {}),
   };
 }
@@ -428,6 +430,7 @@ export function findQuestBoardCodeMapExecutable(
 export function createConfiguredCodeMapRuntime(
   env: NodeJS.ProcessEnv = process.env,
   manualRelations?: CodeMapManualRelationReader,
+  publicationToken?: string,
 ): QuestBoardCodeMapRuntime {
   const config = resolveQuestBoardCodeMapConfig(env);
   if (!config) {
@@ -442,6 +445,13 @@ export function createConfiguredCodeMapRuntime(
   }
 
   const persistence = configuredCodeMapPersistence(config, manualRelations);
+  if (publicationToken !== undefined) {
+    const baseStore = persistence.store;
+    persistence.store = {
+      load: projectId => baseStore.load(projectId),
+      save: (projectId, snapshot) => stageCodeMapSnapshot(config.storageRoot, projectId, publicationToken, snapshot),
+    };
+  }
 
   const configuredProviders = config.providers ?? [config.provider];
   const providerRegistry = createQuestBoardCodeMapProviderRegistry(config, env);

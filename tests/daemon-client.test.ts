@@ -60,7 +60,8 @@ test("daemon client keeps Code Map refresh alive beyond the ordinary request tim
   assert.equal(result.result.structuredContent.refresh.mode, "full");
 });
 
-test("H1 slow MCP read returns retry without cancelling or duplicating the cold read", async () => {
+for (const tool of ["questboard_query_code_map", "questboard_get_code_map_provider_capabilities"]) {
+test("H1 slow MCP read returns retry without cancelling or duplicating the cold read: " + tool, async () => {
   let calls = 0;
   let finish!: () => void;
   const gate = new Promise<void>(resolve => { finish = resolve; });
@@ -72,7 +73,7 @@ test("H1 slow MCP read returns retry without cancelling or duplicating the cold 
     return new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { structuredContent: { ready: true } } }));
   }) as typeof fetch;
   const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl, { requestTimeoutMs: 1000 });
-  const msg = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "questboard_query_code_map" } });
+  const msg = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: tool } });
   const first = await client.forwardMcp("cold", msg(1)) as any;
   assert.equal(first.result.structuredContent.error.code, "code_map_read_pending");
   assert.equal(first.id, 1);
@@ -85,6 +86,16 @@ test("H1 slow MCP read returns retry without cancelling or duplicating the cold 
   assert.equal(ready.id, 3);
   assert.equal(ready.result.structuredContent.ready, true);
   assert.equal(calls, 2);
+});
+}
+
+test("Code Map read timeout permits retry but mutation timeout preserves unknown state", async () => {
+  const fetchImpl = (async () => {
+    throw new DOMException("timeout", "TimeoutError");
+  }) as typeof fetch;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl);
+  await assert.rejects(client.callAgentTool("questboard_get_code_map_provider_capabilities"), /retry the same read/);
+  await assert.rejects(client.callAgentTool("questboard_update_task"), /terminal state is unknown/);
 });
 
 test("daemon identity pin refuses a different database for the same profile", async () => {

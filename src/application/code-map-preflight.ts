@@ -1,5 +1,6 @@
 import { normalizeCodeLanguage } from "./code-intelligence.js";
 import { projectCodeMapExclusionPrefixes, isConfiguredCodeMapExcluded } from "./code-map-exclusions.js";
+import { isCodeMapPathExcluded } from "./code-map-path-scope.js";
 import {
   inferCodeLanguageFromPath,
   type CodeFileInventory,
@@ -19,6 +20,8 @@ export type CodeMapPreflightUnavailableReason =
 export interface CodeMapPreflightLanguage {
   language: string;
   discoveredFileCount: number;
+  /** Explicitly excluded detected files; absent when none or inventory is incomplete. */
+  excludedFileCount?: number;
   /** Present only when all detected files of this language are explicitly outside scope. */
   outsideProjectScope?: true;
 }
@@ -80,7 +83,7 @@ export async function inspectCodeMapPreflight(
   const counts = new Map<string, number>();
   const excludedCounts = new Map<string, number>();
   const prefixes = files.truncated ? [] : [
-    ...projectCodeMapExclusionPrefixes(normalizedRootPath), ...excludedPaths,
+    ...projectCodeMapExclusionPrefixes(normalizedRootPath),
   ];
   let unknownFileCount = 0;
   for (const file of files) {
@@ -90,7 +93,8 @@ export async function inspectCodeMapPreflight(
       continue;
     }
     counts.set(language, (counts.get(language) ?? 0) + 1);
-    if (isConfiguredCodeMapExcluded(file.path, prefixes)) {
+    if (isConfiguredCodeMapExcluded(file.path, prefixes)
+      || (!files.truncated && isCodeMapPathExcluded(file.path, excludedPaths))) {
       excludedCounts.set(language, (excludedCounts.get(language) ?? 0) + 1);
     }
   }
@@ -98,6 +102,7 @@ export async function inspectCodeMapPreflight(
   const languages = [...counts.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([language, discoveredFileCount]) => ({ language, discoveredFileCount,
+      ...(excludedCounts.get(language) ? { excludedFileCount: excludedCounts.get(language)! } : {}),
       ...(excludedCounts.get(language) === discoveredFileCount ? { outsideProjectScope: true as const } : {}),
     }));
 

@@ -28,6 +28,8 @@ export interface SourceStructureChannelSelection {
   projectId: string;
   selectionKey: string;
   pathPrefixFilter?: string;
+  directoryDepth?: number;
+  expectedQueryId?: string;
   offset: number;
   limit: number;
   selectedSubsystemIds: string[];
@@ -83,6 +85,11 @@ function nonnegativeInt(value: unknown, key: string, cap: number): number {
 function selectionKey(input: Record<string, unknown>): string {
   return id(input.selectionKey, "selectionKey");
 }
+function directoryDepth(value: unknown): number {
+  const depth = nonnegativeInt(value, "directoryDepth", 4);
+  if (depth === 0) return denied("source_structure_bad_request", "directoryDepth must be between 1 and 4");
+  return depth;
+}
 function project(input: Record<string, unknown>): string {
   return id(input.projectId, "projectId");
 }
@@ -105,6 +112,8 @@ function sourceStructureCandidateQuery(raw: unknown): { projectId: string; query
     : text(args.expectedSourceIndexedAt, "expectedSourceIndexedAt", 128);
   return { projectId, query: {
     operation: "list_subsystems", offset, limit,
+    ...(args.expectedQueryId !== undefined ? { expectedQueryId: text(args.expectedQueryId, "expectedQueryId", 128) } : {}),
+    ...("directoryDepth" in args ? { directoryDepth: directoryDepth(args.directoryDepth) } : {}),
     ...(pathPrefix ? { pathPrefix } : {}),
     ...(expectedSnapshotId ? { expectedSnapshotId } : {}),
     ...(expectedSourceIndexedAt ? { expectedSourceIndexedAt } : {}),
@@ -118,6 +127,8 @@ function formatSourceStructureCandidates(projectId: string, result: CodeSourceSu
   return {
     projectId, snapshotId: result.snapshotId ?? null, sourceIndexedAt: result.sourceIndexedAt,
     operation: result.operation, offset: result.offset, limit: result.limit,
+    queryId: result.queryId,
+    ...(result.directoryDepth !== undefined ? { directoryDepth: result.directoryDepth } : {}),
     candidateCount: result.candidateCount, returnedCount: result.returnedCount,
     hasMore: result.hasMore, truncated: result.truncated,
     ...(result.nextOffset !== undefined ? { nextOffset: result.nextOffset } : {}),
@@ -173,6 +184,8 @@ export function sourceStructureChannelSelection(raw: unknown): SourceStructureCh
   }
   return {
     projectId: project(args), selectionKey: selectionKey(args), offset, limit,
+    ...(args.expectedQueryId !== undefined ? { expectedQueryId: text(args.expectedQueryId, "expectedQueryId", 128) } : {}),
+    ...("directoryDepth" in args ? { directoryDepth: directoryDepth(args.directoryDepth) } : {}),
     selectedSubsystemIds,
     ...(pathPrefixFilter ? { pathPrefixFilter } : {}),
     ...(selectedRawAnchorIds ? { selectedRawAnchorIds } : {}),
@@ -187,6 +200,8 @@ export function resolveSourceStructureSelection(
 ): SourceStructureSelection {
   const page = codeMap.querySourceSubsystems(input.projectId, {
     operation: "list_subsystems", offset: input.offset, limit: input.limit,
+    ...(input.expectedQueryId !== undefined ? { expectedQueryId: input.expectedQueryId } : {}),
+    ...(input.directoryDepth !== undefined ? { directoryDepth: input.directoryDepth } : {}),
     expectedSourceIndexedAt: input.expectedSourceIndexedAt,
     expectedSnapshotId: input.expectedSnapshotId,
     ...(input.pathPrefixFilter ? { pathPrefix: input.pathPrefixFilter } : {}),

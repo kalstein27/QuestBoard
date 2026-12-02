@@ -21,6 +21,7 @@ const LONG_RUNNING_AGENT_TOOLS = new Set([
 const CODE_MAP_READ_AGENT_TOOLS = new Set([
   "questboard_get_code_map_status",
   "questboard_get_code_map_refresh_status",
+  "questboard_get_code_map_provider_capabilities",
   "questboard_query_code_map",
   "questboard_query_code_map_continuations",
   "questboard_query_code_map_subsystems",
@@ -93,6 +94,7 @@ export class QuestBoardDaemonClient {
       "/_questboard/agent-tool",
       { name, arguments: input },
       this.requestTimeoutMs(name),
+      CODE_MAP_READ_AGENT_TOOLS.has(name),
     );
     const payload = await response.json() as {
       result?: unknown;
@@ -110,7 +112,8 @@ export class QuestBoardDaemonClient {
     const tool = mcpToolName(message);
     const timeoutMs = this.requestTimeoutMs(tool);
     const request = async () => {
-      const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs);
+      const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs,
+        tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool));
       return response.status === 204 ? null : await response.json() as unknown;
     };
     // Only read-only Code Map tools may outlive this MCP reply. A timed-out
@@ -168,7 +171,7 @@ export class QuestBoardDaemonClient {
       : (this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   }
 
-  private async postJson(pathname: string, body: unknown, timeoutMs: number): Promise<Response> {
+  private async postJson(pathname: string, body: unknown, timeoutMs: number, readOnly = false): Promise<Response> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${pathname}`, {
@@ -184,7 +187,8 @@ export class QuestBoardDaemonClient {
       if (error instanceof Error && error.name === "TimeoutError") {
         throw new Error(
           `QuestBoard daemon request timed out after ${timeoutMs}ms at ${this.baseUrl}${pathname}; `
-          + "the daemon may still be processing the operation and its terminal state is unknown",
+          + (readOnly ? "retry the same read shortly"
+            : "the daemon may still be processing the operation and its terminal state is unknown"),
           { cause: error },
         );
       }

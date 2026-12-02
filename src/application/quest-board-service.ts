@@ -25,7 +25,7 @@ import type {
 } from "../core/domain.js";
 import { defaultTaskGoal, defaultTaskNext, defaultTaskNow } from "../core/domain.js";
 import { normalizeCodeMapExcludedPaths } from "./code-map-path-scope.js";
-import { findVacantFlowGroupPosition, flowLayoutDigest, flowLayoutScene, type FlowLayoutChange } from "./flow-visual-layout.js";
+import { findVacantFlowGroupPosition, flowLayoutDigest, flowLayoutScene, planFlowArrangement, type FlowArrangeOptions, type FlowLayoutChange } from "./flow-visual-layout.js";
 import {
   ClaimConflictError,
   ClaimGenerationConflictError,
@@ -350,6 +350,22 @@ export class QuestBoardService {
         ...(rootPath ? { rootPath } : {}),
       };
 
+      this.repository.updateProject(updated);
+      return updated;
+    });
+  }
+
+  editCodeMapExcludedPaths(projectId: string, mode: "add" | "remove", paths: readonly string[],
+    actor: ActorRef, options: MutationOptions = {}): Project {
+    const normalized = normalizeCodeMapExcludedPaths(paths);
+    return this.runMutation("project.code_map_exclusions.edit", actor, options, { projectId, mode, paths: normalized }, undefined, () => {
+      const current = this.getProject(projectId);
+      const existing = new Set(current.codeMapExcludedPaths ?? []);
+      for (const path of normalized) {
+        if (mode === "add") existing.add(path);
+        else existing.delete(path);
+      }
+      const updated = { ...current, codeMapExcludedPaths: normalizeCodeMapExcludedPaths([...existing]), updatedAt: this.now() };
       this.repository.updateProject(updated);
       return updated;
     });
@@ -1468,11 +1484,44 @@ export class QuestBoardService {
       throw new TypeError("expectedLayoutDigest must be a SHA-256 digest");
     }
     return this.runMutation("flow.layout.apply", actor, options,
-      { projectId, changes, expectedLayoutDigest }, undefined, () => {
+      { projectId, changes, expectedLayoutDigest }, undefined,
+      () => this.applyFlowLayoutChanges(projectId, changes, actor, expectedLayoutDigest));
+  }
+
+  /** Project-wide automatic arrangement stays entirely server-side: no large
+   * MCP coordinate payload, no partial chunk commits, and one replay receipt. */
+  arrangeProjectFlowLayout(
+    projectId: string, arrangement: Pick<FlowArrangeOptions, "mode" | "columns" | "resizeGroup">,
+    actor: ActorRef, options: MutationOptions = {}, expectedLayoutDigest?: string,
+  ): { applied: number; changeCount: number; layoutDigest: string; warnings: string[] } {
+    if (expectedLayoutDigest !== undefined && !/^[0-9a-f]{64}$/.test(expectedLayoutDigest)) {
+      throw new TypeError("expectedLayoutDigest must be a SHA-256 digest");
+    }
+    return this.runMutation("flow.layout.arrange-project", actor, options,
+      { projectId, arrangement, expectedLayoutDigest }, undefined, () => {
+        const scene = flowLayoutScene(projectId, this.getInvestigationGraph(projectId));
+        if (expectedLayoutDigest && scene.digest !== expectedLayoutDigest) {
+          throw new TypeError("Flow layout changed since preview; reload the visual layout before applying");
+        }
+        const plan = planFlowArrangement(scene, arrangement);
+        if (!plan.changes.length) return {
+          applied: 0, changeCount: 0, layoutDigest: scene.digest, warnings: plan.warnings,
+        };
+        const result = this.applyFlowLayoutChanges(projectId, plan.changes, actor, scene.digest);
+        return { ...result, changeCount: plan.changes.length, warnings: plan.warnings };
+      });
+  }
+
+  /** Shared transaction body. The public explicit-coordinate API retains its
+   * 100-change limit; only internally calculated project-wide plans bypass it. */
+  private applyFlowLayoutChanges(
+    projectId: string, changes: FlowLayoutChange[], actor: ActorRef, expectedLayoutDigest?: string,
+  ): { applied: number; layoutDigest: string } {
         const snapshot = this.getInvestigationGraph(projectId);
         if (expectedLayoutDigest && flowLayoutDigest(snapshot) !== expectedLayoutDigest) {
           throw new TypeError("Flow layout changed since preview; reload the visual layout before applying");
         }
+        const savedPositions = new Map(snapshot.positions.map(p => [p.entityType + ":" + p.entityId, p]));
         const seen = new Set<string>();
         // Validate the complete batch before touching any row.
         const operations = changes.map(change => {
@@ -1522,8 +1571,7 @@ export class QuestBoardService {
               updatedAt: now, revision: op.group.revision + 1,
             }, op.group.revision);
           } else {
-            const previous = snapshot.positions.find(p =>
-              p.entityType === op.entityType && p.entityId === op.entityId);
+            const previous = savedPositions.get(op.entityType + ":" + op.entityId);
             if (previous && previous.x === op.x && previous.y === op.y) continue;
             this.repository.upsertBoardPosition({
               projectId, entityType: op.entityType, entityId: op.entityId,
@@ -1533,7 +1581,6 @@ export class QuestBoardService {
           applied++;
         }
         return { applied, layoutDigest: flowLayoutDigest(this.getInvestigationGraph(projectId)) };
-      });
   }
 
   private resolveNextTaskId(task: Task): string | undefined {

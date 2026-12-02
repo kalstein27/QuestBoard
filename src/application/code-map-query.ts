@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import {
   CODE_NODE_KINDS,
   CODE_RELATION_KINDS,
   normalizeCodeLanguage,
   type CodeGraphSnapshot,
+  type CodeFactProvenance,
   type CodeNode,
   type CodeNodeKind,
   type CodeRelation,
@@ -71,10 +73,14 @@ export class CodeMapQueryError extends Error {
 }
 
 export interface CodeMapQueryInput {
-  /** Snapshot-pinned, deterministic page into a bounded call_trace walk. */
+  /** Snapshot-pinned offset for list_files, relations or call_trace. */
   offset?: number;
-  /** Return short call_trace nodes/relations instead of full raw facts. */
+  /** Return short relations, neighborhood or call_trace facts. */
   compact?: boolean;
+  /** call_trace only: separate, non-executed dispatch navigation candidates. */
+  includeImplementations?: boolean;
+  /** Relations continuation pin including filter and ordered manual/raw edge membership. */
+  expectedRelationSetId?: string;
   expectedSourceIndexedAt?: string;
   operation: CodeMapQueryOperation;
   /** Optional exact snapshot pin. Service rejects stale/missing identity before querying. */
@@ -111,6 +117,50 @@ export interface CodeMapQueryEnvelope {
 export interface CodeMapRelationEntry {
   relation: CodeRelation;
   node: CodeNode;
+}
+
+interface CompactFactQuality {
+  /** Missing provider metadata remains unknown, never implicitly fresh. */
+  provenance?: readonly CodeFactProvenance[];
+}
+
+interface CompactCodeNode extends CompactFactQuality {
+  id: string;
+  name: string;
+  kind: CodeNodeKind;
+  path?: string;
+  line?: number;
+}
+
+interface CompactCodeRelation extends CompactFactQuality {
+  id: string;
+  kind: CodeRelationKind;
+  from: string;
+  to: string;
+  confidence: number;
+  evidenceCount: number;
+  evidenceTruncated: boolean;
+  evidence: readonly { path: string; line?: number; receiverClass?: string }[];
+}
+
+interface CompactGraphFacts {
+  compact?: true;
+  compactNodes?: readonly CompactCodeNode[];
+  compactRelations?: readonly CompactCodeRelation[];
+}
+
+interface DispatchNavigation {
+  interpretation: "possible_dispatch_not_confirmed_calls";
+  candidates: readonly {
+    anchorNodeId: string;
+    relatedNode: CompactCodeNode;
+    direction: "implementation" | "declaration";
+    relationshipIds: readonly string[];
+    /** Original calls at the related method; endpoints are never rewritten. */
+    relatedCalls: readonly CompactCodeRelation[];
+    relatedCallsTruncated: boolean;
+  }[];
+  truncated: boolean;
 }
 
 export interface CodeMapHierarchyEntry {
@@ -155,15 +205,22 @@ export type CodeMapQueryResult =
     })
   | (CodeMapQueryEnvelope & {
       operation: "relations";
-      node: CodeNode;
+      node?: CodeNode;
+      seedNodeId: string;
       direction: CodeMapQueryDirection;
       semantic?: CodeMapRelationSemantic;
       entries: readonly CodeMapRelationEntry[];
+      totalCount: number;
+      offset: number;
+      returnedCount: number;
+      hasMore: boolean;
+      nextOffset?: number;
+      relationSetId: string;
       /** Count of same-name syntactic object calls whose receiver could not be proved, NOT confirmed calls to this node. */
       unresolvedSameNameCallSiteCount?: number;
       /** True if PHP caller lookup cannot establish completeness. Never interpret empty entries as zero usages. */
       callersMayBeIncomplete?: boolean;
-    })
+    } & CompactGraphFacts)
   | (CodeMapQueryEnvelope & {
       operation: "neighborhood";
       seedNodeIds: readonly string[];
@@ -171,13 +228,14 @@ export type CodeMapQueryResult =
       depth: number;
       nodes: readonly CodeNode[];
       relations: readonly CodeRelation[];
-    })
+    } & CompactGraphFacts)
   | (CodeMapQueryEnvelope & {
       operation: "call_trace";
       seedNodeId: string;
       direction: CodeMapQueryDirection;
       depth: number;
       projectLocalOnly: true;
+      dispatchNavigation?: DispatchNavigation;
       nodes: readonly CodeNode[];
       relations: readonly CodeRelation[];
       externalFilteredNodeCount: number;
@@ -188,13 +246,14 @@ export type CodeMapQueryResult =
       hasMore?: boolean;
       nextOffset?: number;
       compact?: true;
-      compactNodes?: readonly { id: string; name: string; path: string; line?: number }[];
-      compactRelations?: readonly {
+      compactNodes?: readonly ({ id: string; name: string; path: string; line?: number } & CompactFactQuality)[];
+      compactRelations?: readonly ({
+        id: string; kind: CodeRelationKind; confidence: number;
         from: string; to: string;
         evidenceCount: number;
         evidenceTruncated: boolean;
         evidence: readonly { path: string; line?: number; receiverClass?: string }[];
-      }[];
+      } & CompactFactQuality)[];
     });
 
 function normalizeLimit(value: number | undefined): number {
@@ -422,11 +481,153 @@ function semanticRelationFilter(
   }
 }
 
+function compactEvidence(relation: CodeRelation) {
+  const evidence = relation.evidence ?? [];
+  return {
+    evidenceCount: evidence.length,
+    evidenceTruncated: evidence.length > 8,
+    evidence: evidence.slice(0, 8).map(item => ({
+      path: item.location.path,
+      ...(item.location.startLine === undefined ? {} : { line: item.location.startLine }),
+      ...(item.receiverClass ? { receiverClass: item.receiverClass } : {}),
+    })),
+  };
+}
+
+function compactQuality(fact: { provenance?: readonly CodeFactProvenance[] }): CompactFactQuality {
+  return fact.provenance === undefined ? {} : { provenance: fact.provenance };
+}
+
+/** Per-traversal adjacency, never retained across mutable manual overlays. */
+function traversalAdjacency(relations: readonly CodeRelation[], direction: CodeMapQueryDirection, kind?: CodeRelationKind) {
+  const adjacency = new Map<string, CodeRelation[]>();
+  const append = (id: string, relation: CodeRelation) => {
+    const bucket = adjacency.get(id);
+    if (bucket) bucket.push(relation);
+    else adjacency.set(id, [relation]);
+  };
+  for (const relation of relations) {
+    if (kind !== undefined && relation.kind !== kind) continue;
+    if (direction !== "incoming") append(relation.from, relation);
+    if (direction !== "outgoing" && (direction === "incoming" || relation.to !== relation.from)) append(relation.to, relation);
+  }
+  return adjacency;
+}
+
+function compactGraphFacts(nodes: readonly CodeNode[], relations: readonly CodeRelation[]): CompactGraphFacts {
+  return {
+    compact: true,
+    compactNodes: [...new Map(nodes.map(node => [node.id, node])).values()].map(node => ({
+      id: node.id, name: node.name, kind: node.kind,
+      ...compactQuality(node),
+      ...(node.location ? { path: node.location.path } : {}),
+      ...(node.location?.startLine === undefined ? {} : { line: node.location.startLine }),
+    })),
+    compactRelations: relations.map(relation => ({
+      id: relation.id, kind: relation.kind, from: relation.from, to: relation.to,
+      confidence: relation.confidence, ...compactQuality(relation),
+      ...compactEvidence(relation),
+    })),
+  };
+}
+
+/** Expand only explicit method-level hierarchy facts, never same-name or class-level guesses. */
+function dispatchNavigation(
+  graph: CodeGraphSnapshot, nodeById: ReadonlyMap<string, CodeNode>,
+  anchors: readonly CodeNode[], direction: CodeMapQueryDirection, limit: number,
+): DispatchNavigation {
+  if (!anchors.some(node => node.kind === "method" && isProjectLocalTraceNode(node))) {
+    return { interpretation: "possible_dispatch_not_confirmed_calls", candidates: [], truncated: false };
+  }
+  const implementations = new Map<string, CodeRelation[]>();
+  const declarations = new Map<string, CodeRelation[]>();
+  const incoming = new Map<string, CodeRelation[]>();
+  const outgoing = new Map<string, CodeRelation[]>();
+  const append = (map: Map<string, CodeRelation[]>, id: string, relation: CodeRelation) => {
+    const list = map.get(id);
+    if (list) list.push(relation);
+    else map.set(id, [relation]);
+  };
+  const localMethod = (id: string) => {
+    const node = nodeById.get(id);
+    return node?.kind === "method" && isProjectLocalTraceNode(node);
+  };
+  for (const relation of graph.relations) {
+    // User-authored wiring is not provider evidence of a dispatch relationship.
+    if (relation.id.startsWith("manual:") || relation.confidence <= 0
+      || (relation.provenance?.length && !relation.provenance.some(p =>
+        p.providerId !== "manual" && p.freshness !== "stale"))) continue;
+    if ((relation.kind === "implements" || relation.kind === "overrides")
+      && localMethod(relation.from) && localMethod(relation.to)) {
+      append(implementations, relation.to, relation);
+      append(declarations, relation.from, relation);
+    } else if (relation.kind === "calls") {
+      const from = nodeById.get(relation.from), to = nodeById.get(relation.to);
+      if (from && to && isProjectLocalTraceNode(from) && isProjectLocalTraceNode(to)) {
+        append(incoming, relation.to, relation);
+        append(outgoing, relation.from, relation);
+      }
+    }
+  }
+  const candidates: Array<DispatchNavigation["candidates"][number]> = [];
+  let truncated = false;
+  let remainingCalls = limit;
+  const modes = direction === "both" ? ["implementation", "declaration"] as const
+    : direction === "outgoing" ? ["implementation"] as const : ["declaration"] as const;
+  scan: for (const anchor of anchors) {
+    if (!localMethod(anchor.id)) continue;
+    for (const mode of modes) {
+      const down = mode === "implementation";
+      const adjacency = down ? implementations : declarations;
+      const visited = new Set([anchor.id]);
+      const queue: Array<{ id: string; relationshipIds: string[] }> = [{ id: anchor.id, relationshipIds: [] }];
+      for (let cursor = 0; cursor < queue.length; cursor++) {
+        const current = queue[cursor]!;
+        for (const edge of [...(adjacency.get(current.id) ?? [])].sort(relationSort)) {
+          const id = down ? edge.from : edge.to;
+          if (visited.has(id)) continue;
+          if (current.relationshipIds.length >= CODE_MAP_QUERY_MAX_DEPTH) {
+            truncated = true;
+            continue;
+          }
+          if (candidates.length >= limit) {
+            truncated = true;
+            break scan;
+          }
+          visited.add(id);
+          const relationshipIds = [...current.relationshipIds, edge.id];
+          const node = nodeById.get(id)!;
+          const calls = (down ? outgoing : incoming).get(id) ?? [];
+          const selected = [...calls].sort(relationSort).slice(0, remainingCalls);
+          remainingCalls -= selected.length;
+          candidates.push({
+            anchorNodeId: anchor.id,
+            relatedNode: { id, name: node.name, kind: node.kind, path: node.location!.path,
+              ...compactQuality(node),
+              ...(node.location!.startLine === undefined ? {} : { line: node.location!.startLine }) },
+            direction: mode, relationshipIds,
+            relatedCalls: selected.map(relation => ({
+              id: relation.id, kind: relation.kind, from: relation.from, to: relation.to,
+              confidence: relation.confidence, ...compactQuality(relation), ...compactEvidence(relation),
+            })),
+            relatedCallsTruncated: selected.length < calls.length,
+          });
+          queue.push({ id, relationshipIds });
+        }
+      }
+    }
+  }
+  return { interpretation: "possible_dispatch_not_confirmed_calls", candidates, truncated };
+}
+
 export function queryCodeGraph(
   graph: CodeGraphSnapshot,
   providerId: string,
   input: CodeMapQueryInput,
 ): CodeMapQueryResult {
+  if (input.includeImplementations !== undefined && input.operation !== "call_trace") {
+    throw new CodeMapQueryError("code_map_query_invalid", "includeImplementations is supported only for call_trace");
+  }
   const limit = normalizeLimit(input.limit);
   const envelope = {
     projectId: graph.projectId,
@@ -455,6 +656,8 @@ export function queryCodeGraph(
       }
       const files = graph.nodes.filter((node) => node.kind === "file" && node.location?.path);
       const byLanguage = new Map(graph.coverage?.languages.map((item) => [item.language, item] as const) ?? []);
+      const semanticDiagnostics = new Map(graph.coverage?.languages.flatMap(item =>
+        (item.semanticFileDiagnostics ?? []).map(entry => [entry.path, entry.reason] as const)) ?? []);
       const nativePaths = new Set(graph.nodes.filter((node) => node.location?.path
         && node.provenance?.some((item) => item.providerId.startsWith("scip-") && item.freshness !== "stale"))
         .map((node) => node.location!.path));
@@ -479,13 +682,16 @@ export function queryCodeGraph(
           : structural ? "structural" as const : "file-only" as const;
         const providerIds = [...new Set(provenance.map((item) => item.providerId))].sort();
         const coverage = byLanguage.get(language);
+        const diagnostic = semanticDiagnostics.get(path);
         const excludedByScope = analysisLevel !== "semantic"
+          && (diagnostic === "scip_php_outside_composer_scope" || diagnostic === "scip_php_template_excluded"
+          || (coverage?.semanticFileDiagnostics === undefined
           && coverage?.semanticExclusionReason === "provider_project_scope"
           && coverage.semanticEligibleFileCount === coverage.semanticIndexedFileCount
           // The language aggregate cannot identify excluded paths unless all
           // indexed paths have exact native SCIP evidence and counts reconcile.
           && (nativeCountByLanguage.get(language) ?? 0) === coverage.semanticIndexedFileCount
-          && discoveredCountByLanguage.get(language) === coverage.fileCount;
+          && discoveredCountByLanguage.get(language) === coverage.fileCount));
         const providerFailed = analysisLevel !== "semantic" && graph.coverage?.providers.some((provider) =>
           provider.status === "failed" && (provider.languages === undefined || provider.languages.includes(language)));
         const analysisState = excludedByScope ? "excluded" as const
@@ -493,16 +699,20 @@ export function queryCodeGraph(
         const fileType = classifyCodeFileType(path);
         return { path, language, fileType: fileType.type, classificationReason: fileType.reason,
           analysisLevel, analysisState, providerIds,
-          reason: excludedByScope ? "provider_project_scope"
+          reason: excludedByScope ? diagnostic ?? "provider_project_scope"
             : providerFailed ? "provider_failed_language_scope"
               : analysisLevel === "semantic" ? "native_scip_evidence"
-                : analysisLevel === "structural" ? "ast_or_syntax_evidence"
-                  : language === "unknown" ? fileType.reason : "no_verified_structural_or_semantic_evidence",
+                : diagnostic ?? (analysisLevel === "structural" ? "ast_or_syntax_evidence"
+                  : language === "unknown" ? fileType.reason : "no_verified_structural_or_semantic_evidence"),
         };
       });
-      const filterPath = normalizeText(input.path)?.toLowerCase();
+      const filterPath = normalizeText(input.path)?.replaceAll("\\", "/")
+        .replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
       const filterLanguage = normalizeText(input.language)?.toLowerCase();
-      const matched = fileInfo.filter((file) => !filterPath || file.path.toLowerCase().includes(filterPath))
+      const matched = fileInfo.filter((file) => {
+        const path = file.path.replaceAll("\\", "/").toLowerCase();
+        return !filterPath || path === filterPath || path.startsWith(filterPath + "/");
+      })
         .filter((file) => !filterLanguage || file.language === filterLanguage)
         .sort((left, right) => left.path.localeCompare(right.path));
       const page = matched.slice(offset, offset + limit);
@@ -604,6 +814,17 @@ export function queryCodeGraph(
       };
     }
     case "relations": {
+      const offset = input.offset ?? 0;
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        throw new CodeMapQueryError("code_map_query_invalid", "relations offset must be a non-negative safe integer");
+      }
+      if (offset > 0 && (!input.expectedSnapshotId || !input.expectedSourceIndexedAt || !input.expectedRelationSetId)) {
+        throw new CodeMapQueryError("code_map_query_invalid",
+          "relations continuation requires expectedSnapshotId, expectedSourceIndexedAt and expectedRelationSetId");
+      }
+      if (input.expectedSourceIndexedAt && input.expectedSourceIndexedAt !== graph.indexedAt) {
+        throw new CodeMapQueryError("code_map_snapshot_changed", "relations source indexedAt changed");
+      }
       const node = requireNodeById(graph, input.nodeId);
       if (input.semantic !== undefined
         && !(CODE_MAP_RELATION_SEMANTICS as readonly string[]).includes(input.semantic)) {
@@ -646,8 +867,19 @@ export function queryCodeGraph(
         .sort((left, right) => sourceOrderedDependencies
           ? adjacentNodeSort(node.id, nodeById, left, right)
           : relationSort(left, right));
+      // The native snapshot pin does not cover mutable manual edges. Pin the
+      // exact ordered relation membership and normalized filters as well.
+      const relationSetId = createHash("sha256")
+        .update(JSON.stringify([node.id, semantic ?? null, direction,
+          kindSet ? [...kindSet].sort() : null, receiverClass ?? null,
+          sourceOrderedDependencies, matching.map(relation => [relation.id, relation.kind, relation.from, relation.to,
+            ...(relation.id.startsWith("manual:") ? [relation.confidence, relation.evidence, relation.provenance] : [])])]))
+        .digest("hex");
+      if (input.expectedRelationSetId && input.expectedRelationSetId !== relationSetId) {
+        throw new CodeMapQueryError("code_map_snapshot_changed", "relations result set changed");
+      }
       const entries = matching
-        .slice(0, limit)
+        .slice(offset, offset + limit)
         .map((relation) => ({
           relation: receiverClass ? {
             ...relation,
@@ -658,14 +890,21 @@ export function queryCodeGraph(
           } : relation,
           node: nodeById.get(otherNodeId(relation, node.id))!,
         }));
+      const hasMore = offset + entries.length < matching.length;
       return {
         ...envelope,
         operation: "relations",
-        node,
+        seedNodeId: node.id,
+        ...(input.compact === true ? compactGraphFacts([node, ...entries.map(entry => entry.node)],
+          entries.map(entry => entry.relation)) : { node }),
         direction,
         ...(semantic ? { semantic } : {}),
-        entries,
-        truncated: matching.length > limit,
+        entries: input.compact === true ? [] : entries,
+        totalCount: matching.length,
+        offset, returnedCount: entries.length, hasMore,
+        ...(hasMore ? { nextOffset: offset + entries.length } : {}),
+        relationSetId,
+        truncated: hasMore,
         ...(semantic === "callers" && node.kind === "method" && node.language?.toLowerCase() === "php" ? {
           unresolvedSameNameCallSiteCount:
             graph.unresolvedPhpMethodCalls?.find((item) => item.name === node.name.toLowerCase())?.count ?? 0,
@@ -735,14 +974,17 @@ export function queryCodeGraph(
         }
       }
       if (queue.length > 0) truncated = true;
+      const nodes = orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean);
+      const relations = [...selectedRelations.values()];
       return {
         ...envelope,
         operation: "neighborhood",
         seedNodeIds,
         direction,
         depth,
-        nodes: orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean),
-        relations: [...selectedRelations.values()],
+        nodes: input.compact === true ? [] : nodes,
+        relations: input.compact === true ? [] : relations,
+        ...(input.compact === true ? compactGraphFacts(nodes, relations) : {}),
         truncated,
       };
     }
@@ -789,15 +1031,7 @@ export function queryCodeGraph(
         if (input.expectedSourceIndexedAt && input.expectedSourceIndexedAt !== graph.indexedAt) {
           throw new CodeMapQueryError("code_map_snapshot_changed", "call_trace source indexedAt changed");
         }
-        const adjacency = new Map<string, CodeRelation[]>();
-        for (const relation of graph.relations) {
-          if (relation.kind !== "calls") continue;
-          for (const id of [relation.from, relation.to]) {
-            const list = adjacency.get(id) ?? [];
-            list.push(relation);
-            adjacency.set(id, list);
-          }
-        }
+        const adjacency = traversalAdjacency(graph.relations, direction, "calls");
         const visited = new Set([seed.id]);
         const scanned = new Set<string>();
         const filteredNodeIds = new Set<string>();
@@ -840,23 +1074,21 @@ export function queryCodeGraph(
           ...envelope,
           operation: "call_trace", seedNodeId: seed.id, direction, depth,
           projectLocalOnly: true,
+          ...(input.includeImplementations === true ? { dispatchNavigation:
+            dispatchNavigation(graph, nodeById, pageNodes, direction, limit) } : {}),
           nodes: input.compact === true ? [] : pageNodes,
           relations: input.compact === true ? [] : page,
           ...(input.compact === true ? {
             compact: true as const,
             compactNodes: pageNodes.map((node) => ({
               id: node.id, name: node.name, path: node.location!.path,
+              ...compactQuality(node),
               ...(node.location!.startLine === undefined ? {} : { line: node.location!.startLine }),
             })),
             compactRelations: page.map((relation) => ({
-              from: relation.from, to: relation.to,
-              evidenceCount: relation.evidence?.length ?? 0,
-              evidenceTruncated: (relation.evidence?.length ?? 0) > 8,
-              evidence: (relation.evidence ?? []).slice(0, 8).map((item) => ({
-                path: item.location.path,
-                ...(item.location.startLine === undefined ? {} : { line: item.location.startLine }),
-                ...(item.receiverClass ? { receiverClass: item.receiverClass } : {}),
-              })),
+              id: relation.id, kind: relation.kind, from: relation.from, to: relation.to,
+              confidence: relation.confidence, ...compactQuality(relation),
+              ...compactEvidence(relation),
             })),
           } : {}),
           offset, returnedCount: page.length, hasMore,
@@ -878,10 +1110,11 @@ export function queryCodeGraph(
       traversal: while (queue.length > 0) {
         const current = queue.shift()!;
         if (current.depth >= depth) continue;
+        // Filter once: do not allocate a full calls-only array on every hop.
         const adjacent = graph.relations
-          .filter((relation) => relation.kind === "calls")
-          .filter((relation) => relation.from === current.nodeId || relation.to === current.nodeId)
-          .filter((relation) => directionAllows(relation, current.nodeId, direction))
+          .filter((relation) => relation.kind === "calls"
+            && directionAllows(relation, current.nodeId, direction)
+            && (relation.from === current.nodeId || relation.to === current.nodeId))
           .sort((left, right) => adjacentNodeSort(current.nodeId, nodeById, left, right));
 
         for (const relation of adjacent) {
@@ -921,6 +1154,8 @@ export function queryCodeGraph(
         direction,
         depth,
         projectLocalOnly: true,
+        ...(input.includeImplementations === true ? { dispatchNavigation:
+          dispatchNavigation(graph, nodeById, orderedNodeIds.map(id => nodeById.get(id)!).filter(Boolean), direction, limit) } : {}),
         nodes: orderedNodeIds.map((nodeId) => nodeById.get(nodeId)!).filter(Boolean),
         relations: [...selectedRelations.values()],
         externalFilteredNodeCount: filteredNodeIds.size,

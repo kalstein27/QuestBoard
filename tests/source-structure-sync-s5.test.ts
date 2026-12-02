@@ -102,6 +102,7 @@ function tool<T>(ctx: Context, name: string, args: unknown): T {
 }
 type CandidateResult = { candidates: {
   projectId: string; snapshotId: string; sourceIndexedAt: string; offset: number;
+  queryId: string;
   nodes: Array<{ id: string; pathPrefix: string }>;
   hasMore: boolean; truncated: boolean; candidateCount: number; limit: number;
 } };
@@ -218,6 +219,37 @@ test("S5 candidate/list and preview parity across HTTP, MCP, CLI and direct agen
     } finally { await h.close(); }
   });
 });
+test("explicit grouping depth is consistent across HTTP, MCP, CLI and Flow preview", async () => {
+  await fixture(async ctx => {
+    const h = await http(ctx);
+    try {
+      const p = prepare(ctx);
+      const viaHttp = await h.get(route(ctx.projectId, "candidates") + "?directoryDepth=2");
+      const viaMcp = await mcpCall(ctx.runtime, "questboard_list_source_structure_candidates",
+        { projectId: ctx.projectId, directoryDepth: 2 });
+      const viaCli = await cli(ctx.runtime, ["source-structure-candidates", "--project", ctx.projectId, "--directory-depth", "2"]);
+      assert.equal(viaHttp.status, 200);
+      assert.equal(viaMcp.isError, false);
+      assert.equal(viaCli.exitCode, 0);
+      assert.equal(viaHttp.body.candidates.directoryDepth, 2);
+      assert.deepEqual(viaHttp.body, viaMcp.body);
+      assert.deepEqual(viaHttp.body, viaCli.body);
+      const args = { ...p.args, directoryDepth: 2,
+        selectedSubsystemIds: viaHttp.body.candidates.nodes.map((node: {id: string}) => node.id) };
+      const hp = await h.post(route(ctx.projectId, "preview"), args);
+      const mp = await mcpCall(ctx.runtime, "questboard_preview_source_structure_flow_sync", args);
+      const cp = await cli(ctx.runtime, ["source-structure-preview", ...flags(args), "--directory-depth", "2"]);
+      assert.equal(hp.status, 200);
+      assert.equal(mp.isError, false);
+      assert.equal(cp.exitCode, 0);
+      assert.deepEqual(hp.body, mp.body);
+      assert.deepEqual(hp.body, cp.body);
+      assert.notEqual(hp.body.preview.selectionFingerprint, p.preview.selectionFingerprint);
+      assert.equal(ctx.repository.listInvestigationNodes(ctx.projectId).length, 0);
+    } finally { await h.close(); }
+  });
+});
+
 test("S5 default apply fails closed on HTTP, MCP and CLI even with spoofed actor headers", async () => {
   await fixture(async (ctx) => {
     const p = prepare(ctx); const req = applyFields(p, "s5-denied-apply-01");
@@ -342,6 +374,7 @@ test("S5 bounded candidate pagination retains pins; legacy six-role names and sc
     const second = tool<CandidateResult>(ctx, "questboard_list_source_structure_candidates", {
       projectId: ctx.projectId, limit: 1, offset: 1,
       expectedSnapshotId: first.snapshotId, expectedSourceIndexedAt: first.sourceIndexedAt,
+      expectedQueryId: first.queryId,
     }).candidates;
     assert.equal(second.nodes.length, 1);
     assert.notEqual(second.nodes[0]?.id, first.nodes[0]?.id);

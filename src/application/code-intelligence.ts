@@ -96,6 +96,11 @@ export interface CodeLanguageCoverage {
   semanticExclusionReason?: "provider_project_scope";
   /** Bounded, provider-reported counts of eligible files without complete semantic coverage. */
   semanticFileGapReasons?: readonly { reason: string; fileCount: number }[];
+  /** Exact provider scope/document gaps, retained for paged file lookup rather than status output. */
+  semanticFileDiagnostics?: readonly {
+    path: string;
+    reason: "scip_php_document_missing" | "scip_php_outside_composer_scope" | "scip_php_template_excluded";
+  }[];
   /** Diagnostic only: complete-file counts above retain their existing strict meaning. */
   semanticFunctionDiagnostics?: {
     attemptedCount: number;

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { BoardEntityType } from "../core/domain.js";
 import type { FlowWorkGroup } from "../core/domain.js";
 import type { InvestigationGraphSnapshot } from "./quest-board-service.js";
+import type { FlowDomGeometry } from "../adapters/mcp/flow-capture.js";
 
 /** Scene coordinates are CSS pixels in the unscaled Flow canvas. */
 export type FlowLayoutEntityType = BoardEntityType | "flow_work_group";
@@ -36,8 +37,8 @@ export interface FlowLayoutElement {
   y: number;
   width: number;
   height: number;
-  sizeSource: "persisted" | "estimated";
-  positionSource: "persisted" | "estimated";
+  sizeSource: "persisted" | "estimated" | "browser_dom";
+  positionSource: "persisted" | "estimated" | "browser_dom";
   groupId?: string;
   parentGroupId?: string;
   revision?: number;
@@ -117,7 +118,14 @@ export function detectFlowLayoutOverlaps(elements: FlowLayoutElement[]): FlowLay
   for (const card of cards.slice(0, 500)) {
     for (const group of groups.slice(0, 500)) {
       if (card.groupId && isAncestor(group.entityId, card.groupId)) {
-        if (card.groupId === group.entityId && !contains(group, card)) {
+        // An estimated height is not proof that a member extends beyond its
+        // group. Report definite coordinate/width escapes, or use actual DOM
+        // rectangles when available. Collapsed groups deliberately hide bounds.
+        const definitelyOutside = card.x < group.x || card.y < group.y ||
+          card.x + card.width > group.x + group.width ||
+          card.y >= group.y + group.height;
+        if (!group.collapsed && card.groupId === group.entityId &&
+            (card.sizeSource === "browser_dom" ? !contains(group, card) : definitelyOutside)) {
           add(card.entityId, group.entityId, "card_outside_group");
         }
       } else if (intersects(card, group)) {
@@ -286,11 +294,113 @@ export function flowLayoutScene(
   };
 }
 
+/** Overlay a *complete* browser DOM measurement onto one scene. Never merge a
+ * partial or duplicate measurement with estimated dimensions, which could
+ * silently create incorrect collision and group-boundary conclusions. */
+export function withMeasuredFlowGeometry(
+  scene: FlowLayoutScene,
+  measured: FlowDomGeometry,
+): FlowLayoutScene {
+  const expected = new Map(scene.elements.map(e => [e.entityType + ":" + e.entityId, e]));
+  const seen = new Set<string>();
+  const rectangles = [
+    ...measured.cards.map(card => ({ ...card })),
+    ...measured.groups.map(group => ({ ...group, entityType: "flow_work_group" })),
+  ];
+  if (rectangles.length !== expected.size) throw new TypeError("Browser Flow geometry is incomplete");
+  const bounds = new Map<string, { x: number; y: number; width: number; height: number }>();
+  for (const item of rectangles) {
+    const key = item.entityType + ":" + item.entityId;
+    if (!expected.has(key) || seen.has(key) ||
+      ![item.x, item.y, item.width, item.height].every(Number.isFinite) ||
+      item.width <= 0 || item.height <= 0 || item.width > 20_000 || item.height > 20_000 ||
+      Math.abs(item.x) > 20_000 || Math.abs(item.y) > 20_000) {
+      throw new TypeError("Browser Flow geometry contains an invalid or duplicate entity");
+    }
+    seen.add(key);
+    bounds.set(key, item);
+  }
+  const elements = scene.elements.map(element => ({
+    ...element,
+    ...bounds.get(element.entityType + ":" + element.entityId)!,
+    sizeSource: "browser_dom" as const,
+    positionSource: "browser_dom" as const,
+  }));
+  const minX = Math.min(0, ...elements.map(e => e.x));
+  const minY = Math.min(0, ...elements.map(e => e.y));
+  const maxX = Math.max(measured.viewport.width, ...elements.map(e => e.x + e.width));
+  const maxY = Math.max(1000, ...elements.map(e => e.y + e.height));
+  return {
+    ...scene, elements, overlaps: detectFlowLayoutOverlaps(elements),
+    bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+  };
+}
+
 export interface FlowArrangeOptions {
   mode: "grid" | "flow";
   groupId?: string;
   columns?: number;
   resizeGroup?: boolean;
+}
+
+/** Condense directed feedback loops before layering. Kahn's algorithm on raw
+ * nodes cannot rank any downstream node of a cycle, even when its edge is
+ * acyclic. SCCs keep those downstream dependencies flowing left-to-right. */
+function directedBlockLevels(
+  ids: readonly string[], targets: ReadonlyMap<string, ReadonlySet<string>>,
+): { levels: Map<string, number>; cycles: number } {
+  let nextIndex = 0;
+  const index = new Map<string, number>(), low = new Map<string, number>();
+  const stack: string[] = [], active = new Set<string>(), components: string[][] = [];
+  const visit = (id: string): void => {
+    const current = nextIndex++;
+    index.set(id, current); low.set(id, current);
+    stack.push(id); active.add(id);
+    for (const next of targets.get(id) ?? []) {
+      if (!index.has(next)) {
+        visit(next);
+        low.set(id, Math.min(low.get(id)!, low.get(next)!));
+      } else if (active.has(next)) {
+        low.set(id, Math.min(low.get(id)!, index.get(next)!));
+      }
+    }
+    if (low.get(id) === current) {
+      const component: string[] = [];
+      let member: string;
+      do {
+        member = stack.pop()!;
+        active.delete(member);
+        component.push(member);
+      } while (member !== id);
+      components.push(component);
+    }
+  };
+  for (const id of ids) if (!index.has(id)) visit(id);
+  const owner = new Map<string, number>();
+  components.forEach((members, id) => members.forEach(member => owner.set(member, id)));
+  const edges = components.map(() => new Set<number>());
+  const incoming = components.map(() => 0);
+  for (const id of ids) for (const target of targets.get(id) ?? []) {
+    const from = owner.get(id)!, to = owner.get(target)!;
+    if (from !== to && !edges[from]!.has(to)) {
+      edges[from]!.add(to);
+      incoming[to]!++;
+    }
+  }
+  const depths = components.map(() => 0);
+  const queue = incoming.flatMap((count, id) => count === 0 ? [id] : []);
+  for (let head = 0; head < queue.length; head++) {
+    const from = queue[head]!;
+    for (const to of edges[from]!) {
+      depths[to] = Math.max(depths[to]!, depths[from]! + 1);
+      incoming[to]!--;
+      if (incoming[to] === 0) queue.push(to);
+    }
+  }
+  return {
+    levels: new Map(ids.map(id => [id, depths[owner.get(id)!]!])),
+    cycles: components.filter(component => component.length > 1).length,
+  };
 }
 
 export function planFlowArrangement(
@@ -381,33 +491,21 @@ export function planFlowArrangement(
 
     if (options.mode === "flow" && scene.graphMode) {
       const ids = new Set(blocks.map(block => block.entityId));
-      const incoming = new Map(blocks.map(block => [block.entityId, 0]));
       const targets = new Map(blocks.map(block => [block.entityId, new Set<string>()]));
       for (const edge of scene.connections) {
         const from = toDirectBlock(edge.fromNodeId, parent);
         const to = toDirectBlock(edge.toNodeId, parent);
         if (!from || !to || from === to || !ids.has(from) || !ids.has(to)) continue;
-        if (!targets.get(from)!.has(to)) {
-          targets.get(from)!.add(to);
-          incoming.set(to, incoming.get(to)! + 1);
-        }
+        targets.get(from)!.add(to);
       }
-      const levels = new Map<string, number>();
-      const queue = blocks.filter(b => incoming.get(b.entityId) === 0).map(b => b.entityId);
-      for (const id of queue) levels.set(id, 0);
-      while (queue.length) {
-        const id = queue.shift()!;
-        for (const next of targets.get(id) ?? []) {
-          levels.set(next, Math.max(levels.get(next) ?? 0, (levels.get(id) ?? 0) + 1));
-          incoming.set(next, incoming.get(next)! - 1);
-          if (incoming.get(next) === 0) queue.push(next);
-        }
-      }
-      const cycleLevel = levels.size ? Math.max(...levels.values()) + 1 : 0;
+      const { levels, cycles } = directedBlockLevels(blocks.map(b => b.entityId), targets);
+      if (cycles) warnings.push(
+        `Directed Flow has ${cycles} feedback cycle(s) in ${parent?.title ?? "the project"}; ` +
+        "nodes within each cycle share one column because not every cycle arrow can point right.");
       const bottoms = new Map<number, number>();
       for (const block of [...blocks].sort((a, b) =>
-        (levels.get(a.entityId) ?? cycleLevel) - (levels.get(b.entityId) ?? cycleLevel) || order(a, b))) {
-        const col = levels.get(block.entityId) ?? cycleLevel;
+        levels.get(a.entityId)! - levels.get(b.entityId)! || order(a, b))) {
+        const col = levels.get(block.entityId)!;
         const y = bottoms.get(col) ?? startY;
         result.set(block.entityId, { x: startX + col * stepX, y });
         bottoms.set(col, y + block.height + gapY);
@@ -446,7 +544,11 @@ export function planFlowArrangement(
   const parents: Array<FlowLayoutElement | undefined> = [
     ...[...groups].sort((a, b) => depth(b) - depth(a)), undefined,
   ];
-  for (const parent of parents) {
+  // Full directed layouts have already packed every block in disjoint
+  // left-to-right layers (after child sizes are final). A second, coordinate-
+  // ordered rightward push can reverse a previously valid directed group edge.
+  // Scoped layouts still need to move neighboring, untouched groups apart.
+  for (const parent of options.mode === "flow" && !selected ? [] : parents) {
     const siblings = childGroups(parent).sort((a, b) =>
       Number(protectedIds.has(b.entityId)) - Number(protectedIds.has(a.entityId)) || order(a, b));
     const placed: FlowLayoutElement[] = [];
@@ -459,6 +561,30 @@ export function planFlowArrangement(
       placed.push(sibling);
     }
     if (parent) growToChildren(parent);
+  }
+  if (options.mode === "grid" && scene.graphMode && scene.connections.length) {
+    warnings.push("Grid layout does not preserve arrow direction; use mode=flow for directed connections.");
+  }
+  if (options.mode === "flow" && selected) {
+    // Scoped collision repair moves neighboring groups but cannot globally
+    // reorder their directed dependencies. Fail closed if that repair would
+    // introduce a new reversed arrow; an entire-project Flow pass can solve it.
+    const backward = (from: FlowLayoutElement, to: FlowLayoutElement) =>
+      from.x + from.width / 2 > to.x + to.width / 2;
+    let unresolved = 0;
+    for (const edge of scene.connections) {
+      const from = cardsById.get(edge.fromNodeId), to = cardsById.get(edge.toNodeId);
+      const previousFrom = original.get("investigation_node:" + edge.fromNodeId);
+      const previousTo = original.get("investigation_node:" + edge.toNodeId);
+      if (!from || !to || !previousFrom || !previousTo || !backward(from, to)) continue;
+      if (!backward(previousFrom, previousTo)) {
+        throw new TypeError(
+          "Scoped Flow arrangement would reverse a directed connection; use whole-project mode=flow.");
+      }
+      unresolved++;
+    }
+    if (unresolved) warnings.push(
+      `Scoped Flow leaves ${unresolved} pre-existing leftward connection(s); use whole-project mode=flow.`);
   }
   const changes: FlowLayoutChange[] = elements.flatMap(element => {
     const prev = original.get(element.entityType + ":" + element.entityId)!;
@@ -473,7 +599,6 @@ export function planFlowArrangement(
         ? { expectedRevision: element.revision } : {}),
     }];
   });
-  if (changes.length > 100) throw new TypeError("Arrange at most 100 elements at once; use groupId to scope the layout");
   const before = new Set(scene.overlaps.map(c => [c.kind, ...[c.firstId, c.secondId].sort()].join(":")));
   const after = detectFlowLayoutOverlaps(elements);
   const introduced = after.filter(c => !before.has([c.kind, ...[c.firstId, c.secondId].sort()].join(":")));

@@ -290,6 +290,8 @@ test("subsystem discovery pages the full deterministic universe and pins offset 
     assert.deepEqual(firstSubsystemPage.body.query.nodes, boundedGet.body.subsystems.nodes);
     const pinnedIndexedAt = firstSubsystemPage.body.query.sourceIndexedAt as string;
     const pinnedSnapshotId = firstSubsystemPage.body.query.snapshotId as string;
+    const pinnedQueryId = firstSubsystemPage.body.query.queryId as string;
+    assert.equal(boundedGet.body.subsystems.queryIds.subsystems, pinnedQueryId);
     assert.ok(pinnedSnapshotId);
 
     const secondSubsystemPage = await json(queryUrl, {
@@ -297,6 +299,7 @@ test("subsystem discovery pages the full deterministic universe and pins offset 
       body: JSON.stringify({
         operation: "list_subsystems",
         offset: 12,
+        expectedQueryId: pinnedQueryId,
         expectedSourceIndexedAt: pinnedIndexedAt,
         expectedSnapshotId: pinnedSnapshotId,
       }),
@@ -336,6 +339,9 @@ test("subsystem discovery pages the full deterministic universe and pins offset 
       body: JSON.stringify({
         operation: "list_relations",
         relationKinds: ["calls"],
+        fromPathPrefix: "src/p",
+        toPathPrefix: "src/p",
+        expectedQueryId: firstRelationPage.body.query.queryId,
         offset: 24,
         expectedSourceIndexedAt: pinnedIndexedAt,
         expectedSnapshotId: pinnedSnapshotId,
@@ -372,17 +378,21 @@ test("subsystem discovery pages the full deterministic universe and pins offset 
     assert.deepEqual(mcpRelationPayload.query, firstRelationPage.body.query);
     const mcpPinnedPage = await mcp(baseUrl, 13, "tools/call", {
       name: "questboard_query_code_map_subsystems",
-      arguments: { projectId: project.id, operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId },
+      arguments: { projectId: project.id, operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId, expectedQueryId: pinnedQueryId },
     });
     const mcpPinnedPayload = JSON.parse((mcpPinnedPage.result.content as Array<{ text: string }>)[0]?.text ?? "{}");
     assert.deepEqual(mcpPinnedPayload.query, secondSubsystemPage.body.query);
     const mcpPinnedRelations = await mcp(baseUrl, 14, "tools/call", {
       name: "questboard_query_code_map_subsystems",
-      arguments: { projectId: project.id, operation: "list_relations", relationKinds: ["calls"], offset: 24, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId },
+      arguments: { projectId: project.id, operation: "list_relations", relationKinds: ["calls"], fromPathPrefix: "src/p", toPathPrefix: "src/p", offset: 24, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId, expectedQueryId: firstRelationPage.body.query.queryId },
     });
     const mcpPinnedRelationsPayload = JSON.parse((mcpPinnedRelations.result.content as Array<{ text: string }>)[0]?.text ?? "{}");
     assert.deepEqual(mcpPinnedRelationsPayload.query, secondRelationPage.body.query);
     const failures: Array<{ invalid: Record<string, unknown>; code: string; status: number }> = [
+      { invalid: { operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId }, code: "code_map_query_invalid", status: 400 },
+      { invalid: { operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId, expectedQueryId: pinnedQueryId, directoryDepth: 4 }, code: "code_map_snapshot_changed", status: 409 },
+      { invalid: { operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId, expectedQueryId: pinnedQueryId, pathPrefix: "src/p13" }, code: "code_map_snapshot_changed", status: 409 },
+      { invalid: { operation: "list_relations", offset: 24, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: pinnedSnapshotId, expectedQueryId: firstRelationPage.body.query.queryId, relationKinds: ["calls"] }, code: "code_map_snapshot_changed", status: 409 },
       { invalid: { operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt }, code: "code_map_query_invalid", status: 400 },
       { invalid: { operation: "list_subsystems", offset: 12, expectedSnapshotId: pinnedSnapshotId }, code: "code_map_query_invalid", status: 400 },
       { invalid: { operation: "list_subsystems", offset: 12, expectedSourceIndexedAt: pinnedIndexedAt, expectedSnapshotId: "wrong" }, code: "code_map_snapshot_changed", status: 409 },
@@ -443,7 +453,7 @@ test("subsystem exact page pin rejects a different raw graph at the same indexed
   await service.refresh({ projectId: "phase8", rootPath: "/workspace/phase8" });
   const first = service.querySourceSubsystems("phase8", { operation: "list_subsystems" });
   assert.ok(first.snapshotId);
-  const pinned = { operation: "list_subsystems" as const, offset: 12, expectedSourceIndexedAt: first.sourceIndexedAt, expectedSnapshotId: first.snapshotId };
+  const pinned = { operation: "list_subsystems" as const, offset: 12, expectedSourceIndexedAt: first.sourceIndexedAt, expectedSnapshotId: first.snapshotId, expectedQueryId: first.queryId };
   assert.equal(service.querySourceSubsystems("phase8", pinned).returnedCount, 2);
   await service.refresh({ projectId: "phase8", rootPath: "/workspace/phase8" });
   const changed = service.querySourceSubsystems("phase8", { operation: "list_subsystems" });

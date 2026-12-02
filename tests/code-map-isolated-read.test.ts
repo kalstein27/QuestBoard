@@ -210,6 +210,16 @@ test("P2 Web/HTTP and direct agent bounded queries agree without daemon graph hy
     const status = await statusResp.json() as { codeMap: { indexed: boolean; nodeCount: number } };
     assert.equal(status.codeMap.indexed, true);
     assert.ok(status.codeMap.nodeCount > 0);
+    const providerResp = await fetch(base+"/providers");
+    assert.equal(providerResp.status, 200, "capabilities must not hydrate the daemon");
+    const providers = await providerResp.json() as { capabilities: { indexed: boolean; providers: unknown[] } };
+    assert.equal(providers.capabilities.indexed, true);
+    assert.ok(providers.capabilities.providers.length > 0);
+    const agentProviders = await executeQuestBoardAgentTool(
+      { service, codeMapService: parent }, "questboard_get_code_map_provider_capabilities",
+      { projectId: project.id },
+    );
+    assert.deepEqual(agentProviders, providers);
     const bootstrapResp = await fetch(base);
     assert.equal(bootstrapResp.status, 200);
     const bootstrap = await bootstrapResp.json() as {

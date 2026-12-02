@@ -9,7 +9,7 @@ import {
 } from "../src/index.js";
 import type { ActorRef } from "../src/index.js";
 import type { FlowLayoutChange, FlowLayoutElement } from "../src/application/flow-visual-layout.js";
-import { detectFlowLayoutOverlaps, flowLayoutScene } from "../src/application/flow-visual-layout.js";
+import { detectFlowLayoutOverlaps, flowLayoutScene, withMeasuredFlowGeometry } from "../src/application/flow-visual-layout.js";
 
 const actor: ActorRef = { id: "agent:layout", provider: "test-agent" };
 type VisualRead = {
@@ -46,6 +46,46 @@ test("MCP estimated card height ignores descriptions hidden from Flow cards", ()
   } finally { f.repo.close(); }
 });
 
+test("estimated card height does not falsely assert group escape; DOM measurements correct both dimensions and boundaries", () => {
+  const f = fixture();
+  try {
+    f.service.setBoardPosition(f.project.id, {
+      entityType: "investigation_node", entityId: f.capture.id, x: 40, y: 60,
+    }, actor);
+    const scene = flowLayoutScene(f.project.id, f.service.getInvestigationGraph(f.project.id));
+    const before = scene.elements.find(e => e.entityId === f.capture.id)!;
+    assert.ok(before.y + before.height > f.group.y + f.group.height,
+      "fixture: estimated height extends beyond the group");
+    assert.equal(scene.overlaps.some(o => o.kind === "card_outside_group" && o.firstId === f.capture.id),
+      false, "a guessed height alone must not assert a definite group-boundary violation");
+    const geometry = {
+      kind: "flow_dom_geometry" as const,
+      viewport: { width: 1440, height: 900 },
+      geometry: { unit: "unscaled_canvas_css_px" as const, source: "browser_dom" as const },
+      cards: scene.elements.filter(e => e.entityType !== "flow_work_group").map(e =>
+        ({ entityType: e.entityType, entityId: e.entityId, x: e.x, y: e.y,
+          width: e.width, height: e.entityId === f.capture.id ? 120 : e.height })),
+      groups: scene.elements.filter(e => e.entityType === "flow_work_group").map(e =>
+        ({ entityId: e.entityId, x: e.x, y: e.y, width: e.width, height: e.height })),
+    };
+    const measured = withMeasuredFlowGeometry(scene, geometry);
+    const card = measured.elements.find(e => e.entityId === f.capture.id)!;
+    assert.equal(card.height, 120);
+    assert.equal(card.sizeSource, "browser_dom");
+    assert.equal(measured.overlaps.some(o => o.kind === "card_outside_group" && o.firstId === f.capture.id),
+      false);
+    const outside = withMeasuredFlowGeometry(scene, { ...geometry,
+      cards: geometry.cards.map(e => e.entityId === f.capture.id ? { ...e, height: 200 } : e) });
+    assert.equal(outside.overlaps.some(o => o.kind === "card_outside_group" && o.firstId === f.capture.id),
+      true, "real DOM overflow must be detected");
+    assert.throws(() => withMeasuredFlowGeometry(scene, { ...geometry, cards: geometry.cards.slice(1) }),
+      /incomplete/);
+    assert.throws(() => withMeasuredFlowGeometry(scene, { ...geometry,
+      cards: geometry.cards.map(e => e.entityId === f.capture.id ? { ...e, height: -1 } : e),
+    }), /invalid/);
+  } finally { f.repo.close(); }
+});
+
 test("Flow overlap count distinguishes sibling groups, membership and parent boundaries", () => {
   const f = fixture();
   try {
@@ -58,6 +98,9 @@ test("Flow overlap count distinguishes sibling groups, membership and parent bou
       parentGroupId: f.group.id, x: 60, y: 170, width: 240, height: 160,
     }, actor);
     f.service.updateFlowWorkGroup(f.group.id, { height: 180 }, actor);
+    f.service.setBoardPosition(f.project.id, {
+      entityType: "investigation_node", entityId: f.encode.id, x: 80, y: 230,
+    }, actor);
     const scene = flowLayoutScene(f.project.id, f.service.getInvestigationGraph(f.project.id));
     assert.ok(scene.overlaps.some(c => c.kind === "group_group" &&
       [c.firstId, c.secondId].includes(adjacent.id)));
@@ -327,6 +370,130 @@ test("directed Flow preview puts upstream nodes left of downstream nodes and doe
   } finally { f.repo.close(); }
 });
 
+test("global directed Flow follows arrows through nested and sibling groups, regardless of original placement", () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Directed groups" }, actor);
+    const sourceGroup = service.createFlowWorkGroup({
+      projectId: project.id, title: "Source root", x: 1200, y: 600, width: 500, height: 500,
+    }, actor);
+    const nested = service.createFlowWorkGroup({
+      projectId: project.id, title: "Nested producer", parentGroupId: sourceGroup.id,
+      x: 1250, y: 700, width: 380, height: 260,
+    }, actor);
+    const middleGroup = service.createFlowWorkGroup({
+      projectId: project.id, title: "Middle root", x: 60, y: 70, width: 480, height: 400,
+    }, actor);
+    const endGroup = service.createFlowWorkGroup({
+      projectId: project.id, title: "End root", x: 600, y: 80, width: 480, height: 400,
+    }, actor);
+    const nodes = ["A", "B", "C"].map(title =>
+      service.createInvestigationNode({ projectId: project.id, title }, actor));
+    for (const [node, group] of [[nodes[0]!, nested], [nodes[1]!, middleGroup], [nodes[2]!, endGroup]] as const) {
+      service.setFlowWorkGroupMembership({
+        groupId: group.id, entityType: "investigation_node", entityId: node.id,
+      }, actor);
+    }
+    for (let i = 0; i < nodes.length - 1; i++) {
+      const output = service.createInvestigationItem({ nodeId: nodes[i]!.id, title: "next" }, actor);
+      service.createInvestigationItemLink({ fromItemId: output.id, toNodeId: nodes[i + 1]!.id }, actor);
+    }
+    const scene = flowLayoutScene(project.id, service.getInvestigationGraph(project.id));
+    const plan = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow",
+    }) as Plan;
+    const moves = new Map(plan.changes.map(change => [change.entityId, change]));
+    const final = (id: string) => {
+      const original = scene.elements.find(element => element.entityId === id)!;
+      return { ...original, ...moves.get(id) };
+    };
+    assert.ok(final(sourceGroup.id).x < final(middleGroup.id).x);
+    assert.ok(final(middleGroup.id).x < final(endGroup.id).x);
+    assert.ok(final(nodes[0]!.id).x < final(nodes[1]!.id).x);
+    assert.ok(final(nodes[1]!.id).x < final(nodes[2]!.id).x);
+    assert.ok(final(sourceGroup.id).x + final(sourceGroup.id).width < final(middleGroup.id).x);
+    assert.deepEqual(detectFlowLayoutOverlaps(scene.elements.map(e => final(e.entityId)))
+      .filter(o => o.kind === "group_group" || o.kind === "group_outside_parent"), []);
+    assert.equal(service.getFlowWorkGroup(sourceGroup.id).x, 1200, "preview cannot write");
+  } finally { repo.close(); }
+});
+
+test("Flow identifies feedback cycles and places downstream nodes after the cycle", () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Feedback cycle" }, actor);
+    const groups = ["A", "B", "C"].map((title, i) =>
+      service.createFlowWorkGroup({
+        projectId: project.id, title: "Group " + title, x: 850 - i * 370, y: 80,
+        width: 340, height: 320,
+      }, actor));
+    const nodes = groups.map((g, i) => {
+      const card = service.createInvestigationNode({ projectId: project.id, title: "Node " + i }, actor);
+      service.setFlowWorkGroupMembership({
+        groupId: g.id, entityType: "investigation_node", entityId: card.id,
+      }, actor);
+      return card;
+    });
+    const connect = (from: number, to: number) => {
+      const output = service.createInvestigationItem({ nodeId: nodes[from]!.id, title: "to " + to }, actor);
+      service.createInvestigationItemLink({ fromItemId: output.id, toNodeId: nodes[to]!.id }, actor);
+    };
+    connect(0, 1); connect(1, 0); connect(1, 2);
+    const scene = flowLayoutScene(project.id, service.getInvestigationGraph(project.id));
+    const plan = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow",
+    }) as Plan;
+    const changed = new Map(plan.changes.map(c => [c.entityId, c]));
+    const x = (id: string) => changed.get(id)?.x ?? scene.elements.find(e => e.entityId === id)!.x;
+    assert.equal(x(groups[0]!.id), x(groups[1]!.id), "cycle blocks share one rank");
+    assert.ok(x(groups[2]!.id) > x(groups[0]!.id), "outgoing edge must remain rightward");
+    assert.ok(x(nodes[2]!.id) > x(nodes[0]!.id));
+    assert.ok(plan.warnings.some(w => w.includes("feedback cycle")));
+    const grid = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "grid",
+    }) as Plan;
+    assert.ok(grid.warnings.some(w => w.includes("Grid layout does not preserve arrow direction")));
+  } finally { repo.close(); }
+});
+
+test("scoped Flow refuses to create a new reversed arrow while resolving sibling overlaps", () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Scoped direction safety" }, actor);
+    const upstream = service.createFlowWorkGroup({
+      projectId: project.id, title: "Upstream", x: 150, y: 80, width: 330, height: 300,
+    }, actor);
+    const downstream = service.createFlowWorkGroup({
+      projectId: project.id, title: "Downstream", x: 360, y: 80, width: 340, height: 300,
+    }, actor);
+    const source = service.createInvestigationNode({ projectId: project.id, title: "Source" }, actor);
+    const target = service.createInvestigationNode({ projectId: project.id, title: "Target" }, actor);
+    for (const [node, group, x] of [[source, upstream, 170], [target, downstream, 400]] as const) {
+      service.setFlowWorkGroupMembership({
+        groupId: group.id, entityType: "investigation_node", entityId: node.id,
+      }, actor);
+      service.setBoardPosition(project.id, {
+        entityType: "investigation_node", entityId: node.id, x, y: 180,
+      }, actor);
+    }
+    const output = service.createInvestigationItem({ nodeId: source.id, title: "next" }, actor);
+    service.createInvestigationItemLink({ fromItemId: output.id, toNodeId: target.id }, actor);
+    assert.throws(() => run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow", groupId: downstream.id,
+    }), /Scoped Flow arrangement would reverse a directed connection/);
+    const global = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow",
+    }) as Plan;
+    const scene = flowLayoutScene(project.id, service.getInvestigationGraph(project.id));
+    const changes = new Map(global.changes.map(c => [c.entityId, c]));
+    const x = (id: string) => changes.get(id)?.x ?? scene.elements.find(e => e.entityId === id)!.x;
+    assert.ok(x(source.id) < x(target.id), "global layout can keep the directed connection rightward");
+  } finally { repo.close(); }
+});
+
 test("layout writes reject stale scenes, invalid foreign entities and duplicate operations atomically", () => {
   const f = fixture();
   try {
@@ -361,4 +528,100 @@ test("layout writes reject stale scenes, invalid foreign entities and duplicate 
     assert.equal(capture?.x, 40, "prevalidation and transaction must preserve original position");
     assert.equal(f.service.getFlowWorkGroup(f.group.id).x, 20);
   } finally { f.repo.close(); }
+});
+
+test("180-node project preview pages all changes and applies one full directed arrangement atomically", () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Large directed project" }, actor);
+    const groups = Array.from({ length: 4 }, (_, i) =>
+      service.createFlowWorkGroup({
+        projectId: project.id, title: "Stage " + i,
+        x: 1200 - i * 340, y: 80, width: 360, height: 300,
+      }, actor));
+    const firstInGroup: string[] = [];
+    for (let i = 0; i < 180; i++) {
+      const groupIndex = Math.floor(i / 45);
+      const node = service.createInvestigationNode({
+        projectId: project.id, title: "Stage " + groupIndex + " card " + i,
+      }, actor);
+      service.setFlowWorkGroupMembership({
+        groupId: groups[groupIndex]!.id, entityType: "investigation_node", entityId: node.id,
+      }, actor);
+      if (i % 45 === 0) firstInGroup.push(node.id);
+    }
+    for (let i = 0; i < firstInGroup.length - 1; i++) {
+      const item = service.createInvestigationItem({
+        nodeId: firstInGroup[i]!, title: "Proceed to next stage",
+      }, actor);
+      service.createInvestigationItemLink({
+        fromItemId: item.id, toNodeId: firstInGroup[i + 1]!,
+      }, actor);
+    }
+    const before = service.getInvestigationGraph(project.id);
+    const beforeDigest = flowLayoutScene(project.id, before).digest;
+    const first = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow", changeLimit: 80,
+    }) as Plan & { changeCount: number; changePage: { total: number; nextOffset: number | null } };
+    assert.ok(first.changeCount > 100, "this fixture must exceed the legacy whole-project cap");
+    assert.equal(first.changes.length, 80);
+    assert.equal(first.changePage.nextOffset, 80);
+    assert.equal(first.changePage.total, first.changeCount);
+    const second = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow", changeLimit: 80, changeOffset: 80,
+    }) as Plan & { changeCount: number; changePage: { nextOffset: number | null } };
+    const third = run(service, "questboard_arrange_flow_visual_layout", {
+      projectId: project.id, mode: "flow", changeLimit: 80, changeOffset: 160,
+    }) as Plan & { changeCount: number; changePage: { nextOffset: number | null } };
+    assert.deepEqual(new Set([...first.changes, ...second.changes, ...third.changes]
+      .map(c => c.entityType + ":" + c.entityId)).size, first.changeCount);
+    assert.equal(third.changePage.nextOffset, null);
+    assert.deepEqual(service.listBoardPositions(project.id), before.positions,
+      "all three preview pages must be read-only");
+    const metadata = QUESTBOARD_AGENT_TOOLS.find(t => t.name === "questboard_apply_project_flow_arrangement");
+    assert.ok(metadata, "the project-wide atomic apply tool must be available over MCP");
+    const oldManualTool = QUESTBOARD_AGENT_TOOLS.find(t => t.name === "questboard_apply_flow_visual_layout");
+    const manualProps = oldManualTool?.inputSchema?.properties as
+      { changes?: { maxItems?: number } } | undefined;
+    assert.equal(manualProps?.changes?.maxItems, 100,
+      "manual coordinate batches must retain their original safety cap");
+    const request = {
+      projectId: project.id, mode: "flow", expectedLayoutDigest: beforeDigest, actor,
+      requestId: "large-directed-project-atomic-apply-001",
+    };
+    const applied = run(service, "questboard_apply_project_flow_arrangement", request) as {
+      applied: number; changeCount: number; layoutDigest: string; warnings: string[];
+    };
+    assert.equal(applied.changeCount, first.changeCount);
+    assert.ok(applied.applied > 100);
+    assert.notEqual(applied.layoutDigest, beforeDigest);
+    const after = service.getInvestigationGraph(project.id);
+    const afterScene = flowLayoutScene(project.id, after);
+    assert.equal(afterScene.digest, applied.layoutDigest);
+    assert.deepEqual(after.itemLinks.map(l => l.id), before.itemLinks.map(l => l.id),
+      "automatic layout may not touch semantic links");
+    assert.deepEqual(after.flowWorkGroupMemberships.map(m => m.entityId),
+      before.flowWorkGroupMemberships.map(m => m.entityId),
+      "group membership is unaffected");
+    const x = (id: string) => afterScene.elements.find(e => e.entityId === id)!.x;
+    for (let i = 0; i < groups.length - 1; i++) {
+      assert.ok(x(groups[i]!.id) < x(groups[i + 1]!.id), "stage arrows must point right");
+      assert.ok(x(firstInGroup[i]!) < x(firstInGroup[i + 1]!), "card arrows must point right");
+    }
+    const replay = run(service, "questboard_apply_project_flow_arrangement", request);
+    assert.deepEqual(replay, applied, "exact request retry must return the prior atomic receipt");
+    const positionsBeforeStale = service.listBoardPositions(project.id);
+    assert.throws(() => run(service, "questboard_apply_project_flow_arrangement", {
+      ...request, requestId: "large-directed-project-stale-layout-001",
+    }), /changed since preview/);
+    assert.deepEqual(service.listBoardPositions(project.id), positionsBeforeStale,
+      "stale preview must leave all 180 positions untouched");
+    assert.throws(() => run(service, "questboard_apply_flow_visual_layout", {
+      projectId: project.id, actor,
+      changes: Array.from({ length: 101 }, (_, i) => ({
+        entityType: "investigation_node", entityId: after.nodes[i]!.id, x: 80, y: 90,
+      })),
+    }), /1 to 100 changes/);
+  } finally { repo.close(); }
 });

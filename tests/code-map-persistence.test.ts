@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, realpathSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import * as sourceAdapters from "../src/adapters/code-intelligence/code-map-persistence.js";
 import {
   CODE_GRAPH_SCHEMA_VERSION,
   CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION,
@@ -146,6 +148,104 @@ test("persisted Code Map hydrates after service recreation without invoking prov
   assert.equal(query.nodes[0]?.name, "main");
 });
 
+test("changing or clearing the registered project root never returns the old cached graph", async () => {
+  const store = new MemoryStore();
+  const state = new MutableSourceState();
+  let root: string | undefined = "/workspace/project-1";
+  const config = { ...persistence(store, state), rootPathForProject: () => root };
+  const nextRoot = "/workspace/other";
+  const provider = new CountingProvider([graph("2026-09-29T14:00:00.000Z"),
+    { ...graph("2026-09-29T15:00:00.000Z"), rootPath: nextRoot }]);
+  const service = new CodeMapService(provider, undefined, undefined, undefined, config);
+  await service.refresh({ projectId: "project-1", rootPath: root });
+  assert.ok(service.getCached("project-1"));
+  root = nextRoot;
+  assert.equal(service.getCached("project-1"), undefined);
+  assert.throws(() => service.query("project-1", { operation: "find_nodes" }), /not been indexed/);
+  await service.refresh({ projectId: "project-1", rootPath: nextRoot });
+  assert.equal(service.getCached("project-1")?.graph.rootPath, nextRoot);
+  root = undefined;
+  assert.equal(service.getCached("project-1"), undefined);
+  assert.equal(provider.calls.length, 2);
+});
+
+test("same registered alias retarget never exposes a previous root's cached graph even with equal manifests", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "qb-root-retarget-"));
+  try {
+    const a = join(temp, "a"), b = join(temp, "b"), root = join(temp, "root");
+    mkdirSync(a); mkdirSync(b);
+    symlinkSync(a, root, process.platform === "win32" ? "junction" : "dir");
+    const store = new MemoryStore();
+    const sourceState = { rootIdentity: (path: string) => realpathSync.native(path), sourceManifestFingerprint: () => "same" };
+    const config = { ...persistence(store, sourceState), rootPathForProject: () => root };
+    const provider = new CountingProvider([{ ...graph("2026-09-29T14:00:00.000Z"), rootPath: root },
+      { ...graph("2026-09-29T15:00:00.000Z"), rootPath: root }]);
+    const service = new CodeMapService(provider, undefined, undefined, undefined, config);
+    await service.refresh({ projectId: "project-1", rootPath: root });
+    const hydrated = new CodeMapService(provider, undefined, undefined, undefined, config);
+    assert.ok(hydrated.getCached("project-1"));
+    assert.equal(service.snapshotLifecycleState("project-1")?.freshness, "current");
+    unlinkSync(root);
+    symlinkSync(b, root, process.platform === "win32" ? "junction" : "dir");
+    for (const reader of [service, hydrated, new CodeMapService(provider, undefined, undefined, undefined, config)]) {
+      assert.equal(reader.getCached("project-1"), undefined);
+      assert.equal(reader.snapshotLifecycleState("project-1"), undefined);
+      assert.throws(() => reader.query("project-1", { operation: "find_nodes" }), /not been indexed/);
+    }
+    await service.refresh({ projectId: "project-1", rootPath: root });
+    assert.equal(service.getCached("project-1")?.graph.indexedAt, "2026-09-29T15:00:00.000Z");
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+});
+
+test("P1 rejects a source mutation during indexing and preserves the last-good envelope", async () => {
+  const store = new MemoryStore();
+  const state = new MutableSourceState();
+  const provider = new CountingProvider([graph("2026-09-29T14:00:00.000Z"), graph("2026-09-29T15:00:00.000Z")]);
+  const index = provider.indexProject.bind(provider);
+  provider.indexProject = async request => {
+    const result = await index(request);
+    if (provider.calls.length === 2) state.manifest = "changed-during-index";
+    return result;
+  };
+  const service = new CodeMapService(provider, undefined, undefined, undefined, persistence(store, state));
+  const request = { projectId: "project-1", rootPath: "/workspace/project-1" };
+  await service.refresh(request);
+  const saved = structuredClone(store.value);
+  await assert.rejects(service.refresh(request), /Source changed during indexing/);
+  assert.deepEqual(store.value, saved);
+  assert.equal(service.snapshotLifecycleState(request.projectId)?.freshness, "stale");
+  const restarted = new CodeMapService(new CountingProvider(), undefined, undefined, undefined, persistence(store, state));
+  assert.equal(restarted.snapshotLifecycleState(request.projectId)?.freshness, "stale");
+});
+
+test("P1 unsupported change hints and changed scopes require honest full refresh", async () => {
+  const store = new MemoryStore(), state = new MutableSourceState();
+  let scope: string[] = [];
+  let root = "/workspace/project-1";
+  const provider = new CountingProvider([graph("2026-09-29T14:00:00.000Z"),
+    graph("2026-09-29T15:00:00.000Z"), graph("2026-09-29T16:00:00.000Z"),
+    graph("2026-09-29T17:00:00.000Z")]);
+  const service = new CodeMapService(provider, undefined, undefined, undefined, {
+    ...persistence(store, state), rootPathForProject: () => root, excludedPathsForProject: () => scope,
+  });
+  const request = { projectId: "project-1", rootPath: root };
+  await service.refresh(request);
+  scope = ["src/ignored"];
+  assert.equal((await service.refresh({ ...request, changes: [] })).mode, "full");
+  assert.equal((await service.refresh({ ...request, changes: [{ path: "src/main.ts", kind: "modified" }] })).mode, "full");
+  assert.equal(provider.calls[2]?.changes, undefined);
+  const saved = structuredClone(store.value);
+  const index = provider.indexProject.bind(provider);
+  provider.indexProject = async request => {
+    const result = await index(request);
+    root = "/workspace/replaced";
+    return result;
+  };
+  await assert.rejects(service.refresh(request), /Project root or index scope changed/);
+  assert.deepEqual(store.value, saved);
+  assert.equal(service.getCached(request.projectId), undefined);
+});
+
 test("persisted running Code Map refresh is terminalized as interrupted after service restart", () => {
   const store = new MemoryStore();
   const sourceState = new MutableSourceState();
@@ -287,6 +387,46 @@ test("corrupt and incompatible persisted snapshots fail closed without invoking 
   }
 });
 
+test("scoped manifest tracks added modified deleted paths across restart in Git and non-Git", async () => {
+  const SourceState = Object.values(sourceAdapters).find(value =>
+    typeof value === "function" && "sourceManifestFingerprint" in value.prototype) as new () => CodeMapSourceStateProvider;
+  for (const git of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "qb-manifest-scope-"));
+    try {
+      if (git) execFileSync("git", ["init", "-q", root]);
+      mkdirSync(join(root, "src"));
+      mkdirSync(join(root, "generated"));
+      for (const path of ["src/main.ts", "src/old.ts", "src/test.sql", "generated/log.txt"])
+        writeFileSync(join(root, path), "initial");
+      const store = new MemoryStore(), sourceState = new SourceState();
+      let excludedPaths = ["**/*.sql", "generated"];
+      const config = { ...persistence(store, sourceState), rootPathForProject: () => root,
+        excludedPathsForProject: () => excludedPaths };
+      const first = new CodeMapService(new CountingProvider([{ ...graph("2026-12-02T00:00:00Z"), rootPath: root }]),
+        undefined, undefined, undefined, config);
+      await first.refresh({ projectId: "project-1", rootPath: root, excludedPaths });
+      writeFileSync(join(root, "src/test.sql"), "changed excluded sql");
+      writeFileSync(join(root, "generated/log.txt"), "changed excluded log");
+      assert.equal(first.snapshotLifecycleState("project-1")?.freshness, "current");
+      writeFileSync(join(root, "src/main.ts"), "changed source");
+      rmSync(join(root, "src/old.ts"));
+      writeFileSync(join(root, "src/new.ts"), "new");
+      const restarted = new CodeMapService(new CountingProvider(), undefined, undefined, undefined, config);
+      const status = restarted.snapshotLifecycleState("project-1");
+      assert.equal(status?.staleReason, "source_changed");
+      assert.deepEqual(status?.changedPaths, [
+        { path: "src/main.ts", change: "modified" },
+        { path: "src/new.ts", change: "added" },
+        { path: "src/old.ts", change: "deleted" },
+      ]);
+      assert.equal(status?.changedPathCount, 3);
+      assert.equal(status?.changedPathsTruncated, false);
+      excludedPaths = [];
+      assert.equal(restarted.snapshotLifecycleState("project-1")?.staleReason, "index_scope_changed");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
 test("filesystem snapshot and source manifest stay outside project checkout", () => {
   const tempRoot = mkdtempSync(join(tmpdir(), "questboard-code-map-persistence-"));
   const projectRoot = join(tempRoot, "project");
@@ -419,6 +559,9 @@ test("configured runtime hydrates persisted final graph across service recreatio
       snapshotSource: "persisted",
       freshness: "stale",
       staleReason: "source_changed",
+      changedPaths: [{ path: "src/main.ts", change: "modified" }],
+      changedPathCount: 1,
+      changedPathsTruncated: false,
     });
   } finally {
     repository.close();

@@ -4,7 +4,14 @@ export const CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION = 1 as const;
 
 export type CodeMapSnapshotSource = "fresh-index" | "persisted";
 export type CodeMapSnapshotFreshness = "current" | "stale" | "unknown";
-export type CodeMapSnapshotStaleReason = "source_changed" | "source_check_failed" | "snapshot_save_failed";
+export type CodeMapSnapshotStaleReason = "source_changed" | "source_check_failed" | "snapshot_save_failed" | "index_scope_changed";
+
+export interface CodeMapSourceManifest {
+  fingerprint: string;
+  /** File metadata only, no contents. Entries are bounded by the inventory limit. */
+  entries: readonly string[];
+  truncated: boolean;
+}
 export type CodeMapHydrationRejectReason =
   | "corrupt"
   | "format_changed"
@@ -23,6 +30,8 @@ export interface PersistedCodeMapSnapshotEnvelope {
   rootIdentity: string;
   providerConfigFingerprint: string;
   sourceManifestFingerprint?: string;
+  sourceManifest?: CodeMapSourceManifest;
+  indexedExcludedPaths?: readonly string[];
   /** Additive exact-content/run pin. Legacy snapshots without these remain unpinned. */
   graphDigest?: string;
   snapshotId?: string;
@@ -40,7 +49,8 @@ export interface CodeMapPersistedSnapshotStore {
 
 export interface CodeMapSourceStateProvider {
   rootIdentity(rootPath: string): string;
-  sourceManifestFingerprint(rootPath: string): string;
+  sourceManifestFingerprint(rootPath: string, excludedPaths?: readonly string[]): string;
+  sourceManifest?(rootPath: string, excludedPaths?: readonly string[]): CodeMapSourceManifest;
 }
 
 export interface CodeMapPersistenceConfig {
@@ -48,6 +58,7 @@ export interface CodeMapPersistenceConfig {
   sourceState: CodeMapSourceStateProvider;
   providerConfigFingerprint: string;
   rootPathForProject?: (projectId: string) => string | undefined;
+  excludedPathsForProject?: (projectId: string) => readonly string[] | undefined;
   validateStorageRootForProject?: (rootPath: string) => void;
   now?: () => string;
 }
@@ -56,6 +67,9 @@ export interface CodeMapSnapshotLifecycleState {
   snapshotSource: CodeMapSnapshotSource;
   freshness: CodeMapSnapshotFreshness;
   staleReason?: CodeMapSnapshotStaleReason;
+  changedPaths?: readonly { path: string; change: "added" | "modified" | "deleted" }[];
+  changedPathCount?: number;
+  changedPathsTruncated?: boolean;
   /** A previous disk snapshot remains, and the newest refresh was rejected. */
   persistenceWarning?: string;
 }

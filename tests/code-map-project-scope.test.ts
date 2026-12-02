@@ -27,7 +27,7 @@ test("per-project excluded paths are validated, persisted and replaceable withou
     }, actor);
     assert.deepEqual(updated.codeMapExcludedPaths, ["Labs", "docs/evidence"]);
     assert.deepEqual(service.getProject(two.id).codeMapExcludedPaths, []);
-    for (const bad of ["../outside", "/tmp", "foo/../src", "**", "foo/*", "", "C:/root"]) {
+    for (const bad of ["../outside", "/tmp", "foo/../src", "**", "*", "foo/**bar", "[abc]", "", "C:/root"]) {
       assert.throws(() => service.updateProject(one.id, { codeMapExcludedPaths: [bad] }, actor), TypeError, bad);
     }
     repo.close();
@@ -100,7 +100,7 @@ test("Code Map web exposes saved project scope without editing repository files"
   assert.match(app, /Index scope saved\. Run Index code to apply/);
 });
 
-test("agent may save project scope without implicitly running a refresh", () => {
+test("agent may save project scope without implicitly running a refresh", async () => {
   const repo = new SqliteQuestBoardRepository();
   try {
     const service = new QuestBoardService(repo);
@@ -111,5 +111,21 @@ test("agent may save project scope without implicitly running a refresh", () => 
       }) as { project: { codeMapExcludedPaths: string[] } };
     assert.deepEqual(result.project.codeMapExcludedPaths, ["Labs", "docs/evidence"]);
     assert.deepEqual(service.getProject(project.id).codeMapExcludedPaths, ["Labs", "docs/evidence"]);
+    const edit = (mode: string, excludedPaths: string[], requestId: string) =>
+      executeQuestBoardAgentTool({ service }, "questboard_set_code_map_excluded_paths",
+        { projectId: project.id, mode, excludedPaths, actor, requestId });
+    edit("add", ["**/*.sql"], "scope-add-sql");
+    edit("add", ["generated/*.php"], "scope-add-php");
+    edit("add", ["**/*.sql"], "scope-add-sql");
+    edit("remove", ["Labs/**"], "scope-remove-labs");
+    assert.deepEqual(service.getProject(project.id).codeMapExcludedPaths,
+      ["**/*.sql", "docs/evidence", "generated/*.php"]);
+    const status = await executeQuestBoardAgentTool({ service }, "questboard_get_code_map_status",
+      { projectId: project.id }) as { codeMap: { excludedPaths: string[] } };
+    assert.deepEqual(status.codeMap.excludedPaths, ["**/*.sql", "docs/evidence", "generated/*.php"]);
+    assert.deepEqual(scopedCodeMapFiles(
+      ["a.sql", "src/a.sql", "src/a.php", "generated/a.php", "generated/nested/a.php", "Labs/a.php", "docs/evidence/a.php"].map(path => ({path})),
+      { excludedPaths: service.getProject(project.id).codeMapExcludedPaths! }).map(file => file.path),
+      ["src/a.php", "generated/nested/a.php", "Labs/a.php"]);
   } finally { repo.close(); }
 });

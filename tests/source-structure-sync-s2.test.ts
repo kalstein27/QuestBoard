@@ -57,10 +57,11 @@ function fixture(language = "php"): CodeGraphSnapshot {
       relation("local", "local", "find"),
     ] };
 }
-function pageFor(graph: CodeGraphSnapshot, offset = 0, limit = 12, currentPin = pin) {
+function pageFor(graph: CodeGraphSnapshot, offset = 0, limit = 12, currentPin = pin, expectedQueryId?: string) {
   const page = queryCodeSourceSubsystems(graph, projectCodeArchitecture(graph),
     { operation: "list_subsystems", offset, limit,
-      ...(offset ? { expectedSnapshotId: currentPin, expectedSourceIndexedAt: stamp } : {}) },
+      ...(offset ? { expectedSnapshotId: currentPin, expectedSourceIndexedAt: stamp } : {}),
+      ...(expectedQueryId ? { expectedQueryId } : {}) },
     undefined, currentPin);
   assert.equal(page.operation, "list_subsystems");
   if (page.operation !== "list_subsystems") throw new Error("expected subgroup page");
@@ -99,6 +100,36 @@ test("S2 PHP source-call chain is evidence-backed even where six-role graph drop
   assert.equal(result.diagnostics.compatibilityOmittedCallEvidenceCount, 2);
   assert.equal(result.selection.notFullGraphSync, true);
   assert.deepEqual(projectCodeArchitecture(raw), before);
+});
+
+test("explicit directory depth restores PHP cross-group relations and pins Flow selection", () => {
+  const original = fixture();
+  const raw = { ...original, nodes: original.nodes.map(n => ({
+    ...n, location: { ...n.location!, path: n.location!.path.replace(/^src\//, "Core/") },
+  })) };
+  const compatibility = projectCodeArchitecture(raw);
+  const read = (directoryDepth: number) => queryCodeSourceSubsystems(raw, compatibility,
+    { operation: "list_subsystems", directoryDepth }, undefined, pin);
+  const coarse = read(1);
+  const fine = read(2);
+  assert.equal(coarse.operation, "list_subsystems");
+  assert.equal(fine.operation, "list_subsystems");
+  if (coarse.operation !== "list_subsystems" || fine.operation !== "list_subsystems") throw Error("wrong operation");
+  assert.deepEqual(coarse.nodes.map(n => n.pathPrefix), ["Core"]);
+  assert.equal(fine.nodes.length, 4);
+  assert.equal(fine.directoryDepth, 2);
+  const result = deriveSourceStructureSyncGraph(raw, {
+    subsystemPage: fine, selectedSubsystemIds: fine.nodes.map(n => n.id),
+    expectedSnapshotId: pin, expectedSourceIndexedAt: stamp,
+  }, pin);
+  assert.equal(result.selection.subsystemPage.directoryDepth, 2);
+  assert.deepEqual(result.relations.flatMap(r => r.rawRelationIds).sort(),
+    ["code:relation:call-h-s", "code:relation:call-s-d"]);
+  rejectCode(() => deriveSourceStructureSyncGraph(raw, {
+    subsystemPage: { ...fine, directoryDepth: 1 }, selectedSubsystemIds: fine.nodes.map(n => n.id),
+    expectedSnapshotId: pin, expectedSourceIndexedAt: stamp,
+  }, pin), "invalid_pinned_page");
+  assert.throws(() => read(5), /directoryDepth/);
 });
 
 test("S2 raw method anchors retain exact contains owner and never infer Handler-to-DAO shortcut", () => {
@@ -211,7 +242,7 @@ test("S2 5k+ synthetic nodes remain explicitly bounded, page drift and cap do no
   assert.equal(result.selection.subsystemPage.truncated, true);
   assert.ok(result.diagnostics.structureCandidateCount > 12);
   assert.ok(result.relations.length <= SOURCE_STRUCTURE_SYNC_LIMITS.relations);
-  const nextPage = pageFor(large, 12, 12);
+  const nextPage = pageFor(large, 12, 12, pin, firstPage.queryId);
   assert.equal(nextPage.offset, 12);
   assert.equal(nextPage.snapshotId, pin);
   rejectCode(() => deriveSourceStructureSyncGraph(large,

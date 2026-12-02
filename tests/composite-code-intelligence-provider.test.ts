@@ -222,8 +222,10 @@ test("composite Code Map deduplicates exact facts, keeps first provider stable i
 
 test("provider failure degrades only its coverage and reuses provider last-good facts as stale", async () => {
   const scip = new MutableProvider("scip-typescript", ["typescript", "javascript"], "semantic-call", tsGraph());
+  let rootTarget = "/actual/a";
   const provider = new CompositeCodeIntelligenceProvider([scip], inventory, {
     now: () => "2026-09-28T02:00:00.000Z",
+    rootIdentity: path => path === request.rootPath ? rootTarget : path,
   });
 
   await provider.indexProject(request);
@@ -235,6 +237,16 @@ test("provider failure degrades only its coverage and reuses provider last-good 
   assert.equal(degraded.coverage?.providers[0]?.status, "stale");
   assert.equal(run.provenance?.[0]?.freshness, "stale");
   assert.ok(degraded.nodes.some((node) => node.location?.path === "macos/Companion.swift"));
+  const changedScope = await provider.indexProject({ ...request, excludedPaths: ["unused"] });
+  assert.equal(changedScope.coverage?.providers[0]?.status, "failed");
+  assert.ok(!changedScope.nodes.some(node => node.name === "run"));
+  const changedRoot = await provider.indexProject({ ...request, rootPath: request.rootPath + "-other" });
+  assert.equal(changedRoot.coverage?.providers[0]?.status, "failed");
+  assert.ok(!changedRoot.nodes.some(node => node.name === "run"));
+  rootTarget = "/actual/b";
+  const retargeted = await provider.indexProject(request);
+  assert.equal(retargeted.coverage?.providers[0]?.status, "failed");
+  assert.ok(!retargeted.nodes.some(node => node.name === "run"));
 });
 
 test("first-run provider failure still yields a file-only indexed graph instead of collapsing Code Map", async () => {

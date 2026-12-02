@@ -85,6 +85,7 @@ try {
       limit: 12,
       expectedSourceIndexedAt: subsystemPage.sourceIndexedAt,
       expectedSnapshotId: subsystemPage.snapshotId,
+      expectedQueryId: subsystemPage.queryId,
     })) : undefined;
   const report = {
     status: "completed_file_only",

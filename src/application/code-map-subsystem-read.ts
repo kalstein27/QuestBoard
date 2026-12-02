@@ -31,6 +31,8 @@ export type CodeSourceSubsystemQueryOperation =
   (typeof CODE_SOURCE_SUBSYSTEM_QUERY_OPERATIONS)[number];
 
 export interface CodeSourceSubsystemQueryInput {
+  /** Repeat the same explicit directory depth on continuation and Flow selection. */
+  directoryDepth?: number;
   /** Omit verbose raw anchors when paging large subsystem lists. */
   includeNotableNodes?: boolean;
   operation: CodeSourceSubsystemQueryOperation;
@@ -42,6 +44,8 @@ export interface CodeSourceSubsystemQueryInput {
   limit?: number;
   expectedSourceIndexedAt?: string;
   expectedSnapshotId?: string;
+  /** Exact normalized grouping/filter identity returned by the first page. */
+  expectedQueryId?: string;
 }
 
 interface CodeSourceSubsystemQueryEnvelope {
@@ -50,6 +54,8 @@ interface CodeSourceSubsystemQueryEnvelope {
   operation: CodeSourceSubsystemQueryOperation;
   sourceIndexedAt: string;
   candidateCount: number;
+  queryId: string;
+  directoryDepth?: number;
   offset: number;
   limit: number;
   returnedCount: number;
@@ -189,6 +195,8 @@ export interface CodeSourceSubsystemReadQuality {
 export interface CodeSourceSubsystemRead {
   projectId: string;
   sourceIndexedAt: string;
+  /** Default unfiltered query pins for continuation from this bounded overview. */
+  queryIds: { subsystems: string; relations: string };
   /** The shared MCP/HTTP overview may omit optional samples to stay under a byte cap. */
   responseTruncation?: { reason: "response_byte_cap"; maxBytes: number };
   identityNamespaces: {
@@ -297,7 +305,7 @@ export function createCodeSourceSubsystemRead(
   graph: CodeGraphSnapshot,
   compatibilityProjection: CodeArchitectureProjection,
   providerCapabilities?: CodeMapProviderCapabilityReport,
-  options?: { unbounded?: boolean },
+  options?: { unbounded?: boolean; directoryDepth?: number },
 ): CodeSourceSubsystemRead {
   const derived = deriveCodeSourceSubsystems(graph, options);
   const subsystemIds = new Map(
@@ -400,6 +408,10 @@ export function createCodeSourceSubsystemRead(
   return {
     projectId: graph.projectId,
     sourceIndexedAt: graph.indexedAt,
+    queryIds: {
+      subsystems: subsystemQueryId({ operation: "list_subsystems", ...(options?.directoryDepth !== undefined ? { directoryDepth: options.directoryDepth } : {}) }),
+      relations: subsystemQueryId({ operation: "list_relations", ...(options?.directoryDepth !== undefined ? { directoryDepth: options.directoryDepth } : {}) }),
+    },
     identityNamespaces: {
       rawNode: "code:node:*",
       compatibilityArchitectureNode: "code-map:node:*",
@@ -486,6 +498,19 @@ function subsystemQueryText(value: string | undefined): string | undefined {
   return normalized || undefined;
 }
 
+/** Page size and anchor detail do not change the ordered candidate universe. */
+function subsystemQueryId(input: CodeSourceSubsystemQueryInput): string {
+  const envDepth = Number(process.env.QUESTBOARD_CODE_MAP_SUBSYSTEM_DEPTH);
+  const depth = input.directoryDepth ?? (Number.isInteger(envDepth) && envDepth >= 1 && envDepth <= 4 ? envDepth : null);
+  return createHash("sha256").update(JSON.stringify([
+    input.operation, depth,
+    subsystemQueryText(input.pathPrefix) ?? null,
+    subsystemQueryText(input.fromPathPrefix) ?? null,
+    subsystemQueryText(input.toPathPrefix) ?? null,
+    input.relationKinds === undefined ? null : [...new Set(input.relationKinds)].sort(),
+  ])).digest("hex");
+}
+
 function subsystemPageEnvelope(
   graph: CodeGraphSnapshot,
   operation: CodeSourceSubsystemQueryOperation,
@@ -493,6 +518,7 @@ function subsystemPageEnvelope(
   offset: number,
   limit: number,
   returnedCount: number,
+  queryId: string,
   snapshotId?: string,
 ): CodeSourceSubsystemQueryEnvelope {
   const hasMore = offset + returnedCount < candidateCount;
@@ -502,6 +528,7 @@ function subsystemPageEnvelope(
     operation,
     sourceIndexedAt: graph.indexedAt,
     candidateCount,
+    queryId,
     offset,
     limit,
     returnedCount,
@@ -520,18 +547,29 @@ export function queryCodeSourceSubsystems(
   currentSnapshotId?: string,
 ): CodeSourceSubsystemQueryResult {
   const offset = subsystemQueryOffset(input.offset);
+  if (input.directoryDepth !== undefined && (!Number.isInteger(input.directoryDepth)
+    || input.directoryDepth < 1 || input.directoryDepth > 4)) {
+    throw new CodeMapQueryError("code_map_query_invalid", "directoryDepth must be an integer between 1 and 4");
+  }
   const limit = subsystemQueryLimit(input.operation, input.limit, input.includeNotableNodes);
   assertCodeMapExactPageSnapshot(
     { offset, expectedSourceIndexedAt: input.expectedSourceIndexedAt, expectedSnapshotId: input.expectedSnapshotId },
     { indexedAt: graph.indexedAt, snapshotId: currentSnapshotId },
     "subsystem",
   );
+  const queryId = subsystemQueryId(input);
+  if (offset > 0 && !input.expectedQueryId) {
+    throw new CodeMapQueryError("code_map_query_invalid", "subsystem continuation requires expectedQueryId from the first page");
+  }
+  if (input.expectedQueryId !== undefined && input.expectedQueryId !== queryId) {
+    throw new CodeMapQueryError("code_map_snapshot_changed", "subsystem query grouping or filters changed; restart at offset 0");
+  }
 
   const full = createCodeSourceSubsystemRead(
     graph,
     compatibilityProjection,
     providerCapabilities,
-    { unbounded: true },
+    { unbounded: true, ...(input.directoryDepth !== undefined ? { directoryDepth: input.directoryDepth } : {}) },
   );
 
   if (input.operation === "list_subsystems") {
@@ -556,7 +594,8 @@ export function queryCodeSourceSubsystems(
         ...(node.notableNodeCount > 0 ? { notableNodesOmitted: true } : {}),
       });
     return {
-      ...subsystemPageEnvelope(graph, input.operation, candidates.length, offset, limit, nodes.length, currentSnapshotId),
+      ...subsystemPageEnvelope(graph, input.operation, candidates.length, offset, limit, nodes.length, queryId, currentSnapshotId),
+      ...(input.directoryDepth !== undefined ? { directoryDepth: input.directoryDepth } : {}),
       operation: "list_subsystems",
       nodes,
     };
@@ -583,7 +622,8 @@ export function queryCodeSourceSubsystems(
     .filter((relation) => !kindSet || kindSet.has(relation.kind));
   const relations = candidates.slice(offset, offset + limit);
   return {
-    ...subsystemPageEnvelope(graph, input.operation, candidates.length, offset, limit, relations.length, currentSnapshotId),
+    ...subsystemPageEnvelope(graph, input.operation, candidates.length, offset, limit, relations.length, queryId, currentSnapshotId),
+    ...(input.directoryDepth !== undefined ? { directoryDepth: input.directoryDepth } : {}),
     operation: "list_relations",
     relations,
   };

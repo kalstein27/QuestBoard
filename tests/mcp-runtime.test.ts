@@ -71,6 +71,34 @@ test("one daemon serves Web/API while multiple MCP stdio proxies share the same 
     });
     const sharedProjects = readStructuredContent(projects).projects as Array<{ id: string; name: string }>;
     assert.deepEqual(sharedProjects.map((project) => project.id), [projectId]);
+    const updateArgs = { projectId, name: "Renamed project", description: "Updated via MCP",
+      rootPath: tempRoot, codeMapExcludedPaths: ["**/*.sql"], requestId: "project-update-runtime-01", actor };
+    const updated = readStructuredContent(await a.request("tools/call", {
+      name: "questboard_update_project", arguments: updateArgs,
+    })).project;
+    assert.equal(updated.name, "Renamed project");
+    assert.equal(updated.rootPath, tempRoot);
+    const replay = readStructuredContent(await a.request("tools/call", {
+      name: "questboard_update_project", arguments: updateArgs,
+    })).project;
+    assert.deepEqual(replay, updated);
+    const httpProject = await fetch("http://127.0.0.1:" + port + "/projects/" + projectId);
+    assert.deepEqual((await httpProject.json() as { project: unknown }).project, updated);
+    const cleared = readStructuredContent(await b.request("tools/call", {
+      name: "questboard_update_project", arguments: { projectId, rootPath: "", actor },
+    })).project;
+    assert.equal(cleared.rootPath, undefined);
+    assert.equal(cleared.name, "Renamed project");
+    assert.deepEqual(cleared.codeMapExcludedPaths, ["**/*.sql"]);
+    const runtime = readStructuredContent(await b.request("tools/call", {
+      name: "questboard_get_code_map_runtime_settings", arguments: {},
+    })).runtimeSettings;
+    assert.equal(runtime.scope, "serving_runtime");
+    assert.equal(runtime.environment.numeric.QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS.value, 123456);
+    assert.equal(runtime.environment.numeric.QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB.state, "invalid");
+    assert.equal(runtime.environment.presence.QUESTBOARD_CODE_MAP_STORAGE_ROOT, true);
+    assert.ok(!JSON.stringify(runtime).includes("not-a-valid-number-sensitive-fixture"));
+    assert.ok(!JSON.stringify(runtime).includes(tempRoot));
 
     const createdTask = await b.request("tools/call", {
       name: "questboard_create_task",
@@ -260,6 +288,10 @@ function spawnQuestBoardDaemon(
       QUESTBOARD_PORT: String(port),
       QUESTBOARD_TAILNET: "0",
       QUESTBOARD_CONCURRENCY_LOG: "0",
+      QUESTBOARD_CODE_MAP: "0",
+      QUESTBOARD_CODE_MAP_STORAGE_ROOT: join(tempRoot, "code-map-private"),
+      QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB: "not-a-valid-number-sensitive-fixture",
+      QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: "123456",
     },
     stdio: ["pipe", "pipe", "pipe"],
   });

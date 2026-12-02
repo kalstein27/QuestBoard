@@ -32,6 +32,7 @@ let resident: {
   projectId: string; rootPath: string; revision: string;
   runtime: ReturnType<typeof createConfiguredCodeMapRuntime>;
   manualRelations: CodeMapIsolatedReadRequest["manualRelations"];
+  excludedPaths: CodeMapIsolatedReadRequest["excludedPaths"];
 } | undefined;
 
 function finish(message: Reply): void {
@@ -88,16 +89,17 @@ process.on("message", (data: unknown) => {
     if (resident && (resident.projectId !== projectId || resident.rootPath !== trustedRoot || resident.revision !== revision))
       throw new CodeMapQueryError("code_map_snapshot_changed", "Resident Code Map snapshot changed");
     if (!resident) {
-      const next = { projectId, rootPath: trustedRoot, revision: revision ?? "", manualRelations,
+      const next = { projectId, rootPath: trustedRoot, revision: revision ?? "", manualRelations, excludedPaths: request.excludedPaths,
         runtime: undefined as unknown as ReturnType<typeof createConfiguredCodeMapRuntime> };
       const projectReader = {
-        getProject: (id: string) => id === projectId ? { id, rootPath: trustedRoot } : undefined,
+        getProject: (id: string) => id === projectId ? { id, rootPath: trustedRoot, codeMapExcludedPaths: next.excludedPaths } : undefined,
         listCodeMapManualRelations: (id: string) => id === projectId ? next.manualRelations : [],
       } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
       next.runtime = createConfiguredCodeMapRuntime(process.env, projectReader);
       resident = next;
     }
     resident.manualRelations = manualRelations;
+    resident.excludedPaths = request.excludedPaths;
     const runtime = resident.runtime;
     const service = runtime.service;
     if (!service) throw new CodeMapQueryError("code_map_not_indexed", "Code Map runtime is disabled");

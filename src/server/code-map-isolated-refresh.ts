@@ -1,4 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { resolveQuestBoardCodeMapConfig } from "./code-map-config.js";
+import { publishStagedCodeMapSnapshot, discardStagedCodeMapSnapshot } from "../adapters/code-intelligence/code-map-persistence.js";
 import { isAbsolute } from "node:path";
 import { resolveIsolatedCodeMapHeapMiB } from "./code-map-isolated-heap.js";
 import { isolatedCodeMapEnv, isolatedWorkerExit, isIsolatedWorkerHeapOom } from "./code-map-isolated-env.js";
@@ -58,6 +61,7 @@ async function runOne(
   request: CodeIndexRequest,
   env: NodeJS.ProcessEnv,
   options: IsolatedCodeMapRefreshOptions,
+  assertCurrent?: () => void,
 ): Promise<CodeMapIsolatedRefreshReceipt> {
   if (!isAbsolute(request.rootPath) || !request.projectId || request.changes?.length) {
     throw new Error("Isolated Code Map requires a canonical full-index project request");
@@ -65,6 +69,10 @@ async function runOne(
   const limitMs = resolveIsolatedRefreshTimeoutMs(env, options.timeoutMs);
   const heapMiB = resolveIsolatedCodeMapHeapMiB(env, "refresh", options.maxOldSpaceMiB);
   const childEnv = isolatedCodeMapEnv(env);
+  const config = resolveQuestBoardCodeMapConfig(childEnv);
+  if (!config) throw new Error("Isolated Code Map runtime is not configured");
+  const publicationToken = randomUUID();
+  assertCurrent?.();
   // An isolated process may decode/normalize directly without a nested worker
   // copying the entire SCIP graph across another thread boundary.
   childEnv.QUESTBOARD_CODE_MAP_ISOLATED_CHILD = "1";
@@ -99,11 +107,14 @@ async function runOne(
     }, limitMs);
     timeout.unref();
 
+    function discard(): void {
+      try { discardStagedCodeMapSnapshot(config!.storageRoot, request.projectId, publicationToken); } catch { /* best effort cleanup */ }
+    }
     function finish(error?: Error, receipt?: CodeMapIsolatedRefreshReceipt): void {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      if (error) reject(error);
+      if (error) { discard(); reject(error); }
       else resolve(receipt!);
     }
     child.on("message", (message: unknown) => {
@@ -133,9 +144,16 @@ async function runOne(
     child.once("error", (error) => finish(error));
     child.once("close", (exitCode, signal) => {
       activeChildren.delete(child);
-      if (settled) return;
+      if (settled) { discard(); return; }
       if (exitCode !== 0 || reply?.type !== "complete") {
         finish(isolatedWorkerExit("refresh", exitCode, signal, stderr, reply?.type === "failed" ? reply.message : undefined, detectedOom));
+        return;
+      }
+      try {
+        assertCurrent?.();
+        publishStagedCodeMapSnapshot(config.storageRoot, request.projectId, publicationToken);
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
         return;
       }
       try { options.onProcessMetrics?.({ childMaxRssMiB: reply.childMaxRssMiB }); } catch {
@@ -143,7 +161,7 @@ async function runOne(
       }
       finish(undefined, reply.receipt);
     });
-    child.send({ type: "start", request: {
+    child.send({ type: "start", publicationToken, request: {
       projectId: request.projectId, rootPath: request.rootPath,
       excludedPaths: request.excludedPaths ?? [],
     } }, (error) => {
@@ -161,8 +179,8 @@ export function createIsolatedCodeMapRefreshExecutor(
   options: IsolatedCodeMapRefreshOptions = {},
 ): CodeMapIsolatedRefreshExecutor {
   let tail: Promise<void> = Promise.resolve();
-  return (request) => {
-    const task = tail.then(() => runOne(request, env, options));
+  return (request, assertCurrent) => {
+    const task = tail.then(() => runOne(request, env, options, assertCurrent));
     tail = task.then(() => undefined, () => undefined);
     return task;
   };

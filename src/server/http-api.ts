@@ -388,9 +388,12 @@ async function handleRequest(
           projectId,
           ...(optionalQueryText(url, "offset") ? { offset: Number(optionalQueryText(url, "offset")) } : {}),
           ...(optionalQueryText(url, "limit") ? { limit: Number(optionalQueryText(url, "limit")) } : {}),
+          ...(optionalQueryText(url, "directoryDepth") ? { directoryDepth: Number(optionalQueryText(url, "directoryDepth")) } : {}),
           ...(optionalQueryText(url, "pathPrefix") ? { pathPrefix: optionalQueryText(url, "pathPrefix") } : {}),
           ...(optionalQueryText(url, "expectedSnapshotId")
             ? { expectedSnapshotId: optionalQueryText(url, "expectedSnapshotId") } : {}),
+          ...(optionalQueryText(url, "expectedQueryId")
+            ? { expectedQueryId: optionalQueryText(url, "expectedQueryId") } : {}),
           ...(optionalQueryText(url, "expectedSourceIndexedAt")
             ? { expectedSourceIndexedAt: optionalQueryText(url, "expectedSourceIndexedAt") } : {}),
         }));
