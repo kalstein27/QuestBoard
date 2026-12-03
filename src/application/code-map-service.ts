@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { findCodeMapResourceError } from "./code-map-resource-error.js";
+import type { CodeMapSnapshotSize } from "./code-map-persistence.js";
 import { computeCodeMapSnapshotIdentity, type CodeMapSnapshotIdentity } from "./code-map-snapshot-identity.js";
 import {
   assertValidCodeGraphSnapshot,
@@ -100,6 +102,7 @@ export interface CodeMapIsolatedReadRequest {
 export type CodeMapIsolatedReadExecutor = (request: CodeMapIsolatedReadRequest, signal?: AbortSignal) => Promise<unknown>;
 
 export interface CodeMapSnapshotReadSummary {
+  snapshotSize?: CodeMapSnapshotSize;
   indexed: boolean;
   indexedAt?: string;
   nodeCount?: number;
@@ -586,8 +589,10 @@ export class CodeMapService {
     const snapshotIdentity = this.snapshotIdentity(projectId);
     const hydrationDiagnostic = this.hydrationDiagnostic(projectId);
     const providerCapabilities = this.providerCapabilities(projectId);
+    const snapshotSize = this.snapshotSize(projectId);
     return {
       indexed: Boolean(cached),
+      ...(snapshotSize ? { snapshotSize } : {}),
       ...(cached ? {
         indexedAt: cached.graph.indexedAt,
         nodeCount: cached.graph.nodes.length,
@@ -599,6 +604,11 @@ export class CodeMapService {
       ...(hydrationDiagnostic ? { hydrationDiagnostic } : {}),
       ...(providerCapabilities ? { providerCapabilities } : {}),
     };
+  }
+
+  /** File metadata only; no graph deserialization or source scan. */
+  snapshotSize(projectId: string): CodeMapSnapshotSize | undefined {
+    return this.#persistence?.store.snapshotSize?.(projectId);
   }
 
   /** Pre-index provider discovery does not hydrate any giant cached raw graph. */
@@ -1050,7 +1060,7 @@ export class CodeMapService {
         phase: "complete",
         updatedAt: finishedAt,
         finishedAt,
-        error: {
+        error: findCodeMapResourceError(error)?.diagnostic ?? {
           code: "refresh_failed",
           message: (error instanceof Error ? error.message : String(error)).slice(0, 500),
         },
@@ -1291,7 +1301,12 @@ export class CodeMapService {
     let raw: unknown;
     try {
       raw = persistence.store.load(projectId);
-    } catch {
+    } catch (error) {
+      const resource = findCodeMapResourceError(error);
+      if (resource) {
+        this.#hydrationAttempted.delete(projectId);
+        throw resource;
+      }
       this.#hydrationDiagnostics.set(projectId, { hydrationRejectReason: "corrupt" });
       return;
     }

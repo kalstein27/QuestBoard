@@ -1,3 +1,5 @@
+import { workerHeapError } from "../application/code-map-resource-error.js";
+
 /** Explicit worker environment: never inherit arbitrary daemon secrets. */
 export function isolatedCodeMapEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const keys = [
@@ -7,6 +9,7 @@ export function isolatedCodeMapEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     "QUESTBOARD_CODE_MAP_SUBSYSTEM_DEPTH", "QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB",
     "QUESTBOARD_SCIP_PHP_EXECUTABLE", "QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE",
     "QUESTBOARD_PHP_EXECUTABLE", "QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE",
+    "QUESTBOARD_CODE_MAP_PHP_STRICT",
     "QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS", "QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE",
   ];
   const result: NodeJS.ProcessEnv = {};
@@ -41,8 +44,8 @@ export function isIsolatedWorkerHeapOom(stderr: string): boolean {
   return /heap out of memory|allocation failed.*heap|reached heap limit|ineffective mark-compacts/i.test(stderr);
 }
 
-export function isolatedWorkerExit(kind: "refresh" | "read", code: number | null, signal: string | null, stderr: string, detail?: string, detectedOom = false): Error {
+export function isolatedWorkerExit(kind: "refresh" | "read", code: number | null, signal: string | null, stderr: string, detail?: string, detectedOom = false, heapMiB = 512, elapsedMs = 0): Error {
   const oom = detectedOom || isIsolatedWorkerHeapOom(stderr);
-  const hint = oom ? `; JavaScript heap out of memory; raise QUESTBOARD_CODE_MAP_ISOLATED_${kind.toUpperCase()}_HEAP_MIB` : "";
-  return new Error(`Isolated Code Map ${kind} failed (exitCode=${code ?? "none"}, signal=${signal ?? "none"})${detail ? ": " + detail : ""}${hint}`);
+  if (oom) return workerHeapError(kind, heapMiB, elapsedMs, code, signal);
+  return new Error(`Isolated Code Map ${kind} failed (exitCode=${code ?? "none"}, signal=${signal ?? "none"})${detail ? ": " + detail : ""}`);
 }

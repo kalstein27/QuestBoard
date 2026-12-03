@@ -51,7 +51,13 @@ function rangesOverlap(
     && !pointAtOrBefore(b[2], b[3], a[0], a[1]);
 }
 
-function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<string, readonly ScipPhpLexicalScope[]> {
+export interface PhpParseFailure {
+  path: string;
+  line: number;
+  message: string;
+}
+
+function parseResponse(value: unknown, paths: ReadonlySet<string>, options: PhpLexicalOptions): ReadonlyMap<string, readonly ScipPhpLexicalScope[]> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Invalid PHP AST lexical response");
   }
@@ -60,11 +66,27 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
     || typeof object.documents !== "object" || !object.documents || Array.isArray(object.documents)) {
     throw new Error("Invalid PHP AST lexical diagnostics");
   }
-  if (object.errors !== 0 || object.parsed !== paths.size) {
-    throw new Error("PHP AST lexical extraction incomplete: parsed "
-      + object.parsed + "/" + paths.size + ", errors " + object.errors);
-  }
   const documents = object.documents as Record<string, unknown>;
+  const failures: PhpParseFailure[] = [];
+  const failedPaths = new Set<string>();
+  const incomplete = "PHP AST lexical extraction incomplete: parsed "
+    + object.parsed + "/" + paths.size + ", errors " + object.errors;
+  if (object.failures !== undefined && !Array.isArray(object.failures)) throw new Error("Invalid PHP AST failure diagnostics");
+  for (const value of object.failures ?? []) {
+    const failure = value as Partial<PhpParseFailure> | null;
+    if (!failure || typeof failure.path !== "string" || !paths.has(failure.path)
+      || /^[\\/]|^[A-Za-z]:|[\x00-\x1f\x7f]/.test(failure.path)
+      || failure.path.split(/[\\/]/).some(part => part === "..")
+      || failedPaths.has(failure.path) || Object.hasOwn(documents, failure.path)
+      || !Number.isSafeInteger(failure.line) || failure.line! < 1
+      || typeof failure.message !== "string" || !failure.message || failure.message.length > 300
+      || /[\x00-\x1f\x7f]/.test(failure.message)) throw new Error("Invalid PHP AST failure diagnostics");
+    failedPaths.add(failure.path);
+    failures.push({ path: failure.path, line: failure.line!, message: failure.message });
+  }
+  if (object.errors !== failures.length || Number(object.parsed) + failures.length !== paths.size) {
+    throw new Error(incomplete);
+  }
   const scopes = new Map<string, readonly ScipPhpLexicalScope[]>();
   let total = 0;
   let totalCalls = 0;
@@ -322,6 +344,11 @@ function parseResponse(value: unknown, paths: ReadonlySet<string>): ReadonlyMap<
   if (Number(object.parsed) !== scopes.size || Number(object.errors) > paths.size) {
     throw new Error("Invalid PHP AST lexical document counts");
   }
+  if (failures.length && options.strict !== false) {
+    const first = failures[0]!;
+    throw new Error(first.path + ":" + first.line + ": " + first.message + "; " + incomplete);
+  }
+  options.onFailures?.(failures);
   return scopes;
 }
 
@@ -343,11 +370,19 @@ export function phpFileStaticReturnContext(scopes: ReadonlyMap<string, readonly 
   return Object.fromEntries([...returns].filter((entry): entry is [string, string] => entry[1] !== null));
 }
 
-/** Strict read-only PHP Parser 5 lexical extents used only with real SCIP PHP facts. */
+interface PhpLexicalOptions {
+  phpExecutable?: string;
+  timeoutMs?: number;
+  fileStaticReturns?: Readonly<Record<string, string>>;
+  strict?: boolean;
+  onFailures?: (failures: readonly PhpParseFailure[]) => void;
+}
+
+/** Read-only PHP Parser 5 lexical extents. Only explicit, accounted file parse failures can be tolerated. */
 export async function extractPhpLexicalScopes(
   canonicalRoot: string,
   documentPaths: readonly string[],
-  options: { phpExecutable?: string; timeoutMs?: number; fileStaticReturns?: Readonly<Record<string, string>> } = {},
+  options: PhpLexicalOptions = {},
 ): Promise<ReadonlyMap<string, readonly ScipPhpLexicalScope[]>> {
   // macOS /tmp is a symlink to /private/tmp. Always pass a canonical root to
   // the PHP reader so it can enforce a strict path containment boundary.
@@ -412,7 +447,7 @@ export async function extractPhpLexicalScopes(
         return;
       }
       try {
-        finish(undefined, parseResponse(JSON.parse(Buffer.concat(stdout).toString("utf8")), new Set(paths)));
+        finish(undefined, parseResponse(JSON.parse(Buffer.concat(stdout).toString("utf8")), new Set(paths), options));
       } catch (error) {
         finish(error instanceof Error ? error : new Error(String(error)));
       }

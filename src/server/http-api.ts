@@ -1,4 +1,6 @@
 import { readFile } from "node:fs/promises";
+import { findCodeMapResourceError } from "../application/code-map-resource-error.js";
+import { FlowCaptureError } from "../adapters/mcp/flow-capture.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import type {
@@ -1588,6 +1590,15 @@ function sendNoContent(response: ServerResponse): void {
 }
 
 function sendError(response: ServerResponse, error: unknown): void {
+  if (error instanceof FlowCaptureError) {
+    sendJson(response, error.code.endsWith("_timeout") ? 504 : error.code === "flow_capture_busy" ? 409 : 503, { error: error.diagnostic });
+    return;
+  }
+  const resource = findCodeMapResourceError(error);
+  if (resource) {
+    sendJson(response, resource.diagnostic.code.endsWith("_timeout") ? 504 : 503, { error: resource.diagnostic });
+    return;
+  }
   if (error instanceof SourceStructureChannelError) {
     const statusCode = error.code === "source_structure_apply_unauthorized" ? 403
       : error.code === "source_structure_sync_unavailable" ? 503 : 400;

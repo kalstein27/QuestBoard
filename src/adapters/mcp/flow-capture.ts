@@ -1,8 +1,43 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
-import { delimiter, join, win32 } from "node:path";
+import { delimiter, isAbsolute, join, win32 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+
+const BROWSER_SETTING = "QUESTBOARD_FLOW_BROWSER_EXECUTABLE";
+const captureMessages = {
+  flow_browser_not_found: "Flow capture requires an installed Chrome or Edge browser; set QUESTBOARD_FLOW_BROWSER_EXECUTABLE on the daemon host",
+  flow_browser_config_invalid: "Configured Flow browser executable does not exist or is not an absolute executable path; review QUESTBOARD_FLOW_BROWSER_EXECUTABLE",
+  flow_capture_busy: "Another Flow screenshot is already running",
+  flow_capture_profile_failed: "Cannot create disposable browser profile; check daemon temporary-directory permissions",
+  flow_browser_launch_failed: "Browser could not start; check daemon account access to Chrome or Edge",
+  flow_browser_exited: "Browser exited before opening its debugging port; check browser headless support and policy",
+  flow_browser_start_timeout: "Browser did not open its local debugging port before the deadline",
+  flow_cdp_discovery_failed: "Cannot discover a local browser debugging page",
+  flow_cdp_connect_failed: "Cannot connect to the local browser debugging socket",
+  flow_cdp_timeout: "Browser debugging command timed out",
+  flow_cdp_failed: "Browser debugging command or connection failed",
+  flow_navigation_failed: "Browser could not navigate to the local QuestBoard Web/API",
+  flow_view_not_ready: "Flow did not become visible; check the daemon Web/API and project access",
+  flow_geometry_failed: "Browser did not return valid Flow card geometry",
+  flow_screenshot_failed: "Browser could not capture a valid PNG",
+  flow_screenshot_too_large: "Flow screenshot exceeds the image response limit; reduce viewport dimensions",
+} as const;
+export type FlowCaptureCode = keyof typeof captureMessages;
+export class FlowCaptureError extends Error {
+  cleanupWarning?: "flow_capture_profile_cleanup_failed";
+  constructor(readonly code: FlowCaptureCode, readonly stage: string,
+    readonly processDetail?: { exitCode?: number | null; signal?: NodeJS.Signals | null; systemCode?: string }) {
+    super(captureMessages[code]); this.name = "FlowCaptureError";
+  }
+  get diagnostic() {
+    return { code: this.code, message: this.message, stage: this.stage,
+      ...this.processDetail,
+      ...(this.cleanupWarning ? { cleanupWarning: this.cleanupWarning } : {}),
+      ...(this.code === "flow_browser_not_found" || this.code === "flow_browser_config_invalid" ? { environmentVariable: BROWSER_SETTING } : {}) };
+  }
+}
 
 /** Choose an installed Chrome/Edge binary without a shell or PATH command
  * execution. Use win32 paths even when tests emulate Windows on macOS. */
@@ -11,15 +46,15 @@ export function resolveFlowBrowserExecutable(
   env: NodeJS.ProcessEnv = process.env,
   exists: (path: string) => boolean = existsSync,
 ): string {
-  const configured = env.QUESTBOARD_FLOW_BROWSER_EXECUTABLE;
+  const value = (name: string) => platform === "win32" ? Object.entries(env)
+    .find(([key]) => key.toUpperCase() === name)?.[1] : env[name];
+  const configured = value(BROWSER_SETTING)?.trim();
   if (configured) {
-    if (exists(configured)) return configured;
-    throw new Error("Configured Flow browser executable does not exist");
+    if ((platform === "win32" ? win32.isAbsolute(configured) : isAbsolute(configured)) && exists(configured)) return configured;
+    throw new FlowCaptureError("flow_browser_config_invalid", "discovery");
   }
   let candidates: string[];
   if (platform === "win32") {
-    const value = (name: string) => Object.entries(env)
-      .find(([key]) => key.toUpperCase() === name)?.[1];
     const programFolders = [
       value("PROGRAMW6432"), value("PROGRAMFILES"), value("PROGRAMFILES(X86)"),
       "C:\\Program Files", "C:\\Program Files (x86)",
@@ -32,7 +67,7 @@ export function resolveFlowBrowserExecutable(
       ...(local ? [win32.join(local, "Google", "Chrome", "Application", "chrome.exe")] : []),
       ...actualRoots.map(root => win32.join(root, "Microsoft", "Edge", "Application", "msedge.exe")),
       ...(local ? [win32.join(local, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
-      ...(value("PATH") ?? "").split(";").filter(Boolean).flatMap(root => [
+      ...(value("PATH") ?? "").split(";").map(root => root.trim().replace(/^"|"$/g, "")).filter(win32.isAbsolute).flatMap(root => [
         win32.join(root, "chrome.exe"), win32.join(root, "msedge.exe"),
       ]),
     ];
@@ -49,7 +84,7 @@ export function resolveFlowBrowserExecutable(
     ]));
   }
   const found = candidates.find(exists);
-  if (!found) throw new Error("Flow capture requires an installed Chrome or Edge browser");
+  if (!found) throw new FlowCaptureError("flow_browser_not_found", "discovery");
   return found;
 }
 
@@ -57,7 +92,9 @@ export function resolveFlowBrowserExecutable(
  * renderer processes holding the disposable profile directory open. */
 async function killWindowsBrowserTree(pid: number): Promise<boolean> {
   return new Promise(resolve => {
-    const taskkill = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+    const root = process.env.SystemRoot;
+    if (!root || !win32.isAbsolute(root)) { resolve(false); return; }
+    const taskkill = spawn(win32.join(root, "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
       stdio: "ignore", windowsHide: true,
     });
     let finished = false;
@@ -77,13 +114,15 @@ async function killWindowsBrowserTree(pid: number): Promise<boolean> {
 }
 
 export async function stopFlowBrowser(
-  browser: Pick<ChildProcess, "pid" | "kill"> | undefined,
+  browser: Pick<ChildProcess, "pid" | "kill"> & Partial<Pick<ChildProcess, "exitCode" | "signalCode">> | undefined,
   platform: NodeJS.Platform = process.platform,
   killTree: (pid: number) => Promise<boolean> = killWindowsBrowserTree,
 ): Promise<void> {
   if (!browser?.pid) return;
   if (platform === "win32") {
+    if (browser.exitCode != null || browser.signalCode != null) return;
     if (await killTree(browser.pid)) return;
+    if (browser.exitCode != null || browser.signalCode != null) return;
   } else {
     try { process.kill(-browser.pid, "SIGKILL"); return; }
     catch { /* process group exited or unavailable */ }
@@ -120,46 +159,79 @@ export interface FlowImageCapture {
   geometry: { unit: "unscaled_canvas_css_px"; source: "browser_dom" };
   cards: Array<{ entityType: string; entityId: string; x: number; y: number; width: number; height: number }>;
   groups: Array<{ entityId: string; x: number; y: number; width: number; height: number }>;
+  cleanupWarning?: "flow_capture_profile_cleanup_failed";
 }
 /** Geometry-only variant avoids allocating/transporting a PNG for layout reads. */
 export type FlowDomGeometry = Omit<FlowImageCapture, "kind" | "imageBase64"> & {
   kind: "flow_dom_geometry";
 };
-class ChromeDebug {
+
+/** Windows may temporarily retain handles after Chromium exits. Do not
+ * replace a valid capture or its primary error with an incidental cleanup failure. */
+export async function cleanupFlowProfile(directory: string,
+  remove: typeof rm = rm): Promise<boolean> {
+  try {
+    await remove(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return true;
+  } catch { return false; }
+}
+
+export function resolveFlowDebugSocket(value: unknown, port: number): string {
+  try {
+    if (typeof value !== "string") throw Error();
+    const url = new URL(value);
+    if (url.protocol !== "ws:" || url.hostname !== "127.0.0.1" || Number(url.port) !== port
+      || url.username || url.password || url.search || url.hash || !/^\/devtools\/page\/[A-Za-z0-9_-]+$/.test(url.pathname)) throw Error();
+    return url.href;
+  } catch { throw new FlowCaptureError("flow_cdp_discovery_failed", "discovery"); }
+}
+export class ChromeDebug {
   private serial = 0;
   private pending = new Map<number, {
     resolve: (value: Record<string, unknown>) => void;
     reject: (error: Error) => void;
   }>();
-  constructor(readonly socket: WebSocket) {
+  private failAll(): void {
+    for (const waiting of this.pending.values()) waiting.reject(new FlowCaptureError("flow_cdp_failed", "cdp"));
+    this.pending.clear();
+  }
+  constructor(readonly socket: WebSocket, private readonly commandTimeoutMs = 5000) {
     socket.addEventListener("message", event => {
-      const message = JSON.parse(String(event.data)) as {
+      let message: {
         id?: number; result?: Record<string, unknown>; error?: { message?: string };
       };
+      try { message = JSON.parse(String(event.data)); } catch { this.failAll(); return; }
+      if (!message || typeof message !== "object") { this.failAll(); return; }
       if (typeof message.id !== "number") return;
       const waiting = this.pending.get(message.id);
       if (!waiting) return;
       this.pending.delete(message.id);
-      if (message.error) waiting.reject(new Error(message.error.message ?? "Chrome CDP error"));
+      if (message.error) waiting.reject(new FlowCaptureError("flow_cdp_failed", "cdp"));
       else waiting.resolve(message.result ?? {});
     });
-    socket.addEventListener("close", () => {
-      for (const waiting of this.pending.values()) waiting.reject(new Error("Chrome connection closed"));
-      this.pending.clear();
-    });
+    socket.addEventListener("close", () => this.failAll());
+    socket.addEventListener("error", () => this.failAll());
   }
   call(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
     const id = ++this.serial;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.socket.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new FlowCaptureError("flow_cdp_timeout", method));
+      }, this.commandTimeoutMs);
+      const settle = <T>(callback: (value: T) => void) => (value: T) => {
+        clearTimeout(timer); this.pending.delete(id); callback(value);
+      };
+      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      try { this.socket.send(JSON.stringify({ id, method, params })); }
+      catch { settle(reject)(new FlowCaptureError("flow_cdp_failed", method)); }
     });
   }
   async eval(expression: string): Promise<unknown> {
     const reply = await this.call("Runtime.evaluate", {
       expression, awaitPromise: true, returnByValue: true,
     });
-    if (reply.exceptionDetails) throw new Error("Flow browser evaluation failed");
+    if (reply.exceptionDetails) throw new FlowCaptureError("flow_cdp_failed", "evaluation");
     return (reply.result as { value?: unknown } | undefined)?.value;
   }
 }
@@ -193,42 +265,66 @@ async function captureBrowserFlow(
   const baseUrl = resolveFlowCaptureBaseUrl(options.baseUrl ??
     process.env.QUESTBOARD_FLOW_CAPTURE_URL ??
     "http://127.0.0.1:" + (process.env.QUESTBOARD_PORT ?? "4317"));
-  if (captureActive) throw new Error("Another Flow screenshot is already running");
-  const directory = mkdtempSync(join(tmpdir(), "questboard-flow-capture-"));
+  if (captureActive) throw new FlowCaptureError("flow_capture_busy", "admission");
+  let directory: string;
+  try { directory = mkdtempSync(join(tmpdir(), "questboard-flow-capture-")); }
+  catch { throw new FlowCaptureError("flow_capture_profile_failed", "profile"); }
   captureActive = true;
   const profile = join(directory, "chrome");
   let browser: ReturnType<typeof spawn> | undefined;
   let socket: WebSocket | undefined;
+  let result: FlowImageCapture | FlowDomGeometry | undefined;
+  let primary: FlowCaptureError | undefined;
+  let stage: FlowCaptureCode = "flow_browser_launch_failed";
   try {
     let launchError: Error | undefined;
     browser = spawn(executable, [
       "--headless=new", "--disable-gpu", "--disable-extensions",
       "--disable-background-networking", "--no-first-run", "--no-proxy-server",
-      "--disable-sync", "--remote-allow-origins=*",
+      "--disable-sync", "--remote-debugging-address=127.0.0.1",
       "--remote-debugging-port=0", "--window-size=" + width + "," + height,
       "--force-device-scale-factor=1", "--user-data-dir=" + profile, "about:blank",
-    ], { detached: true, stdio: "ignore" });
+    ], { detached: process.platform !== "win32", windowsHide: true, stdio: "ignore" });
     browser.on("error", error => { launchError = error; });
     let debugPort: number | undefined;
+    stage = "flow_browser_start_timeout";
     for (let attempt = 0; attempt < 120; attempt++) {
-      if (launchError) throw launchError;
+      if (launchError) {
+        const systemCode = (launchError as NodeJS.ErrnoException).code;
+        throw new FlowCaptureError("flow_browser_launch_failed", "launch",
+          systemCode && ["ENOENT", "EACCES", "EPERM", "ENOEXEC", "EINVAL", "EAGAIN"].includes(systemCode) ? { systemCode } : undefined);
+      }
+      if (browser.exitCode !== null || browser.signalCode !== null)
+        throw new FlowCaptureError("flow_browser_exited", "launch", { exitCode: browser.exitCode, signal: browser.signalCode });
       try {
         const firstLine = readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0];
         const port = Number(firstLine);
-        if (Number.isInteger(port) && port > 0) { debugPort = port; break; }
+        if (Number.isInteger(port) && port > 0 && port <= 65535) { debugPort = port; break; }
       } catch { /* Chrome is starting. */ }
       await sleep(75);
     }
-    if (!debugPort) throw new Error("Chrome did not open its local debugging port");
-    const targets = await (await fetch("http://127.0.0.1:" + debugPort + "/json/list")).json() as
+    if (!debugPort) throw new FlowCaptureError("flow_browser_start_timeout", "launch");
+    stage = "flow_cdp_discovery_failed";
+    const targetResponse = await fetch("http://127.0.0.1:" + debugPort + "/json/list", { redirect: "error", signal: AbortSignal.timeout(5000) });
+    if (!targetResponse.ok) throw new FlowCaptureError(stage, "discovery");
+    const targets = await targetResponse.json() as
       Array<{ type: string; webSocketDebuggerUrl: string }>;
     const page = targets.find(target => target.type === "page");
-    if (!page) throw new Error("Chrome did not expose a page");
-    socket = new WebSocket(page.webSocketDebuggerUrl);
+    if (!page) throw new FlowCaptureError(stage, "discovery");
+    const debugSocket = resolveFlowDebugSocket(page.webSocketDebuggerUrl, debugPort);
+    stage = "flow_cdp_connect_failed";
+    socket = new WebSocket(debugSocket);
     await new Promise<void>((resolve, reject) => {
-      socket!.addEventListener("open", () => resolve(), { once: true });
-      socket!.addEventListener("error", () => reject(new Error("Chrome socket failed")), { once: true });
+      const ws = socket!;
+      const timer = setTimeout(fail, 5000);
+      function cleanup() { clearTimeout(timer); ws.removeEventListener("open", open); ws.removeEventListener("error", fail); ws.removeEventListener("close", fail); }
+      function open() { cleanup(); resolve(); }
+      function fail() { cleanup(); reject(new FlowCaptureError("flow_cdp_connect_failed", "connect")); }
+      ws.addEventListener("open", open);
+      ws.addEventListener("error", fail);
+      ws.addEventListener("close", fail);
     });
+    stage = "flow_cdp_failed";
     const cdp = new ChromeDebug(socket);
     await cdp.call("Page.enable");
     await cdp.call("Runtime.enable");
@@ -239,16 +335,27 @@ async function captureBrowserFlow(
       source: 'localStorage.setItem("questboard.projectId",' + JSON.stringify(projectId) +
         ');localStorage.setItem("questboard.viewMode","investigation");',
     });
-    await cdp.call("Page.navigate", { url: baseUrl + "/?view=investigation" });
+    stage = "flow_navigation_failed";
+    const navigation = await cdp.call("Page.navigate", { url: baseUrl + "/?view=investigation" });
+    if (navigation.errorText) throw new FlowCaptureError(stage, "navigation");
     const ready = 'typeof state !== "undefined" && state.boardLoadedProjectId === ' +
       JSON.stringify(projectId) + ' && state.viewMode === "investigation" && ' +
       '!document.getElementById("investigation-board").classList.contains("hidden")';
     let loaded = false;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      if (await cdp.eval(ready).catch(() => false)) { loaded = true; break; }
+    stage = "flow_view_not_ready";
+    const readyDeadline = performance.now() + 7500;
+    while (performance.now() < readyDeadline) {
+      try {
+        if (await cdp.eval(ready)) { loaded = true; break; }
+      } catch (error) {
+        // Navigation can briefly replace the JavaScript execution context.
+        // Never retry a closed socket or a timed-out CDP command.
+        if (!(error instanceof FlowCaptureError) || error.code !== "flow_cdp_failed"
+          || socket.readyState !== WebSocket.OPEN) throw error;
+      }
       await sleep(75);
     }
-    if (!loaded) throw new Error("Flow did not become visible in the browser");
+    if (!loaded) throw new FlowCaptureError(stage, "readiness");
     const measurementExpr = [
       '(() => {',
       '  const position = el => ({',
@@ -264,30 +371,45 @@ async function captureBrowserFlow(
       '  };',
       '})()',
     ].join("\n");
+    stage = "flow_geometry_failed";
     const measurements = await cdp.eval(measurementExpr) as Pick<FlowImageCapture, "cards" | "groups">;
+    if (!measurements || !Array.isArray(measurements.cards) || !Array.isArray(measurements.groups))
+      throw new FlowCaptureError(stage, "geometry");
     const geometry = {
       viewport: { width, height },
       geometry: { unit: "unscaled_canvas_css_px" as const, source: "browser_dom" as const },
-      ...measurements,
+      cards: measurements.cards, groups: measurements.groups,
     };
-    if (!includeScreenshot) return { kind: "flow_dom_geometry", ...geometry };
+    if (!includeScreenshot) { result = { kind: "flow_dom_geometry", ...geometry }; return result; }
+    stage = "flow_screenshot_failed";
     const response = await cdp.call("Page.captureScreenshot", {
       format: "png", fromSurface: true, captureBeyondViewport: false,
     });
     const imageBase64 = response.data;
-    if (typeof imageBase64 !== "string" || imageBase64.length > 12_000_000) {
-      throw new Error("Flow screenshot is unavailable or exceeds the image response limit");
-    }
-    return {
+    if (typeof imageBase64 !== "string" || !imageBase64.startsWith("iVBORw0KGgo"))
+      throw new FlowCaptureError(stage, "screenshot");
+    if (imageBase64.length > 12_000_000) throw new FlowCaptureError("flow_screenshot_too_large", "screenshot");
+    result = {
       kind: "flow_png_capture", imageBase64,
       ...geometry,
     };
+    return result;
+  } catch (error) {
+    primary = error instanceof FlowCaptureError ? error : new FlowCaptureError(stage, stage);
+    throw primary;
   } finally {
     try { socket?.close(); } catch { /* close best-effort */ }
     try {
       await stopFlowBrowser(browser);
+    } catch {
+      // Still attempt removal; never override a capture result.
     } finally {
-      try { rmSync(directory, { recursive: true, force: true }); }
+      try {
+        if (!await cleanupFlowProfile(directory)) {
+          if (result) result.cleanupWarning = "flow_capture_profile_cleanup_failed";
+          if (primary) primary.cleanupWarning = "flow_capture_profile_cleanup_failed";
+        }
+      }
       finally { captureActive = false; }
     }
   }

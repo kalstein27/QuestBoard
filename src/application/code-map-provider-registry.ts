@@ -91,6 +91,9 @@ export interface CodeLanguageCapabilityReport {
   gapReason: CodeLanguageGapReason | null;
   /** Reasons for semantic-file shortfalls, when the provider supplies them. */
   semanticFileGapReasons?: readonly { reason: string; fileCount: number }[];
+  semanticFileFailures?: { count: number; examples: readonly {
+    path: string; reason: string; line?: number; message?: string;
+  }[] };
   /** Preserved provider diagnostics; does not redefine strict indexedFileCount. */
   semanticFunctionDiagnostics?: NonNullable<CodeLanguageCoverage["semanticFunctionDiagnostics"]>;
   installOptions: readonly CodeProviderInstallOption[];
@@ -424,6 +427,8 @@ export class CodeMapProviderRegistry {
       } else if (indexedFileCount < (eligibleFileCount ?? facts.files.length)) {
         gapReason = "partial_coverage";
       }
+      const failures = graphCoverage?.degraded
+        ? graphCoverage.semanticFileDiagnostics?.filter(item => item.reason === "scip_php_parse_failed") : undefined;
       return {
         language,
         discoveredFileCount: facts.files.length,
@@ -446,6 +451,7 @@ export class CodeMapProviderRegistry {
         gapReason,
         ...(graphCoverage?.semanticFileGapReasons
           ? { semanticFileGapReasons: graphCoverage.semanticFileGapReasons } : {}),
+        ...(failures?.length ? { semanticFileFailures: { count: failures.length, examples: failures.slice(0, 5) } } : {}),
         ...(graphCoverage?.semanticFunctionDiagnostics
           ? { semanticFunctionDiagnostics: graphCoverage.semanticFunctionDiagnostics } : {}),
         installOptions,

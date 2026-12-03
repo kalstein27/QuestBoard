@@ -89,6 +89,67 @@ test("H1 slow MCP read returns retry without cancelling or duplicating the cold 
 });
 }
 
+test("slow MCP read retains its actual failure for the same session and arguments exactly once", async () => {
+  let calls = 0;
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const diagnostic = { code: "read_worker_heap_exhausted", currentValue: 512, recommendedValue: 768 };
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    if (calls === 1) await gate;
+    const { message } = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id,
+      result: calls === 1 ? { isError: true, structuredContent: { error: diagnostic } }
+        : { structuredContent: { ready: true } } }));
+  }) as typeof fetch;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl, { requestTimeoutMs: 1000 });
+  const msg = (id: number, projectId = "a") => ({ jsonrpc: "2.0", id, method: "tools/call",
+    params: { name: "questboard_query_code_map", arguments: { projectId } } });
+  const first = await client.forwardMcp("session-a", msg(1)) as any;
+  assert.equal(first.result.structuredContent.error.code, "code_map_read_pending");
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  const otherSession = await client.forwardMcp("session-b", msg(9)) as any;
+  assert.equal(otherSession.result.structuredContent.ready, true);
+  const otherArgs = await client.forwardMcp("session-a", msg(10, "b")) as any;
+  assert.equal(otherArgs.result.structuredContent.ready, true);
+  const retry = await client.forwardMcp("session-a", msg(2)) as any;
+  assert.equal(retry.id, 2);
+  assert.deepEqual(retry.result.structuredContent.error, diagnostic);
+  assert.equal(calls, 3, "late failure must not trigger a second expensive read");
+  await client.forwardMcp("session-a", msg(3));
+  assert.equal(calls, 4);
+});
+
+test("late resource status is delivered with size and error; proxy deadline covers maximum worker timeout", async t => {
+  const timeout = AbortSignal.timeout;
+  const deadlines: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => { deadlines.push(ms); return timeout(ms); });
+  let finish!: () => void;
+  let calls = 0;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const codeMap = { indexed: null, snapshotSize: { bytes: 10 }, snapshotReadError: { code: "read_worker_timeout" } };
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    const { message } = JSON.parse(String(init?.body));
+    if (calls === 2) await gate;
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { structuredContent: { codeMap } } }));
+  }) as typeof fetch;
+  const msg = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "questboard_get_code_map_status", arguments: { projectId: "a" } } });
+  const normal = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl);
+  await normal.forwardMcp("a", msg(1));
+  assert.ok(deadlines[0]! > 120000);
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl, { requestTimeoutMs: 1000 });
+  const pending = await client.forwardMcp("a", msg(2)) as any;
+  assert.equal(pending.result.structuredContent.error.code, "code_map_read_pending");
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  const actual = await client.forwardMcp("a", msg(3)) as any;
+  assert.equal(actual.id, 3);
+  assert.deepEqual(actual.result.structuredContent.codeMap, codeMap);
+  assert.equal(calls, 2);
+});
+
 test("Code Map read timeout permits retry but mutation timeout preserves unknown state", async () => {
   const fetchImpl = (async () => {
     throw new DOMException("timeout", "TimeoutError");

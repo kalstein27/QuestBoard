@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { resolveIsolatedCodeMapHeapMiB } from "./code-map-isolated-heap.js";
 import { isolatedCodeMapEnv, isolatedWorkerExit, isIsolatedWorkerHeapOom } from "./code-map-isolated-env.js";
 import { CodeMapQueryError } from "../application/code-map-query.js";
+import { workerTimeoutError, snapshotSizeErrorFromReply } from "../application/code-map-resource-error.js";
 import { SourceStructureSelectionError } from "../application/source-structure-sync-graph.js";
 import type {
   CodeMapIsolatedReadExecutor,
@@ -12,7 +13,7 @@ import type {
 
 type Reply =
   | { type: "complete"; operation: CodeMapIsolatedReadOperation; value: unknown; childMaxRssMiB: number }
-  | { type: "failed"; code: string; message: string };
+  | { type: "failed"; code: string; message: string; resource?: unknown };
 
 export interface IsolatedCodeMapReadOptions {
   timeoutMs?: number;
@@ -79,10 +80,12 @@ async function runOne(
   signal?: AbortSignal,
 ): Promise<unknown> {
   if (signal?.aborted) throw cancelled();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rawTimeout = env.QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS?.trim();
+  const timeoutMs = options.timeoutMs ?? (rawTimeout ? Number(rawTimeout) : DEFAULT_TIMEOUT_MS);
   const heapMiB = resolveIsolatedCodeMapHeapMiB(env, "read", options.maxOldSpaceMiB);
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000) {
-    throw new RangeError("Invalid isolated Code Map read resource limits");
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000
+    || (options.timeoutMs === undefined && rawTimeout && !/^\d+$/.test(rawTimeout))) {
+    throw new RangeError("QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS must be an integer from 100 to 120000");
   }
   if (!request.projectId || !isAbsolute(request.rootPath))
     throw new TypeError("Isolated Code Map read requires an exact project and trusted absolute root");
@@ -135,11 +138,12 @@ async function runOne(
     }
     let settled = false;
     let reply: Reply | undefined;
+    const started = performance.now();
     const onAbort = (): void => {
       finish(cancelled());
     };
     const timeout = setTimeout(() => {
-      finish(new Error("Isolated Code Map read timed out"));
+      finish(workerTimeoutError("read", timeoutMs, Math.round(performance.now() - started)));
     }, timeoutMs);
     timeout.unref();
 
@@ -187,7 +191,13 @@ async function runOne(
     }
     function onClose(code: number | null, signal: NodeJS.Signals | null): void {
       if (settled) return;
+      if (current.detectedOom || isIsolatedWorkerHeapOom(current.stderr)) {
+        finish(isolatedWorkerExit("read", code, signal, current.stderr, undefined, true, heapMiB, Math.round(performance.now() - started)));
+        return;
+      }
       if (reply?.type === "failed") {
+        const resource = snapshotSizeErrorFromReply(reply.resource);
+        if (resource) { finish(resource); return; }
         if (reply.code.startsWith("source_structure_") || reply.code === "invalid_pinned_page"
           || reply.code === "selected_outside_page" || reply.code === "invalid_raw_anchor"
           || reply.code === "anchor_outside_selection") {
@@ -207,7 +217,7 @@ async function runOne(
           finish(new Error(reply.message));
         }
       } else if (code !== 0 || reply?.type !== "complete") {
-        finish(isolatedWorkerExit("read", code, signal, current.stderr, undefined, current.detectedOom));
+        finish(isolatedWorkerExit("read", code, signal, current.stderr, undefined, current.detectedOom, heapMiB, Math.round(performance.now() - started)));
       } else {
         complete();
       }

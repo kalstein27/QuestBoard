@@ -13,7 +13,7 @@ import type {
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
-import { extractPhpLexicalScopes, phpFileStaticReturnContext } from "./php-lexical-scopes.js";
+import { extractPhpLexicalScopes, phpFileStaticReturnContext, type PhpParseFailure } from "./php-lexical-scopes.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "./scip-normalizer.js";
 
@@ -216,12 +216,18 @@ export function normalizePhpScipDocumentPaths(
 
 export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot> {
   const nativeIndex = await new BundledScipIndexReader().read(input.indexPath);
-  const index = input.providerId === "scip-php"
+  let index = input.providerId === "scip-php"
     ? normalizePhpScipDocumentPaths(nativeIndex, input.request.rootPath, input.discoveredPhpPaths)
     : nativeIndex;
   const nativePaths = index.documents.map((document) => document.relativePath);
+  const failures: PhpParseFailure[] = [];
+  const strictSetting = process.env.QUESTBOARD_CODE_MAP_PHP_STRICT?.trim();
+  if (input.providerId === "scip-php" && strictSetting && strictSetting !== "0" && strictSetting !== "1")
+    throw new Error("QUESTBOARD_CODE_MAP_PHP_STRICT must be 0 or 1");
+  const lexicalOptions = { strict: strictSetting === "1",
+    onFailures: (items: readonly PhpParseFailure[]) => { for (const item of items) failures.push(item); } };
   const phpLexicalScopes = input.providerId === "scip-php"
-    ? await extractPhpLexicalScopes(input.request.rootPath, nativePaths)
+    ? await extractPhpLexicalScopes(input.request.rootPath, nativePaths, lexicalOptions)
     : undefined;
   const nativeSet = new Set(nativePaths);
   const syntaxOnlyPaths = input.providerId === "scip-php"
@@ -233,8 +239,27 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
   const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.length
     ? phpFileStaticReturnContext(phpLexicalScopes) : undefined;
   const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
-    ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, fileStaticReturns ? { fileStaticReturns } : {})
+    ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, {
+        ...lexicalOptions, ...(fileStaticReturns ? { fileStaticReturns } : {}),
+      })
     : undefined;
+  if (failures.length) {
+    const failed = new Set(failures.map(item => item.path));
+    // Do not publish definitions or call evidence originating in failed documents.
+    index = { ...index, documents: index.documents.filter(document => !failed.has(document.relativePath)) };
+    const firstParty = new Set(input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? [...nativePaths, ...syntaxOnlyPaths]);
+    const included = (path: string) => firstParty.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths);
+    const attempted = [...nativePaths, ...syntaxOnlyPaths].filter(included);
+    const nativeFirstParty = nativePaths.filter(included);
+    // A partial pass must retain some first-party evidence. Dependency
+    // documents cannot disguise a complete loss of project PHP evidence.
+    if ((attempted.length && attempted.every(path => failed.has(path)))
+      || (nativeFirstParty.length && nativeFirstParty.every(path => failed.has(path)))) {
+      const first = failures.find(item => included(item.path))!;
+      throw new Error("All first-party PHP documents in the affected pass failed: "
+        + first.path + ":" + first.line + ": " + first.message);
+    }
+  }
   return normalizeScipGraph({
     projectId: input.request.projectId,
     rootPath: input.request.rootPath,
@@ -246,6 +271,7 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     ...(input.discoveredPhpPaths ? { phpDiscoveredFilePaths: input.discoveredPhpPaths } : {}),
     ...(phpLexicalScopes ? { phpLexicalScopes } : {}),
     ...(phpSyntaxOnlyScopes ? { phpSyntaxOnlyScopes } : {}),
+    ...(failures.length ? { phpParseFailures: failures } : {}),
     providerId: input.providerId,
     indexArtifactSha256: input.indexArtifactSha256,
   });

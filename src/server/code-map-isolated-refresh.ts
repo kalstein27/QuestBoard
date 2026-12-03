@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { resolveQuestBoardCodeMapConfig } from "./code-map-config.js";
 import { publishStagedCodeMapSnapshot, discardStagedCodeMapSnapshot } from "../adapters/code-intelligence/code-map-persistence.js";
 import { isAbsolute } from "node:path";
+import { workerTimeoutError, snapshotSizeErrorFromReply } from "../application/code-map-resource-error.js";
 import { resolveIsolatedCodeMapHeapMiB } from "./code-map-isolated-heap.js";
 import { isolatedCodeMapEnv, isolatedWorkerExit, isIsolatedWorkerHeapOom } from "./code-map-isolated-env.js";
 import type { CodeIndexRequest } from "../application/code-intelligence.js";
@@ -13,7 +14,7 @@ import type {
 
 type ChildReply =
   | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
-  | { type: "failed"; code: "index_failed"; message: string };
+  | { type: "failed"; code: "index_failed"; message: string; resource?: unknown };
 
 export interface IsolatedCodeMapRefreshOptions {
   timeoutMs?: number;
@@ -78,6 +79,7 @@ async function runOne(
   childEnv.QUESTBOARD_CODE_MAP_ISOLATED_CHILD = "1";
 
   return await new Promise<CodeMapIsolatedRefreshReceipt>((resolve, reject) => {
+    const started = performance.now();
     const child = fork(new URL("./code-map-index-child.js", import.meta.url), [], {
       cwd: process.cwd(),
       env: childEnv,
@@ -102,7 +104,7 @@ async function runOne(
     let settled = false;
     let reply: ChildReply | undefined;
     const timeout = setTimeout(() => {
-      finish(new Error(`Isolated Code Map refresh timed out after ${limitMs} ms (QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS)`));
+      finish(workerTimeoutError("refresh", limitMs, Math.round(performance.now() - started)));
       killOwnedProcessGroup(child);
     }, limitMs);
     timeout.unref();
@@ -146,7 +148,9 @@ async function runOne(
       activeChildren.delete(child);
       if (settled) { discard(); return; }
       if (exitCode !== 0 || reply?.type !== "complete") {
-        finish(isolatedWorkerExit("refresh", exitCode, signal, stderr, reply?.type === "failed" ? reply.message : undefined, detectedOom));
+        const resource = reply?.type === "failed" ? snapshotSizeErrorFromReply(reply.resource) : undefined;
+        finish(!detectedOom && !isIsolatedWorkerHeapOom(stderr) && resource ? resource :
+          isolatedWorkerExit("refresh", exitCode, signal, stderr, reply?.type === "failed" ? reply.message : undefined, detectedOom, heapMiB, Math.round(performance.now() - started)));
         return;
       }
       try {

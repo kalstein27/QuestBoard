@@ -54,6 +54,7 @@ export interface FlowLayoutConnection {
   kind: string;
 }
 export interface FlowLayoutScene {
+  cleanupWarning?: FlowDomGeometry["cleanupWarning"];
   projectId: string;
   digest: string;
   graphMode: boolean;
@@ -96,27 +97,30 @@ export function detectFlowLayoutOverlaps(elements: FlowLayoutElement[]): FlowLay
   const overlaps: FlowLayoutOverlap[] = [];
   const add = (firstId: string, secondId: string, kind: FlowLayoutOverlap["kind"]) =>
     overlaps.push({ firstId, secondId, kind });
-  for (let i = 0; i < cards.length && i < 500; i++) {
-    for (let j = i + 1; j < cards.length && j < 500; j++) {
-      if (intersects(cards[i]!, cards[j]!)) add(cards[i]!.entityId, cards[j]!.entityId, "card_card");
+  const orderedCards = [...cards].sort((a, b) => a.x - b.x);
+  const orderedGroups = [...groups].sort((a, b) => a.x - b.x);
+  for (let i = 0; i < orderedCards.length; i++) {
+    const card = orderedCards[i]!;
+    for (let j = i + 1; j < orderedCards.length && orderedCards[j]!.x < card.x + card.width; j++) {
+      if (intersects(card, orderedCards[j]!)) add(card.entityId, orderedCards[j]!.entityId, "card_card");
     }
   }
-  for (let i = 0; i < groups.length && i < 500; i++) {
-    const group = groups[i]!;
+  for (let i = 0; i < orderedGroups.length; i++) {
+    const group = orderedGroups[i]!;
     if (group.parentGroupId) {
       const parent = byId.get(group.parentGroupId);
       if (parent && !contains(parent, group)) add(group.entityId, parent.entityId, "group_outside_parent");
     }
-    for (let j = i + 1; j < groups.length && j < 500; j++) {
-      const other = groups[j]!;
+    for (let j = i + 1; j < orderedGroups.length && orderedGroups[j]!.x < group.x + group.width; j++) {
+      const other = orderedGroups[j]!;
       if (!isAncestor(group.entityId, other.entityId) &&
           !isAncestor(other.entityId, group.entityId) && intersects(group, other)) {
         add(group.entityId, other.entityId, "group_group");
       }
     }
   }
-  for (const card of cards.slice(0, 500)) {
-    for (const group of groups.slice(0, 500)) {
+  for (const card of cards) {
+    for (const group of groups) {
       if (card.groupId && isAncestor(group.entityId, card.groupId)) {
         // An estimated height is not proof that a member extends beyond its
         // group. Report definite coordinate/width escapes, or use actual DOM
@@ -158,8 +162,24 @@ export function findVacantFlowGroupPosition(
 }
 
 const label = (text: string, max = 160) => Array.from(text).slice(0, max).join("");
-const lines = (text: string, chars = 42) =>
-  Math.max(1, Math.ceil(Array.from(text).length / chars));
+// Browser-free approximation of CSS wrapping. Wide CJK glyphs occupy
+// more space than Latin characters; do not count hidden descriptions.
+function lines(text: string, width: number, fontSize: number): number {
+  let count = 1, used = 0;
+  for (const word of text.trim().split(/\s+/u)) {
+    const widths = Array.from(word, c => /[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/u.test(c) ? fontSize
+      : /[MW@%]/u.test(c) ? fontSize * .85 : /[il1.,:;!|' ]/u.test(c) ? fontSize * .32 : fontSize * .54);
+    const wordWidth = widths.reduce((sum, n) => sum + n, 0);
+    const gap = used ? fontSize * .32 : 0;
+    if (used && used + gap + wordWidth > width) { count++; used = 0; }
+    else used += gap;
+    for (const glyph of widths) {
+      if (used + glyph > width) { count++; used = 0; }
+      used += glyph;
+    }
+  }
+  return count;
+}
 
 export function flowLayoutDigest(graph: InvestigationGraphSnapshot): string {
   // Include membership and topology, so rearranging from a stale map cannot
@@ -181,6 +201,8 @@ export function flowLayoutDigest(graph: InvestigationGraphSnapshot): string {
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     items: graph.items.map(i => [i.id, i.nodeId, i.title, i.sortOrder])
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    itemTasks: graph.itemTaskLinks.map(l => [l.itemId, l.taskId])
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
   };
   return createHash("sha256").update(JSON.stringify(state)).digest("hex");
 }
@@ -192,6 +214,11 @@ export function flowLayoutScene(
   const positions = new Map(graph.positions.map(p => [p.entityType + ":" + p.entityId, p]));
   const members = new Map(graph.flowWorkGroupMemberships.map(m => [m.entityType + ":" + m.entityId, m.groupId]));
   const tasksById = new Map(graph.tasks.map(t => [t.id, t]));
+  const outgoingCounts = new Map<string, number>();
+  const taskLinkCounts = new Map<string, number>();
+  for (const link of graph.itemLinks) outgoingCounts.set(link.fromItemId, (outgoingCounts.get(link.fromItemId) ?? 0) + 1);
+  for (const link of graph.itemTaskLinks) if (tasksById.has(link.taskId))
+    taskLinkCounts.set(link.itemId, (taskLinkCounts.get(link.itemId) ?? 0) + 1);
   const itemsByNode = new Map<string, typeof graph.items>();
   for (const item of graph.items) {
     const nodeItems = itemsByNode.get(item.nodeId) ?? [];
@@ -228,14 +255,19 @@ export function flowLayoutScene(
         const items = [...(itemsByNode.get(n.id) ?? [])]
           .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
         const visible = items.slice(0, 4);
-        const itemHeight = visible.reduce((sum, item) =>
-          sum + 18 + Math.min(4, lines(item.title, 46)) * 14, 0);
+        const itemHeight = visible.reduce((sum, item) => {
+          const outgoing = outgoingCounts.get(item.id) ?? 0;
+          const linkedTasks = taskLinkCounts.get(item.id) ?? 0;
+          return sum + Math.max(30, Math.ceil(15 + lines(item.title, 231, 11) * 15.4))
+            + Math.min(2, outgoing) * 18 + (outgoing > 2 ? 28 : 0)
+            + linkedTasks * 33;
+        }, 0);
         return {
           entityType: "investigation_node" as const, entityId: n.id,
           title: label(n.title), descriptionPreview: label(n.description, 240), width: 330,
           // Conservative browser-free footprint. The actual DOM may grow with
           // linked Tasks/badges; image/DOM readings must report measured sizes.
-          height: Math.max(140, 110 + Math.min(3, lines(n.title, 40)) * 16 +
+          height: Math.max(90, 91 + (lines(n.title, 265, 12) - 1) * 16 +
             itemHeight + (items.length > 4 ? 28 : 0)),
           itemCount: items.length,
           previewItems: visible.map(i => ({ id: i.id, title: label(i.title) })),
@@ -332,6 +364,7 @@ export function withMeasuredFlowGeometry(
   const maxY = Math.max(1000, ...elements.map(e => e.y + e.height));
   return {
     ...scene, elements, overlaps: detectFlowLayoutOverlaps(elements),
+    ...(measured.cleanupWarning ? { cleanupWarning: measured.cleanupWarning } : {}),
     bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
   };
 }
@@ -503,11 +536,22 @@ export function planFlowArrangement(
         `Directed Flow has ${cycles} feedback cycle(s) in ${parent?.title ?? "the project"}; ` +
         "nodes within each cycle share one column because not every cycle arrow can point right.");
       const bottoms = new Map<number, number>();
+      const widths = new Map<number, number>();
+      for (const block of blocks) {
+        const col = levels.get(block.entityId)!;
+        widths.set(col, Math.max(widths.get(col) ?? 0, block.width));
+      }
+      const lefts = new Map<number, number>();
+      let left = startX;
+      for (const col of [...widths.keys()].sort((a, b) => a - b)) {
+        lefts.set(col, left);
+        left += widths.get(col)! + gapX;
+      }
       for (const block of [...blocks].sort((a, b) =>
         levels.get(a.entityId)! - levels.get(b.entityId)! || order(a, b))) {
         const col = levels.get(block.entityId)!;
         const y = bottoms.get(col) ?? startY;
-        result.set(block.entityId, { x: startX + col * stepX, y });
+        result.set(block.entityId, { x: lefts.get(col)!, y });
         bottoms.set(col, y + block.height + gapY);
       }
     } else {
@@ -544,23 +588,35 @@ export function planFlowArrangement(
   const parents: Array<FlowLayoutElement | undefined> = [
     ...[...groups].sort((a, b) => depth(b) - depth(a)), undefined,
   ];
+  const changedRect = (element: FlowLayoutElement) => {
+    const prev = original.get(element.entityType + ":" + element.entityId)!;
+    return prev.x !== element.x || prev.y !== element.y ||
+      prev.width !== element.width || prev.height !== element.height;
+  };
   // Full directed layouts have already packed every block in disjoint
   // left-to-right layers (after child sizes are final). A second, coordinate-
   // ordered rightward push can reverse a previously valid directed group edge.
   // Scoped layouts still need to move neighboring, untouched groups apart.
   for (const parent of options.mode === "flow" && !selected ? [] : parents) {
-    const siblings = childGroups(parent).sort((a, b) =>
+    if (parent?.collapsed) continue;
+    const siblings = [...childGroups(parent), ...directCards(parent)].sort((a, b) =>
       Number(protectedIds.has(b.entityId)) - Number(protectedIds.has(a.entityId)) || order(a, b));
     const placed: FlowLayoutElement[] = [];
     for (const sibling of siblings) {
       for (let tries = 0; tries < placed.length + 1; tries++) {
-        const obstacle = placed.find(other => intersects(sibling, other));
+        const obstacle = placed.find(other => {
+          if (!intersects(sibling, other)) return false;
+          if (!selected) return true;
+          // Leave unrelated, pre-existing card collisions alone. Repair only
+          // collisions involving a block affected by this arrangement.
+          return changedRect(sibling) || changedRect(other);
+        });
         if (!obstacle) break;
-        shiftGroup(sibling, Math.max(1, obstacle.x + obstacle.width + 32 - sibling.x), 0);
+        move(sibling, Math.max(sibling.x + 1, obstacle.x + obstacle.width + 32), sibling.y);
       }
       placed.push(sibling);
     }
-    if (parent) growToChildren(parent);
+    if (parent && (!selected || protectedIds.has(parent.entityId) || siblings.some(changedRect))) growToChildren(parent);
   }
   if (options.mode === "grid" && scene.graphMode && scene.connections.length) {
     warnings.push("Grid layout does not preserve arrow direction; use mode=flow for directed connections.");

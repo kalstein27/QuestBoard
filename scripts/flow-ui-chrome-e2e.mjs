@@ -238,10 +238,11 @@ try {
   }
   const richEstimate=initialScene.elements.find(e=>e.entityId===rich.id);
   const smallEstimate=initialScene.elements.find(e=>e.entityId===compact.id);
-  assert.ok(richEstimate.height>=result.richHeight,
-    "browser-free estimated card footprint must not be smaller than rendered content");
-  assert.ok(smallEstimate.height>=result.smallHeight,
-    "short card estimated footprint must not be smaller than rendered content");
+  const estimateErrors={rich:richEstimate.height-result.richHeight,small:smallEstimate.height-result.smallHeight};
+  console.log("FLOW_ESTIMATE_COMPARISON="+JSON.stringify({estimated:{rich:richEstimate.height,small:smallEstimate.height},
+    actual:{rich:result.richHeight,small:result.smallHeight},errors:estimateErrors}));
+  assert.ok(Math.abs(estimateErrors.rich)<=20 && Math.abs(estimateErrors.small)<=10,
+    "browser-free estimates must stay close to the observed CSS fixture, not merely overestimate");
   assert.ok(result.richWidth<=330 && result.smallWidth>=270,"card width was not bounded");
   assert.equal(result.descriptionInCard,false);
   assert.equal(result.nodeDescriptionInCard,false);

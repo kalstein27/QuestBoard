@@ -8,6 +8,7 @@ import type {
 import type { CodeMapManualRelationReader } from "../application/code-map-augmentation.js";
 import type { QuestBoardRepository } from "../application/quest-board-repository.js";
 import { CodeMapQueryError } from "../application/code-map-query.js";
+import { findCodeMapResourceError } from "../application/code-map-resource-error.js";
 import { SourceStructureSelectionError, deriveSourceStructureSyncGraph } from "../application/source-structure-sync-graph.js";
 import { resolveSourceStructureSelection, type SourceStructureChannelSelection } from "../application/source-structure-channel.js";
 import type { CodeMapSourceTreeRequest } from "../application/code-map-web-read.js";
@@ -18,7 +19,7 @@ import { createConfiguredCodeMapRuntime } from "./code-map-config.js";
 type Start = { type: "read"; request: CodeMapIsolatedReadRequest };
 type Reply =
   | { type: "complete"; operation: CodeMapIsolatedReadOperation; value: unknown; childMaxRssMiB: number }
-  | { type: "failed"; code: string; message: string };
+  | { type: "failed"; code: string; message: string; resource?: unknown };
 
 const MAX_RESULT_BYTES = 1024 * 1024;
 const OPERATIONS = new Set<CodeMapIsolatedReadOperation>([
@@ -187,11 +188,13 @@ process.on("message", (data: unknown) => {
       childMaxRssMiB: +(process.resourceUsage().maxRSS / 1024).toFixed(1),
     });
   })().catch((error: unknown) => {
+    const resource = findCodeMapResourceError(error);
     const known = error instanceof CodeMapQueryError || error instanceof SourceStructureSelectionError;
     finish({
       type: "failed",
       code: known ? error.code : "code_map_read_failed",
       message: known ? error.message.slice(0, 256) : "Isolated Code Map read failed",
+      ...(resource ? { resource: resource.diagnostic } : {}),
     });
   });
 });

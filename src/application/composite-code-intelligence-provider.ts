@@ -308,13 +308,14 @@ function languageCoverage(
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFileGapReasons
           ? { semanticFileGapReasons: semanticScopes[0].semanticFileGapReasons } : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFileDiagnostics
-          ? { semanticFileDiagnostics: semanticScopes[0].semanticFileDiagnostics.filter(entry => paths.has(normalizedPath(entry.path))) }
+          ? { semanticFileDiagnostics: semanticScopes[0].semanticFileDiagnostics.filter(entry =>
+            entry.reason === "scip_php_parse_failed" || paths.has(normalizedPath(entry.path))) }
           : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFunctionDiagnostics
           ? { semanticFunctionDiagnostics: semanticScopes[0].semanticFunctionDiagnostics } : {}),
         fidelity,
         providerIds,
-        degraded: affectedByProviderFailure,
+        degraded: affectedByProviderFailure || semanticScopes.some(scope => scope.degraded),
       };
     });
 }
@@ -325,10 +326,11 @@ function makeCoverage(
   contributions: readonly ProviderContribution[],
   excludedLanguages: ReadonlySet<string>,
 ): CodeGraphCoverage {
+  const languages = languageCoverage(graph, providers, contributions, excludedLanguages);
   return {
-    degraded: providers.some((provider) => provider.status !== "fresh"),
+    degraded: providers.some((provider) => provider.status !== "fresh") || languages.some(language => language.degraded),
     providers,
-    languages: languageCoverage(graph, providers, contributions, excludedLanguages),
+    languages,
   };
 }
 

@@ -87,6 +87,29 @@ On first start, that database receives a stable UUID and the daemon pins it to t
 
 The Web UI exposes Quest, Flow, and Code workspaces plus Agent Follow presence controls. Use `npm run daemon` when you intentionally want the canonical Tailnet-bound mode; it binds to the machine's active Tailscale IPv4. See [`docs/NETWORK-ACCESS.md`](docs/NETWORK-ACCESS.md) before enabling access from another device.
 
+### Preserve local daemon logs across restarts
+
+For a local daemon started manually or by a Windows launcher, use the built-in
+append-only log launch command (after building):
+
+```bash
+npm run daemon:local:logged
+```
+
+Both daemon stdout and stderr are appended to `.questboard/daemon.log` in
+the repository working directory. Startup errors and earlier executions remain
+in the same file. This is an alternative to `daemon:local`, not a second daemon.
+Stop the previous daemon first, retain the same database/identity settings, and
+change the actual launcher command. Do not also redirect or truncate this log in
+the external launcher (including PowerShell Start-Process redirection).
+The ordinary console launch, MCP stdio proxy, managed-service and supervised
+launch contracts are unchanged; their external log owners remain responsible
+for append/retention. Existing external log files are not migrated.
+
+The append file grows until the operator archives it with the daemon stopped.
+Keep it private (including Windows directory ACLs); it can contain paths and
+diagnostic identifiers. Do not commit or share raw logs.
+
 ### Configuration
 
 | Variable | Purpose | Default |
@@ -111,10 +134,18 @@ The Web UI exposes Quest, Flow, and Code workspaces plus Agent Follow presence c
 | `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB` | Index worker-specific old-space override (64–4096 MiB) | shared limit |
 | `QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB` | Read worker-specific old-space override (64–4096 MiB) | shared limit |
 | `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS` | Isolated refresh deadline (100–900000 ms) | `240000` |
+| `QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS` | Isolated read deadline (100–120000 ms) | `20000` |
 | `QUESTBOARD_PHP_EXECUTABLE` | PHP executable for lexical AST extraction, including isolated workers | `php` |
+| `QUESTBOARD_CODE_MAP_PHP_STRICT` | `1` rejects any PHP AST parse failure; `0` skips explicitly diagnosed files and publishes degraded coverage | `0` |
 | `QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE` | Optional override for the bundled `scip-typescript` indexer executable | local `node_modules/.bin/scip-typescript` |
 | `QUESTBOARD_SCIP_PHP_EXECUTABLE` | Optional SCIP PHP executable override | target project's `vendor/bin/scip-php` |
 | `QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE` | Optional Swift SourceKit-LSP launcher override | `/usr/bin/xcrun` |
+| `QUESTBOARD_FLOW_BROWSER_EXECUTABLE` | Absolute Chrome/Edge executable path for browser Flow capture on the daemon host | auto-discover |
+
+Flow browser capture returns bounded stage-specific errors instead of generic internal errors.
+If browser discovery fails, configure the executable in the daemon launch environment (not just the MCP client environment).
+Browser startup, CDP discovery/connection and commands have bounded deadlines; profile cleanup retries locked files.
+A capture can still return its image with a cleanup warning if the disposable browser profile could not be removed.
 
 ### Code Map provider setup
 

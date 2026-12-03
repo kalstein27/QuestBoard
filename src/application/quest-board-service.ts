@@ -1491,7 +1491,7 @@ export class QuestBoardService {
   /** Project-wide automatic arrangement stays entirely server-side: no large
    * MCP coordinate payload, no partial chunk commits, and one replay receipt. */
   arrangeProjectFlowLayout(
-    projectId: string, arrangement: Pick<FlowArrangeOptions, "mode" | "columns" | "resizeGroup">,
+    projectId: string, arrangement: FlowArrangeOptions,
     actor: ActorRef, options: MutationOptions = {}, expectedLayoutDigest?: string,
   ): { applied: number; changeCount: number; layoutDigest: string; warnings: string[] } {
     if (expectedLayoutDigest !== undefined && !/^[0-9a-f]{64}$/.test(expectedLayoutDigest)) {

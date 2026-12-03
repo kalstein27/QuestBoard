@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { DEFAULT_QUESTBOARD_PORT, parseQuestBoardPort } from "../server/runtime.js";
 import { findTailscaleIpv4 } from "../server/network.js";
 import {
@@ -11,10 +12,14 @@ const configuredTimeoutMs = Number(process.env.QUESTBOARD_DAEMON_REQUEST_TIMEOUT
 const DEFAULT_REQUEST_TIMEOUT_MS = Number.isSafeInteger(configuredTimeoutMs)
   && configuredTimeoutMs >= 1000 && configuredTimeoutMs <= 120000 ? configuredTimeoutMs : 5_000;
 const LONG_RUNNING_REQUEST_TIMEOUT_MS = 120_000;
+// The remote daemon may allow a read worker up to 120s. Leave room for
+// daemon admission/IPC and HTTP response delivery, independently of its env.
+const CODE_MAP_READ_REQUEST_TIMEOUT_MS = 135_000;
 const DAEMON_CLIENT_HEADER = "x-questboard-daemon-client";
 const LONG_RUNNING_AGENT_TOOLS = new Set([
   "questboard_refresh_code_map",
   "questboard_capture_flow_view",
+  "questboard_get_flow_visual_layout",
 ]);
 // A cold isolated snapshot load may exceed the ordinary 5s RPC deadline.
 // Keep that budget for unrelated work; only graph-heavy reads get headroom.
@@ -36,6 +41,7 @@ export interface QuestBoardDaemonClientOptions {
 export class QuestBoardDaemonClient {
   readonly baseUrl: string;
   private pendingSlowRead: Promise<unknown> | undefined;
+  private lateReadFailure: { key: string; expiresAt: number; response: Record<string, unknown> } | undefined;
 
   constructor(
     baseUrl: string,
@@ -121,6 +127,13 @@ export class QuestBoardDaemonClient {
     // Never replay or detach a mutation.
     const id = (message as { id?: unknown } | null)?.id;
     if (!tool || !CODE_MAP_READ_AGENT_TOOLS.has(tool) || (typeof id !== "number" && typeof id !== "string")) return request();
+    const key = createHash("sha256").update(JSON.stringify([sessionId, (message as { params: unknown }).params])).digest("hex");
+    if (this.lateReadFailure && this.lateReadFailure.expiresAt <= Date.now()) this.lateReadFailure = undefined;
+    if (this.lateReadFailure?.key === key) {
+      const response = this.lateReadFailure.response;
+      this.lateReadFailure = undefined;
+      return { ...response, id };
+    }
     const retry = () => ({
       jsonrpc: "2.0", id,
       result: {
@@ -140,7 +153,24 @@ export class QuestBoardDaemonClient {
       if (result !== deadline) return result;
       this.pendingSlowRead = pending;
       const clear = () => { if (this.pendingSlowRead === pending) this.pendingSlowRead = undefined; };
-      void pending.then(clear, clear);
+      void pending.then(value => {
+        // Keep only one bounded failure, never a stale successful snapshot.
+        // Deliver once to the same session/tool/arguments with the retry's ID.
+        const response = value as (Record<string, unknown> & { result?: {
+          isError?: boolean;
+          structuredContent?: { codeMap?: { snapshotReadError?: unknown }; refresh?: {
+            state?: string; lastGoodSnapshotVerificationError?: unknown;
+          } };
+        } }) | null;
+        const content = response?.result?.structuredContent;
+        if (response?.id === id && response.jsonrpc === "2.0"
+          && (response.result?.isError === true || response.error || content?.codeMap?.snapshotReadError
+            || content?.refresh?.state === "failed" || content?.refresh?.lastGoodSnapshotVerificationError)
+          && Buffer.byteLength(JSON.stringify(response)) <= 64 * 1024) {
+          this.lateReadFailure = { key, response, expiresAt: Date.now() + 120_000 };
+        }
+        clear();
+      }, clear);
       return retry();
     } finally {
       clearTimeout(timer);
@@ -164,7 +194,7 @@ export class QuestBoardDaemonClient {
 
   private requestTimeoutMs(toolName: string | undefined): number {
     if (toolName && CODE_MAP_READ_AGENT_TOOLS.has(toolName)) {
-      return this.options.requestTimeoutMs ?? Math.max(DEFAULT_REQUEST_TIMEOUT_MS, 30_000);
+      return this.options.requestTimeoutMs ?? Math.max(DEFAULT_REQUEST_TIMEOUT_MS, CODE_MAP_READ_REQUEST_TIMEOUT_MS);
     }
     return toolName && LONG_RUNNING_AGENT_TOOLS.has(toolName)
       ? (this.options.longRunningRequestTimeoutMs ?? LONG_RUNNING_REQUEST_TIMEOUT_MS)

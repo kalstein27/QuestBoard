@@ -1,3 +1,4 @@
+import { findCodeMapResourceError, type CodeMapResourceDiagnostic } from "../application/code-map-resource-error.js";
 import type {
   ActivityType,
   ActorRef,
@@ -55,7 +56,7 @@ import {
 } from "../application/code-map-provider-registry.js";
 import { recommendCodeMapNextAction } from "../application/code-map-next-action.js";
 import { flowLayoutScene, planFlowArrangement, withMeasuredFlowGeometry, type FlowLayoutChange, type FlowLayoutScene } from "../application/flow-visual-layout.js";
-import { captureFlowView, measureFlowView } from "./mcp/flow-capture.js";
+import { captureFlowView, measureFlowView, FlowCaptureError } from "./mcp/flow-capture.js";
 import { renderFlowPng } from "./mcp/flow-png-render.js";
 import { renderFlowSvg } from "./mcp/flow-svg-render.js";
 import { AGENT_FOCUS_SURFACES, AGENT_NAVIGATION_INTENTS, type AgentFocusService } from "../application/agent-focus.js";
@@ -640,7 +641,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_capture_flow_view",
-    description: "Capture the actual QuestBoard Flow browser viewport as PNG and report DOM-measured card and group geometry in unscaled CSS pixels. Read-only, requires local Chrome and a running QuestBoard daemon. Unlike estimated browser-free layout dimensions, measurements are exact for the rendered viewport.",
+    description: "Capture the actual QuestBoard Flow browser viewport as PNG and report DOM-measured card and group geometry in unscaled CSS pixels. Read-only, requires local Chrome or Edge on the running QuestBoard daemon host. Capture failures identify their stage and cause code. Unlike estimated browser-free layout dimensions, measurements are exact for the rendered viewport.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -667,7 +668,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_arrange_flow_visual_layout",
-    description: "Preview a deterministic browser-free Flow arrangement without modifying data. Changes are paginated, up to 100 per response; use changeOffset/changeLimit to inspect large projects. For a whole-project plan of any size, call questboard_apply_project_flow_arrangement with the same mode/options and expectedLayoutDigest, avoiding large coordinate payloads. Explicit change batches remain limited to 100.",
+    description: "Preview a deterministic browser-free Flow arrangement without modifying data. Use mode=flow for directed arrows; grid ignores direction. Changes are paginated, up to 100 per response; use changeOffset/changeLimit. Apply the entire project or selected group atomically with questboard_apply_project_flow_arrangement, passing the same groupId/options and expectedLayoutDigest. Explicit coordinate batches remain limited to 100.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -714,12 +715,13 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_apply_project_flow_arrangement",
-    description: "Atomically calculate and apply an entire project's grid/flow arrangement inside the QuestBoard service, including more than 100 elements. Pass expectedLayoutDigest from the preview to reject stale scenes. No coordinate-array upload, no partial chunk writes; never changes semantic relations. Returns counts and warnings. For group-only or manual coordinates use the bounded explicit layout API.",
+    description: "Atomically calculate and apply a project-wide or group-scoped grid/flow arrangement, including more than 100 elements. Pass the same groupId/options and expectedLayoutDigest from the preview. No coordinate-array upload or partial chunk writes; never changes semantic relations. Use mode=flow for directed arrows. Manual coordinates remain limited to 100.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
         mode: { type: "string", enum: ["grid", "flow"] },
+        groupId: { type: "string", minLength: 1 },
         columns: { type: "integer", minimum: 1, maximum: 8 },
         resizeGroup: { type: "boolean" },
         expectedLayoutDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
@@ -1732,6 +1734,7 @@ export function executeQuestBoardAgentTool(
             overlapAccuracy: measured ? "browser_dom" : "conservative_estimate",
             viewportWidthAssumption: viewportWidth },
           bounds: layout.bounds, overlapCount: layout.overlaps.length, overlaps: layout.overlaps.slice(0, 30),
+          ...(layout.cleanupWarning ? { cleanupWarning: layout.cleanupWarning } : {}),
           ...elements, connectionPage: connections.page, connections: connections.connections,
         };
       };
@@ -1826,7 +1829,7 @@ export function executeQuestBoardAgentTool(
       const projectId = requireString(args, "projectId");
       const mode = requireEnum(args, "mode", ["grid", "flow"] as const);
       return service.arrangeProjectFlowLayout(projectId, {
-        mode, ...optionalPositiveIntegerProperty(args, "columns"),
+        mode, ...optionalStringProperty(args, "groupId"), ...optionalPositiveIntegerProperty(args, "columns"),
         ...optionalBooleanProperty(args, "resizeGroup"),
       }, requireActor(args), mutationOptions(args), optionalString(args, "expectedLayoutDigest"));
     }
@@ -2018,17 +2021,18 @@ export function executeQuestBoardAgentTool(
       const project = service.getProject(projectId);
       const codeMap = requireCodeMapService(context);
       const refresh = codeMap.refreshJob(projectId);
-      const format = (indexed: boolean) => ({
+      const format = (indexed: boolean | null, verificationError?: CodeMapResourceDiagnostic) => ({
         refresh: refresh
           ? {
               ...refresh,
               lastGoodSnapshotAvailable: indexed,
+              ...(verificationError ? { lastGoodSnapshotVerificationError: verificationError } : {}),
               recommendedNextAction: recommendCodeMapNextAction({
                 projectId,
                 surface: "refresh",
                 enabled: true,
                 rootPathConfigured: Boolean(project.rootPath),
-                indexed,
+                indexed: indexed === true,
                 refresh,
               }),
             }
@@ -2040,14 +2044,12 @@ export function executeQuestBoardAgentTool(
                 surface: "refresh",
                 enabled: true,
                 rootPathConfigured: Boolean(project.rootPath),
-                indexed,
+                indexed: indexed === true,
               }),
             }
           : {}),
       });
-      return codeMap.isolatedReadsEnabled
-        ? codeMap.lastGoodSnapshotAvailableAsync(projectId).then(format)
-        : format(Boolean(codeMap.getCached(projectId)));
+      return withRefreshSnapshotAvailability(codeMap, projectId, format);
     }
     case "questboard_get_code_map_provider_capabilities": {
       const projectId = requireString(args, "projectId");
@@ -2368,6 +2370,9 @@ export function executeQuestBoardAgentTool(
 }
 
 export function describeQuestBoardError(error: unknown): { code: string; message: string } {
+  if (error instanceof FlowCaptureError) return error.diagnostic;
+  const resource = findCodeMapResourceError(error);
+  if (resource) return resource.diagnostic;
   if (error instanceof SourceStructureChannelError) return { code: error.code, message: error.message };
   if (error instanceof SourceStructureSelectionError) return {
     code: error.code, message: "Source Structure selection is invalid or its pinned source changed",
@@ -2413,6 +2418,10 @@ function codeMapProviderStatusSummary(report: CodeMapProviderCapabilityReport): 
   return {
     providerHealth: report.health,
     semanticCoverage: report.semanticCoverage,
+    ...(report.languages.some(language => language.semanticFileFailures) ? {
+      semanticFileFailures: report.languages.flatMap(language => language.semanticFileFailures
+        ? [{ language: language.language, ...language.semanticFileFailures }] : []),
+    } : {}),
     languageDetection: report.providers.some((provider) => provider.requirement === "unknown")
       ? "unknown"
       : "ready",
@@ -2440,7 +2449,23 @@ async function codeMapAgentStatus(
 ): Promise<Record<string, unknown>> {
   const project = service.getProject(projectId);
   const codeMap = context.codeMapService;
-  const summary = codeMap ? await codeMap.snapshotReadSummary(projectId) : { indexed: false };
+  const summary = codeMap ? await codeMap.snapshotReadSummary(projectId).catch(error => {
+    const resource = findCodeMapResourceError(error);
+    if (!resource) throw error;
+    // Preserve the status surface even when the graph itself is unreadable.
+    // Null means unverified, not missing. Do not advise automatic reindexing.
+    const snapshotSize = codeMap.snapshotSize(projectId);
+    return { indexed: null, snapshotReadError: resource.diagnostic, ...(snapshotSize ? { snapshotSize } : {}) } as const;
+  }) : { indexed: false };
+  if (summary.indexed === null && "snapshotReadError" in summary) {
+    return {
+      projectId, enabled: true, available: true, rootPathConfigured: Boolean(project.rootPath),
+      indexed: null, excludedPaths: project.codeMapExcludedPaths ?? [],
+      ...(summary.snapshotSize ? { snapshotSize: summary.snapshotSize } : {}),
+      snapshotReadError: summary.snapshotReadError,
+      ...(codeMap ? { provider: codeMap.providerId, capabilities: codeMap.capabilities } : {}),
+    };
+  }
   const snapshotState = 'snapshotState' in summary ? summary.snapshotState : undefined;
   const hydrationDiagnostic = 'hydrationDiagnostic' in summary ? summary.hydrationDiagnostic : undefined;
   const snapshotIdentity = 'snapshotIdentity' in summary ? summary.snapshotIdentity : undefined;
@@ -2465,6 +2490,7 @@ async function codeMapAgentStatus(
     rootPathConfigured: Boolean(project.rootPath),
     indexed: summary.indexed,
     excludedPaths: project.codeMapExcludedPaths ?? [],
+    ...("snapshotSize" in summary && summary.snapshotSize ? { snapshotSize: summary.snapshotSize } : {}),
     ...(codeMap ? { provider: codeMap.providerId, capabilities: codeMap.capabilities } : {}),
     ...(summary.indexed
       ? {
@@ -2511,7 +2537,7 @@ function refreshCodeMapForAgent(
     projectId, rootPath: project.rootPath,
     excludedPaths: project.codeMapExcludedPaths ?? [],
   });
-  const result = (indexed: boolean): { refresh: Record<string, unknown> } => ({
+  const result = (indexed: boolean | null, verificationError?: CodeMapResourceDiagnostic): { refresh: Record<string, unknown> } => ({
     refresh: {
       projectId,
       provider: codeMap.providerId,
@@ -2521,21 +2547,31 @@ function refreshCodeMapForAgent(
       startedAt: refresh.startedAt,
       updatedAt: refresh.updatedAt,
       lastGoodSnapshotAvailable: indexed,
+      ...(verificationError ? { lastGoodSnapshotVerificationError: verificationError } : {}),
       recommendedNextAction: recommendCodeMapNextAction({
         projectId,
         surface: "refresh",
         enabled: true,
         rootPathConfigured: true,
-        indexed,
+        indexed: indexed === true,
         refresh,
       }),
     },
   });
   // Older in-memory service integrations retain a synchronous agent contract.
   // Only the daemon's configured isolated read mode returns a Promise.
-  return codeMap.isolatedReadsEnabled
-    ? codeMap.lastGoodSnapshotAvailableAsync(projectId).then(result)
-    : result(Boolean(codeMap.getCached(projectId)));
+  return withRefreshSnapshotAvailability(codeMap, projectId, result);
+}
+
+function withRefreshSnapshotAvailability<T>(codeMap: CodeMapService, projectId: string,
+  format: (indexed: boolean | null, verificationError?: CodeMapResourceDiagnostic) => T): T | Promise<T> {
+  const failed = (error: unknown): T => {
+    const resource = findCodeMapResourceError(error);
+    if (!resource) throw error;
+    return format(null, resource.diagnostic);
+  };
+  if (codeMap.isolatedReadsEnabled) return codeMap.lastGoodSnapshotAvailableAsync(projectId).then(indexed => format(indexed), failed);
+  try { return format(Boolean(codeMap.getCached(projectId))); } catch (error) { return failed(error); }
 }
 
 function requireCodeMapService(context: QuestBoardAgentToolContext): CodeMapService {
@@ -2613,12 +2649,14 @@ function codeMapRuntimeSettings(codeMap: CodeMapService | undefined) {
     environment: {
       presence: Object.fromEntries(presenceKeys.map(key => [key, Boolean(process.env[key]?.trim())])),
       numeric: {
+        QUESTBOARD_CODE_MAP_PHP_STRICT: numeric("QUESTBOARD_CODE_MAP_PHP_STRICT", 0, 1, 0),
         QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB: numeric("QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB", 16, 2048, 128),
         QUESTBOARD_CODE_MAP_ISOLATED_HEAP_MIB: numeric("QUESTBOARD_CODE_MAP_ISOLATED_HEAP_MIB", 64, 4096, 512),
         QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB: numeric("QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB", 64, 4096, 512),
         QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB: numeric("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB", 64, 4096, 512),
         QUESTBOARD_CODE_MAP_ISOLATED_READ_IDLE_MS: numeric("QUESTBOARD_CODE_MAP_ISOLATED_READ_IDLE_MS", 0, 2147483647, 600000),
         QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: numeric("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS", 100, 900000, 240000),
+        QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS: numeric("QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS", 100, 120000, 20000),
       },
       note: "Environment indicators are not effective startup overrides. Specific worker heap settings override the shared heap setting.",
     },

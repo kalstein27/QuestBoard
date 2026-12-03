@@ -215,6 +215,7 @@ export type CodeMapQueryResult =
         analysisState: "included" | "excluded" | "failed";
         providerIds: readonly string[];
         reason: string;
+        diagnostic?: { line?: number; message?: string };
       }[];
       matchedCount: number;
       offset: number;
@@ -913,7 +914,7 @@ export function queryCodeGraph(
       const files = graph.nodes.filter((node) => node.kind === "file" && node.location?.path);
       const byLanguage = new Map(graph.coverage?.languages.map((item) => [item.language, item] as const) ?? []);
       const semanticDiagnostics = new Map(graph.coverage?.languages.flatMap(item =>
-        (item.semanticFileDiagnostics ?? []).map(entry => [entry.path, entry.reason] as const)) ?? []);
+        (item.semanticFileDiagnostics ?? []).map(entry => [entry.path, entry] as const)) ?? []);
       const nativePaths = new Set(graph.nodes.filter((node) => node.location?.path
         && node.provenance?.some((item) => item.providerId.startsWith("scip-") && item.freshness !== "stale"))
         .map((node) => node.location!.path));
@@ -926,7 +927,7 @@ export function queryCodeGraph(
         discoveredCountByLanguage.set(language, (discoveredCountByLanguage.get(language) ?? 0) + 1);
         if (nativePaths.has(path)) nativeCountByLanguage.set(language, (nativeCountByLanguage.get(language) ?? 0) + 1);
       }
-      const fileInfo = files.map((file) => {
+      const fileInfo: Extract<CodeMapQueryResult, {operation: "list_files"}>["files"][number][] = files.map((file) => {
         const path = file.location!.path;
         const language = normalizedNodeLanguage(file) === "unknown"
           ? inferCodeLanguageFromPath(path) ?? "unknown" : normalizedNodeLanguage(file);
@@ -938,7 +939,9 @@ export function queryCodeGraph(
           : structural ? "structural" as const : "file-only" as const;
         const providerIds = [...new Set(provenance.map((item) => item.providerId))].sort();
         const coverage = byLanguage.get(language);
-        const diagnostic = semanticDiagnostics.get(path);
+        const detail = semanticDiagnostics.get(path);
+        const diagnostic = detail?.reason;
+        const parseFailed = diagnostic === "scip_php_parse_failed";
         const excludedByScope = analysisLevel !== "semantic"
           && (diagnostic === "scip_php_outside_composer_scope" || diagnostic === "scip_php_template_excluded"
           || (coverage?.semanticFileDiagnostics === undefined
@@ -950,18 +953,36 @@ export function queryCodeGraph(
           && discoveredCountByLanguage.get(language) === coverage.fileCount));
         const providerFailed = analysisLevel !== "semantic" && graph.coverage?.providers.some((provider) =>
           provider.status === "failed" && (provider.languages === undefined || provider.languages.includes(language)));
-        const analysisState = excludedByScope ? "excluded" as const
+        const analysisState = parseFailed ? "failed" as const : excludedByScope ? "excluded" as const
           : providerFailed ? "failed" as const : "included" as const;
         const fileType = classifyCodeFileType(path);
         return { path, language, fileType: fileType.type, classificationReason: fileType.reason,
           analysisLevel, analysisState, providerIds,
-          reason: excludedByScope ? diagnostic ?? "provider_project_scope"
+          ...(parseFailed ? { diagnostic: { ...(detail?.line !== undefined ? { line: detail.line } : {}),
+            ...(detail?.message !== undefined ? { message: detail.message } : {}) } } : {}),
+          reason: parseFailed ? "scip_php_parse_failed" : excludedByScope ? diagnostic ?? "provider_project_scope"
             : providerFailed ? "provider_failed_language_scope"
               : analysisLevel === "semantic" ? "native_scip_evidence"
                 : diagnostic ?? (analysisLevel === "structural" ? "ast_or_syntax_evidence"
                   : language === "unknown" ? fileType.reason : "no_verified_structural_or_semantic_evidence"),
         };
       });
+      // A failed dependency may not be part of the first-party inventory.
+      // Expose its actual failed path without inventing semantic/file graph nodes.
+      if (semanticDiagnostics.size) {
+        let known: Set<string> | undefined;
+        for (const detail of semanticDiagnostics.values()) {
+          if (detail.reason !== "scip_php_parse_failed") continue;
+          known ??= new Set(fileInfo.map(file => file.path));
+          if (known.has(detail.path)) continue;
+          const fileType = classifyCodeFileType(detail.path);
+          fileInfo.push({ path: detail.path, language: "php", fileType: fileType.type,
+            classificationReason: fileType.reason, analysisLevel: "file-only", analysisState: "failed",
+            providerIds: ["scip-php"], reason: detail.reason,
+            diagnostic: { ...(detail.line !== undefined ? { line: detail.line } : {}),
+              ...(detail.message !== undefined ? { message: detail.message } : {}) } });
+        }
+      }
       const filterPath = normalizeText(input.path)?.replaceAll("\\", "/")
         .replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
       const filterLanguage = normalizeText(input.language)?.toLowerCase();

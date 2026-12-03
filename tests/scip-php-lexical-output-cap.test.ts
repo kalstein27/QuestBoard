@@ -48,6 +48,10 @@ test("PHP lexical output rejects a valid JSON envelope with incomplete parsing",
       extractPhpLexicalScopes(root, ["src/Test.php"], { phpExecutable: executable }),
       /PHP AST lexical extraction incomplete: parsed 0\/1, errors 1/,
     );
+    await assert.rejects(
+      extractPhpLexicalScopes(root, ["src/Test.php"], { phpExecutable: executable, strict: false }),
+      /PHP AST lexical extraction incomplete/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

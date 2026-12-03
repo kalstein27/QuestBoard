@@ -28,6 +28,8 @@ import {
   safeCodeMapPath,
 } from "./file-inventory.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
+import { snapshotSizeError } from "../../application/code-map-resource-error.js";
+import type { CodeMapSnapshotSize } from "../../application/code-map-persistence.js";
 
 // Bounded configurable limit for large code snapshots.
 function maxSnapshotBytes(): number {
@@ -76,8 +78,10 @@ function writeSnapshot(path: string, snapshot: Parameters<CodeMapPersistedSnapsh
   mkdirSync(dirname(path), { recursive: true });
   const temporaryPath = path + "." + process.pid + "." + randomUUID() + ".tmp";
   const serialized = JSON.stringify(snapshot) + "\n";
-  if (Buffer.byteLength(serialized) > maxSnapshotBytes()) {
-    throw new Error("Persisted Code Map snapshot exceeds the write limit");
+  const bytes = Buffer.byteLength(serialized);
+  const limitBytes = maxSnapshotBytes();
+  if (bytes > limitBytes) {
+    throw snapshotSizeError(bytes, limitBytes);
   }
   let descriptor: number | undefined;
   try {
@@ -146,8 +150,26 @@ export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersisted
     if (!existsSync(path)) return undefined;
     const metadata = statSync(path);
     if (!metadata.isFile()) throw new Error("Persisted Code Map snapshot is not a regular file");
-    if (metadata.size > maxSnapshotBytes()) throw new Error("Persisted Code Map snapshot exceeds the read limit");
+    const limitBytes = maxSnapshotBytes();
+    if (metadata.size > limitBytes) throw snapshotSizeError(metadata.size, limitBytes);
     return JSON.parse(readFileSync(path, "utf8"));
+  }
+
+  snapshotSize(projectId: string): CodeMapSnapshotSize | undefined {
+    try {
+      const metadata = statSync(projectSnapshotPath(this.#storageRoot, projectId));
+      if (!metadata.isFile()) return undefined;
+      const bytes = metadata.size;
+      const limitBytes = maxSnapshotBytes();
+      const ratio = bytes / limitBytes;
+      return { bytes, limitBytes, usagePercent: Math.round(ratio * 1000) / 10,
+        environmentVariable: "QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB",
+        ...(ratio > 1 ? { warning: "snapshot_size_limit_exceeded" as const }
+          : ratio >= 0.8 ? { warning: "snapshot_near_size_limit" as const } : {}) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
   }
 
   loadRefreshJob(projectId: string): unknown | undefined {

@@ -36,7 +36,7 @@ if (!is_array($externalFileReturns) || count($externalFileReturns) > 150000) {
 }
 $parser = (new PhpParser\ParserFactory())->createForNewestSupportedVersion();
 $result = [];
-$errors = 0;
+$failures = [];
 $parsed = 0;
 $globalScopes = 0;
 $globalCallReferenceSites = 0;
@@ -51,8 +51,7 @@ function qbPhpParsedFile(string $root, mixed $relative, PhpParser\Parser $parser
         || !is_file($full) || filesize($full) > 3_000_000) return null;
     $source = file_get_contents($full);
     if (!is_string($source) || strlen($source) > 3_000_000) return null;
-    try { $ast = $parser->parse($source); }
-    catch (PhpParser\Error) { return null; }
+    $ast = $parser->parse($source);
     if ($ast === null) return null;
     $names = new PhpParser\NodeTraverser();
     $names->addVisitor(new PhpParser\NodeVisitor\NameResolver());
@@ -165,8 +164,21 @@ $classParents = [];
 $classAncestors = [];
 $fileStaticReturns = [];
 foreach ($paths as $relative) {
-    $parsedFile = qbPhpParsedFile($root, $relative, $parser);
-    if ($parsedFile === null) continue;
+    try {
+        $parsedFile = qbPhpParsedFile($root, $relative, $parser);
+    } catch (PhpParser\Error $error) {
+        // No declaration from a failed file may enter shared type context.
+        $failures[$relative] = [
+            'path' => $relative,
+            'line' => max(1, $error->getStartLine()),
+            'message' => substr(preg_replace('/[\x00-\x1f\x7f]/', ' ', $error->getRawMessage()), 0, 300),
+        ];
+        continue;
+    }
+    if ($parsedFile === null) {
+        fwrite(STDERR, "PHP AST input unreadable, outside root, or exceeds file limit\n");
+        exit(2);
+    }
     [, $decls] = $parsedFile;
     // Traverse class declarations without keeping ASTs from other documents in memory.
     foreach ($decls as $namespaceNode) {
@@ -295,6 +307,7 @@ foreach ($externalFileReturns as $key => $return) {
         || array_key_exists($key, $fileStaticReturns) ? null : $return;
 }
 foreach ($paths as $relative) {
+    if (isset($failures[$relative])) continue;
     if (!is_string($relative) || strlen($relative) > 1024
         || str_contains($relative, "\0")
         || !str_ends_with(strtolower($relative), '.php')) {
@@ -307,12 +320,9 @@ foreach ($paths as $relative) {
     }
     $source = file_get_contents($fullPath);
     if (!is_string($source) || strlen($source) > 3_000_000) continue;
-    try {
-        $ast = $parser->parse($source);
-    } catch (PhpParser\Error) {
-        $errors++;
-        continue;
-    }
+    // A new error after the declaration pass may mean the source changed.
+    // Fail the whole operation rather than retain inconsistent type evidence.
+    $ast = $parser->parse($source);
     if ($ast === null) continue;
     $parsed++;
     $lineStarts = [0];
@@ -1742,5 +1752,6 @@ foreach ($paths as $relative) {
     }
     $result[$relative] = $visitor->scopes;
 }
-echo json_encode(['documents' => $result, 'parsed' => $parsed, 'errors' => $errors],
+echo json_encode(['documents' => (object)$result, 'parsed' => $parsed,
+    'errors' => count($failures), 'failures' => array_values($failures)],
     JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);

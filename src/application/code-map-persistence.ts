@@ -1,4 +1,13 @@
 import type { CodeGraphSnapshot } from "./code-intelligence.js";
+import type { CodeMapResourceDiagnostic } from "./code-map-resource-error.js";
+
+export interface CodeMapSnapshotSize {
+  bytes: number;
+  limitBytes: number;
+  usagePercent: number;
+  warning?: "snapshot_near_size_limit" | "snapshot_size_limit_exceeded";
+  environmentVariable: "QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB";
+}
 
 export const CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION = 1 as const;
 
@@ -44,6 +53,7 @@ export interface CodeMapPersistedSnapshotStore {
   load(projectId: string): unknown | undefined;
   /** Cheap transaction-time revision pin; never deserialize a raw graph. */
   revisionToken?(projectId: string): string | undefined;
+  snapshotSize?(projectId: string): CodeMapSnapshotSize | undefined;
   save(projectId: string, snapshot: PersistedCodeMapSnapshotEnvelope): void;
 }
 
@@ -96,7 +106,7 @@ export interface CodeMapRefreshJobReceipt {
   relationCount?: number;
   changedCodeNodeCount?: number;
   changedArchitectureNodeCount?: number;
-  error?: {
+  error?: CodeMapResourceDiagnostic | {
     code: "refresh_failed" | "refresh_interrupted";
     message: string;
   };

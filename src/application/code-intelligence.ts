@@ -99,7 +99,9 @@ export interface CodeLanguageCoverage {
   /** Exact provider scope/document gaps, retained for paged file lookup rather than status output. */
   semanticFileDiagnostics?: readonly {
     path: string;
-    reason: "scip_php_document_missing" | "scip_php_outside_composer_scope" | "scip_php_template_excluded";
+    reason: "scip_php_document_missing" | "scip_php_outside_composer_scope" | "scip_php_template_excluded" | "scip_php_parse_failed";
+    line?: number;
+    message?: string;
   }[];
   /** Diagnostic only: complete-file counts above retain their existing strict meaning. */
   semanticFunctionDiagnostics?: {

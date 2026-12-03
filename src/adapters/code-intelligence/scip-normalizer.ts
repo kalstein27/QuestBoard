@@ -157,6 +157,7 @@ export interface NormalizeScipGraphInput {
   phpLexicalScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
   /** AST scopes for omitted scripts; only exact native-target file calls can be recovered. */
   phpSyntaxOnlyScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
+  phpParseFailures?: readonly { path: string; line: number; message: string }[];
   providerId?: string;
   fidelity?: CodeFidelityLevel;
   /** SHA-256 of the actual index.scip bytes; do not substitute a source hash. */
@@ -841,18 +842,28 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   const effectiveEligiblePhpPaths = eligiblePhpPaths && nativeIndexedFirstPartyPhpPaths
     ? new Set([...eligiblePhpPaths, ...nativeIndexedFirstPartyPhpPaths])
     : eligiblePhpPaths;
+  const parseFailures = new Map((input.phpParseFailures ?? [])
+    .filter(item => !isCodeMapPathExcluded(item.path, input.excludedPaths))
+    .map(item => [item.path, item] as const));
+  for (const path of parseFailures.keys()) {
+    if (discoveredPhpPaths?.has(path)) effectiveEligiblePhpPaths?.add(path);
+  }
   const excludedPhpCount = discoveredPhpPaths && effectiveEligiblePhpPaths
     ? Math.max(0, discoveredPhpPaths.size - effectiveEligiblePhpPaths.size) : 0;
   const phpFileDiagnostics: NonNullable<import("../../application/code-intelligence.js").CodeLanguageCoverage["semanticFileDiagnostics"]>[number][] = [];
   if (providerId === "scip-php" && discoveredPhpPaths && effectiveEligiblePhpPaths) {
     for (const path of [...discoveredPhpPaths].sort()) {
+      if (parseFailures.has(path)) continue;
       if (nativeIndexedFirstPartyPhpPaths?.has(path)) continue;
       phpFileDiagnostics.push({ path, reason: effectiveEligiblePhpPaths.has(path)
         ? "scip_php_document_missing" : path.endsWith(".blade.php")
           ? "scip_php_template_excluded" : "scip_php_outside_composer_scope" });
     }
   }
-  if (eligiblePhpPaths && !semanticFileCountByLanguage.has("php")) {
+  for (const failure of parseFailures.values()) {
+    phpFileDiagnostics.push({ ...failure, reason: "scip_php_parse_failed" });
+  }
+  if ((eligiblePhpPaths || parseFailures.size) && !semanticFileCountByLanguage.has("php")) {
     semanticFileCountByLanguage.set("php", 0);
   }
 
@@ -1863,7 +1874,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       }],
     } : {}),
     coverage: {
-      degraded: false,
+      degraded: parseFailures.size > 0,
       providers: [{
         providerId,
         status: "fresh",
@@ -1885,11 +1896,12 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
           ...(language === "php" && discoveredPhpPaths ? {
             semanticExcludedFileCount: excludedPhpCount,
             ...(excludedPhpCount ? { semanticExclusionReason: "provider_project_scope" as const } : {}),
-            semanticFileDiagnostics: phpFileDiagnostics,
           } : {}),
+          ...(language === "php" && (discoveredPhpPaths || parseFailures.size)
+            ? { semanticFileDiagnostics: phpFileDiagnostics } : {}),
           fidelity,
           providerIds: [providerId],
-          degraded: false,
+          degraded: language === "php" && parseFailures.size > 0,
         })),
     },
   };

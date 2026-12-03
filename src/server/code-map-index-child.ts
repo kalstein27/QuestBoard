@@ -7,6 +7,7 @@ import type { CodeMapManualRelationReader } from "../application/code-map-augmen
 import type { QuestBoardRepository } from "../application/quest-board-repository.js";
 import { createConfiguredCodeMapRuntime } from "./code-map-config.js";
 import { isolatedWorkerDiagnostic } from "./code-map-isolated-env.js";
+import { findCodeMapResourceError } from "../application/code-map-resource-error.js";
 
 /**
  * Dedicated, single-use Code Map index process.
@@ -17,7 +18,7 @@ import { isolatedWorkerDiagnostic } from "./code-map-isolated-env.js";
 type Start = { type: "start"; request: CodeIndexRequest; publicationToken: string };
 type Finish =
   | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
-  | { type: "failed"; code: "index_failed"; message: string };
+  | { type: "failed"; code: "index_failed"; message: string; resource?: unknown };
 
 let started = false;
 function finish(message: Finish): void {
@@ -80,5 +81,9 @@ process.once("message", (data: unknown) => {
       receipt,
       childMaxRssMiB: +(process.resourceUsage().maxRSS / 1024).toFixed(1),
     });
-  })().catch(error => finish({ type: "failed", code: "index_failed", message: isolatedWorkerDiagnostic(error) }));
+  })().catch(error => {
+    const resource = findCodeMapResourceError(error);
+    finish({ type: "failed", code: "index_failed", message: isolatedWorkerDiagnostic(error),
+      ...(resource ? { resource: resource.diagnostic } : {}) });
+  });
 });

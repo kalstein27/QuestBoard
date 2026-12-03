@@ -50,7 +50,7 @@ test("estimated card height does not falsely assert group escape; DOM measuremen
   const f = fixture();
   try {
     f.service.setBoardPosition(f.project.id, {
-      entityType: "investigation_node", entityId: f.capture.id, x: 40, y: 60,
+      entityType: "investigation_node", entityId: f.capture.id, x: 40, y: 80,
     }, actor);
     const scene = flowLayoutScene(f.project.id, f.service.getInvestigationGraph(f.project.id));
     const before = scene.elements.find(e => e.entityId === f.capture.id)!;
@@ -69,6 +69,11 @@ test("estimated card height does not falsely assert group escape; DOM measuremen
         ({ entityId: e.entityId, x: e.x, y: e.y, width: e.width, height: e.height })),
     };
     const measured = withMeasuredFlowGeometry(scene, geometry);
+    assert.equal(measured.cleanupWarning, undefined);
+    const cleanupWarning = "flow_capture_profile_cleanup_failed" as const;
+    const measuredWithWarning = withMeasuredFlowGeometry(scene, { ...geometry, cleanupWarning });
+    assert.equal(measuredWithWarning.cleanupWarning, cleanupWarning);
+    assert.deepEqual(measuredWithWarning.elements, measured.elements);
     const card = measured.elements.find(e => e.entityId === f.capture.id)!;
     assert.equal(card.height, 120);
     assert.equal(card.sizeSource, "browser_dom");
@@ -311,6 +316,9 @@ test("MCP exposes a paginated browser-free visual scene with geometry, topology 
 test("group-scoped grid preview and atomic apply change layout without editing graph semantics", () => {
   const f = fixture();
   try {
+    f.service.setBoardPosition(f.project.id, {
+      entityType: "investigation_node", entityId: f.receiver.id, x: 1200, y: 90,
+    }, actor);
     const plan = run(f.service, "questboard_arrange_flow_visual_layout", {
       projectId: f.project.id, mode: "grid", columns: 1, groupId: f.group.id, resizeGroup: true,
     }) as Plan;
@@ -339,8 +347,8 @@ test("group-scoped grid preview and atomic apply change layout without editing g
     assert.notEqual(apply.result.structuredContent.layoutDigest, plan.layoutDigest);
     const positions = f.service.listBoardPositions(f.project.id);
     assert.notDeepEqual(positions, originalPositions);
-    assert.equal(positions.some(p => p.entityId === f.receiver.id), false,
-      "unrelated card positions must remain untouched");
+    assert.deepEqual(positions.find(p => p.entityId === f.receiver.id),
+      originalPositions.find(p => p.entityId === f.receiver.id), "unrelated card positions must remain untouched");
     assert.ok(f.service.getFlowWorkGroup(f.group.id).height > f.group.height);
     assert.deepEqual(
       new Set(f.service.getInvestigationGraph(f.project.id).itemLinks.map(l => l.id)),
@@ -494,6 +502,22 @@ test("scoped Flow refuses to create a new reversed arrow while resolving sibling
   } finally { repo.close(); }
 });
 
+test("scoped layout never grows an unrelated group with pre-existing overflowing members", () => {
+  const f = fixture();
+  try {
+    const unrelated = f.service.createFlowWorkGroup({ projectId: f.project.id, title: "Unrelated",
+      x: 9000, y: 90, width: 360, height: 140 }, actor);
+    const card = f.service.createInvestigationNode({ projectId: f.project.id, title: "Existing overflow" }, actor);
+    f.service.setFlowWorkGroupMembership({ groupId: unrelated.id, entityType: "investigation_node", entityId: card.id }, actor);
+    f.service.setBoardPosition(f.project.id, { entityType: "investigation_node", entityId: card.id, x: 9020, y: 500 }, actor);
+    const options = { projectId: f.project.id, groupId: f.group.id, mode: "grid" };
+    const plan = run(f.service, "questboard_arrange_flow_visual_layout", options) as Plan;
+    assert.ok(!plan.changes.some(change => change.entityId === unrelated.id || change.entityId === card.id));
+    run(f.service, "questboard_apply_project_flow_arrangement", { ...options, expectedLayoutDigest: plan.layoutDigest, actor });
+    assert.deepEqual(f.service.getFlowWorkGroup(unrelated.id), unrelated);
+  } finally { f.repo.close(); }
+});
+
 test("layout writes reject stale scenes, invalid foreign entities and duplicate operations atomically", () => {
   const f = fixture();
   try {
@@ -624,4 +648,56 @@ test("180-node project preview pages all changes and applies one full directed a
       })),
     }), /1 to 100 changes/);
   } finally { repo.close(); }
+});
+
+test("group-scoped automatic arrangement applies more than 100 changes in one MCP transaction", async () => {
+  const repo = new SqliteQuestBoardRepository();
+  const service = new QuestBoardService(repo);
+  try {
+    const project = service.createProject({ name: "Large group" }, actor);
+    const group = service.createFlowWorkGroup({ projectId: project.id, title: "Large group", x: 40, y: 90, width: 1500, height: 300 }, actor);
+    for (let i = 0; i < 130; i++) {
+      const card = service.createInvestigationNode({ projectId: project.id, title: "Card " + i }, actor);
+      service.setFlowWorkGroupMembership({ groupId: group.id, entityType: "investigation_node", entityId: card.id }, actor);
+      service.setBoardPosition(project.id, { entityType: "investigation_node", entityId: card.id, x: 80, y: 180 }, actor);
+    }
+    const outsider = service.createInvestigationNode({ projectId: project.id, title: "Unrelated" }, actor);
+    service.setBoardPosition(project.id, { entityType: "investigation_node", entityId: outsider.id, x: 19000, y: 90 }, actor);
+    const before = service.getInvestigationGraph(project.id);
+    const options = { projectId: project.id, groupId: group.id, mode: "grid", columns: 4 };
+    const plan = run(service, "questboard_arrange_flow_visual_layout", options) as Plan & { changeCount: number };
+    assert.ok(plan.changeCount > 100);
+    const handler = createQuestBoardMcpHandler(service, "large-scoped-apply");
+    const request = { ...options, expectedLayoutDigest: plan.layoutDigest, actor, requestId: "large-scoped-apply-001" };
+    const rpc = await handler.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "questboard_apply_project_flow_arrangement", arguments: request,
+    } }) as { result: { isError?: boolean; structuredContent: { applied: number; changeCount: number } } };
+    assert.equal(rpc.result.isError, undefined, JSON.stringify(rpc));
+    assert.equal(rpc.result.structuredContent.changeCount, plan.changeCount);
+    assert.ok(rpc.result.structuredContent.applied > 100);
+    const after = service.getInvestigationGraph(project.id);
+    assert.deepEqual(after.positions.find(p => p.entityId === outsider.id), before.positions.find(p => p.entityId === outsider.id));
+    assert.deepEqual(after.itemLinks, before.itemLinks);
+    assert.deepEqual(after.flowWorkGroupMemberships, before.flowWorkGroupMemberships);
+    assert.equal(flowLayoutScene(project.id, after).overlaps.length, 0);
+    console.log("SCOPED_FLOW_APPLY", rpc.result.structuredContent.applied);
+  } finally { repo.close(); }
+});
+
+test("overlap detection includes cards and groups beyond the former first-500 cutoff", () => {
+  const card = (i: number): FlowLayoutElement => ({
+    entityType: "investigation_node", entityId: "card-" + i, title: "Card", x: i * 400, y: 0,
+    width: 330, height: 100, sizeSource: "estimated", positionSource: "persisted",
+  });
+  const cards = Array.from({ length: 502 }, (_, i) => card(i));
+  cards[501]!.x = cards[500]!.x;
+  assert.ok(detectFlowLayoutOverlaps(cards).some(o => o.kind === "card_card" && o.firstId === "card-500" && o.secondId === "card-501"));
+  const groups: FlowLayoutElement[] = Array.from({ length: 502 }, (_, i) => ({
+    ...card(i), entityType: "flow_work_group", entityId: "group-" + i, y: 400, height: 200, sizeSource: "persisted",
+  }));
+  groups[501]!.x = groups[500]!.x;
+  cards[501]!.y = 400;
+  const overlaps = detectFlowLayoutOverlaps([...cards, ...groups]);
+  assert.ok(overlaps.some(o => o.kind === "group_group" && o.firstId === "group-500" && o.secondId === "group-501"));
+  assert.ok(overlaps.some(o => o.kind === "card_group" && o.firstId === "card-501" && o.secondId === "group-501"));
 });
