@@ -18,6 +18,7 @@ const LOCAL_HOST = "127.0.0.1";
 export const DEFAULT_QUESTBOARD_PORT = 4317;
 
 export interface QuestBoardHttpRuntimeOptions {
+  requestGate?: { begin(): (() => void) | undefined };
   port?: number;
   host?: string;
   tailnetMode?: boolean;
@@ -55,6 +56,7 @@ export async function startQuestBoardHttpRuntime(
   const webRoot = options.webRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../../web");
   const server = createQuestBoardHttpServer(service, {
     webRoot,
+    ...(options.requestGate ? { requestGate: options.requestGate } : {}),
     ...(options.daemonIdentity ? { daemonIdentity: options.daemonIdentity } : {}),
     ...(options.codeMapService ? { codeMapService: options.codeMapService } : {}),
     ...(options.codeMapInvestigationSyncService ? { codeMapInvestigationSyncService: options.codeMapInvestigationSyncService } : {}),

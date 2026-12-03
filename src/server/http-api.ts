@@ -67,6 +67,8 @@ const PROJECT_STATUSES = ["active", "archived"] as const satisfies readonly Proj
 const CLIENT_ACTIVITY_TYPES = ["note_added", "agent_handoff"] as const satisfies readonly ActivityType[];
 
 export interface QuestBoardHttpServerOptions {
+  /** Supervisor-only admission gate; no HTTP argument can change it. */
+  requestGate?: { begin(): (() => void) | undefined };
   webRoot?: string;
   daemonIdentity?: QuestBoardDaemonIdentity;
   codeMapService?: CodeMapService;
@@ -87,6 +89,12 @@ export function createQuestBoardHttpServer(
   options: QuestBoardHttpServerOptions = {},
 ): Server {
   return createServer((request, response) => {
+    const release = options.requestGate?.begin();
+    if (options.requestGate && !release) {
+      response.writeHead(503, { "content-type": "application/json", "connection": "close", "cache-control": "no-store" });
+      response.end('{"error":{"code":"daemon_maintenance","message":"QuestBoard daemon is not accepting requests"}}');
+      return;
+    }
     const cancellation = new AbortController();
     // IncomingMessage 'close' also fires after the body is fully read. The
     // response close event is the reliable signal of a disconnected reader.
@@ -94,9 +102,10 @@ export function createQuestBoardHttpServer(
     response.once("close", () => {
       if (!response.writableEnded) cancellation.abort();
     });
-    void handleRequest(service, options, request, response, cancellation.signal).catch((error: unknown) => {
+    const handled = handleRequest(service, options, request, response, cancellation.signal).catch((error: unknown) => {
       if (!response.destroyed && !cancellation.signal.aborted) sendError(response, error);
     });
+    if (release) void handled.finally(release);
   });
 }
 

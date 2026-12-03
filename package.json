@@ -56,6 +56,7 @@
     "daemon": "node dist/src/server/main.js --tailnet",
     "daemon:local": "node dist/src/server/main.js",
     "daemon:tailnet": "node dist/src/server/main.js --tailnet",
+    "daemon:supervised": "node dist/src/server/daemon-update-main.js",
     "start": "node dist/src/server/main.js --tailnet",
     "start:local": "node dist/src/server/main.js",
     "start:tailnet": "node dist/src/server/main.js --tailnet",

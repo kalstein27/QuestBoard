@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { QuestBoardDaemonClient } from "../daemon-client.js";
+import type { LocalUpdateTools } from "./update-tools.js";
 
 interface JsonRpcEnvelope {
   jsonrpc?: unknown;
@@ -10,6 +11,8 @@ interface JsonRpcEnvelope {
 }
 
 export interface QuestBoardMcpProxyOptions {
+  /** Explicitly configured local supervisor only; never daemon-forwarded. */
+  updateTools?: LocalUpdateTools;
   /** Testing override; production checks the small daemon fingerprint every 5s. */
   catalogPollIntervalMs?: number;
 }
@@ -74,14 +77,17 @@ export async function runQuestBoardMcpProxyStdio(
           initialCatalogUnavailable = true;
         }
       }
-      const response = await client.forwardMcp(sessionId, message);
+      const localResponse: unknown = options.updateTools ? await options.updateTools.handle(message, negotiated) : undefined;
+      const response: unknown = localResponse !== undefined ? localResponse : await client.forwardMcp(sessionId, message);
       if (method === "initialize") {
         negotiated = Boolean(response && typeof response === "object" &&
           "result" in response && response.result && typeof response.result === "object");
       }
       if (response !== null) {
         writeMessage(output, method === "initialize"
-          ? advertiseToolListChanges(response) : response);
+          ? advertiseToolListChanges(response)
+          : method === "tools/list" && options.updateTools
+            ? options.updateTools.appendCatalog(response) : response);
       }
       if (method === "notifications/initialized" && negotiated && !initialized) {
         initialized = true;

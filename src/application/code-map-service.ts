@@ -840,6 +840,11 @@ export class CodeMapService {
     return parsed;
   }
 
+  /** Only inspect live in-memory jobs; do not hydrate or scan snapshots. */
+  hasActiveRefresh(): boolean {
+    return this.#refreshTasks.size !== 0 || [...this.#refreshJobs.values()].some(job => job.state === "running");
+  }
+
   startRefresh(request: CodeIndexRequest): CodeMapRefreshJobReceipt {
     request = this.#normalizedRefreshRequest(request);
     this.#persistence?.validateStorageRootForProject?.(request.rootPath);

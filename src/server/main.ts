@@ -15,6 +15,8 @@ import { pinQuestBoardDaemonIdentity, QUESTBOARD_DAEMON_PROTOCOL } from "./daemo
 import { createIsolatedCodeMapReadExecutor } from "./code-map-isolated-read.js";
 import { createIsolatedCodeMapRefreshExecutor } from "./code-map-isolated-refresh.js";
 import { startQuestBoardHttpRuntime } from "./runtime.js";
+import { attachSupervisorChild, SupervisorRequestGate } from "./daemon-supervised-child.js";
+import { rejectOrdinaryDaemonDuringUpdate, verifyExistingUpdateDatabase } from "./daemon-update-storage.js";
 import { stopIsolatedCodeMapReadWorkers } from "./code-map-isolated-read.js";
 import { resolveIsolatedReadIdleMs } from "./code-map-isolated-read.js";
 import {
@@ -24,8 +26,16 @@ import {
 } from "./managed-service.js";
 
 const managedServiceMode = process.argv.includes("--managed-service");
-const runtimePaths = resolveQuestBoardRuntimePaths(process.env, process.cwd(), managedServiceMode);
+const supervised = process.argv.includes("--supervised");
+if (supervised && (managedServiceMode || !process.connected || !process.send)) {
+  throw new Error("Standalone supervisor IPC required; managed service has its own lifecycle owner");
+}
+const gate = supervised ? new SupervisorRequestGate() : undefined;
+const runtimePaths = resolveQuestBoardRuntimePaths(process.env, process.cwd(), managedServiceMode || supervised);
+if (supervised && !runtimePaths.pinnedIdentity) throw new Error("Supervisor requires an existing pinned daemon identity");
 const databasePath = runtimePaths.databasePath;
+if (supervised) verifyExistingUpdateDatabase(runtimePaths.pinnedIdentity!);
+else rejectOrdinaryDaemonDuringUpdate(databasePath);
 mkdirSync(dirname(databasePath), { recursive: true });
 
 const repository = new SqliteQuestBoardRepository(databasePath);
@@ -98,6 +108,7 @@ const agentFocusService = new AgentFocusService(
 const tailnetMode = process.argv.includes("--tailnet") || process.env.QUESTBOARD_TAILNET === "1";
 const httpRuntime = await startQuestBoardHttpRuntime(service, {
   tailnetMode,
+  ...(gate ? { requestGate: gate } : {}),
   daemonIdentity,
   ...(codeMapRuntime.service ? { codeMapService: codeMapRuntime.service } : {}),
   ...(codeMapInvestigationSyncService ? { codeMapInvestigationSyncService } : {}),
@@ -123,24 +134,25 @@ const managedHealthRuntime = managedServiceMode
 if (managedHealthRuntime) {
   console.log(`QuestBoard managed-service health listening on ${managedHealthRuntime.url}`);
 }
-if (codeMapRuntime.service?.isolatedReadsEnabled) {
+if (!supervised && codeMapRuntime.service?.isolatedReadsEnabled) {
   void codeMapRuntime.service.prewarmIsolatedRead(repository.listProjects().map(project => project.id)).catch(() => {});
 }
 
 let closing = false;
-function shutdown(): void {
+async function shutdown(): Promise<void> {
   if (closing) return;
   closing = true;
-  void (async () => {
-    try {
-      if (managedHealthRuntime) await managedHealthRuntime.close();
-    } finally {
-      await httpRuntime.close();
-      stopIsolatedCodeMapReadWorkers();
-      repository.close();
-    }
-  })();
+  gate?.close();
+  try {
+    if (managedHealthRuntime) await managedHealthRuntime.close();
+  } finally {
+    await httpRuntime.close();
+    stopIsolatedCodeMapReadWorkers();
+    repository.close();
+  }
 }
 
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+if (gate) attachSupervisorChild(gate, daemonIdentity, httpRuntime.url,
+  () => codeMapRuntime.service?.hasActiveRefresh() ?? false, shutdown);
+process.once("SIGINT", () => { void shutdown(); });
+process.once("SIGTERM", () => { void shutdown(); });
