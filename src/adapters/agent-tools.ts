@@ -641,7 +641,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_capture_flow_view",
-    description: "Capture actual QuestBoard Flow as PNG. detail=overview shows root group summaries and grouped connections; cards shows card titles; full (default) shows detailed cards. All respect saved folding. Returns visible card/group DOM geometry and directed connection counts; not complete geometry for arrangement. Read-only, requires local Chrome or Edge on the daemon host.",
+    description: "Capture actual QuestBoard Flow as PNG. zoom (0.001..2.5, 1=100%) selects the Web map projection at that exact scale, centered from the initial fit, with fresh LOD decisions and readable screen labels. Mutually exclusive with detail=overview/cards/full (default full). All respect saved folding. Returns projection-visible DOM geometry and directed connections, not viewport-clipped geometry or complete arrangement measurements; map captures also return zoom, pan and painted group displayBounds. Read-only, requires local Chrome or Edge.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -649,6 +649,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
         viewportWidth: { type: "integer", minimum: 400, maximum: 1920 },
         viewportHeight: { type: "integer", minimum: 320, maximum: 1200 },
         detail: { type: "string", enum: ["overview", "cards", "full"] },
+        zoom: { type: "number", minimum: 0.001, maximum: 2.5, description: "Exact map zoom multiplier; 0.1 = 10%, 1 = 100%. Do not combine with detail." },
       },
       required: ["projectId"],
     },
@@ -1766,8 +1767,12 @@ export function executeQuestBoardAgentTool(
     case "questboard_capture_flow_view": {
       const projectId = requireString(args, "projectId");
       service.getProject(projectId);
+      const zoom = args.zoom;
+      if (zoom !== undefined && (typeof zoom !== "number" || !Number.isFinite(zoom) || zoom < 0.001 || zoom > 2.5))
+        throw new TypeError("zoom must be a number within 0.001..2.5");
+      if (zoom !== undefined && args.detail !== undefined) throw new TypeError("Specify either zoom or detail, not both");
       return captureFlowView(projectId, {
-        detail: args.detail === undefined ? "full" : requireEnum(args, "detail", ["overview", "cards", "full"] as const),
+        ...(zoom === undefined ? { detail: args.detail === undefined ? "full" as const : requireEnum(args, "detail", ["overview", "cards", "full"] as const) } : { zoom }),
         ...(args.viewportWidth === undefined ? {} : { viewportWidth: requirePositiveInteger(args, "viewportWidth") }),
         ...(args.viewportHeight === undefined ? {} : { viewportHeight: requirePositiveInteger(args, "viewportHeight") }),
       });

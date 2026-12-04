@@ -37,6 +37,12 @@ const state = {
   flowWorkGroups: [],
   flowWorkGroupMemberships: [],
   flowPresentation: null,
+  flowMapLod: null,
+  flowLodAnimations: new Map(),
+  flowMapLabelCandidates: null,
+  flowMapLabelNodes: new Map(),
+  flowMapLabelFrame: 0,
+  flowMapLabelContext: null,
   flowFoldDepth: "saved",
   flowMiniMap: null,
   flowTraceDepth: 1,
@@ -45,7 +51,7 @@ const state = {
   flowDrillStack: [],
   flowIsolated: false,
   flowZoomPreset: loadFlowZoomPreset(),
-  flowDetailOverride: typeof location !== "undefined" ? (["overview", "cards", "full"].includes(new URLSearchParams(location.search).get("flowDetail")) ? new URLSearchParams(location.search).get("flowDetail") : null) : null,
+  flowDetailOverride: typeof location !== "undefined" ? (["overview", "cards", "full", "map"].includes(new URLSearchParams(location.search).get("flowDetail")) ? new URLSearchParams(location.search).get("flowDetail") : null) : null,
   boardPositions: new Map(),
   displayPositions: new Map(),
   investigationZoom: loadInvestigationZoom(),
@@ -148,6 +154,7 @@ function populateStaticOptions() {
 }
 
 function bindEvents() {
+  window.addEventListener("resize", () => scheduleFlowMapLabels(true));
   el["project-select"].addEventListener("change", () => {
     pauseAgentFollow("project-change");
     state.projectId = el["project-select"].value || null;
@@ -222,9 +229,9 @@ function bindEvents() {
   });
   el["investigation-undo"].addEventListener("click", () => void undoInvestigationMove());
   el["investigation-redo"].addEventListener("click", () => void redoInvestigationMove());
-  el["investigation-zoom-out"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom - 0.15));
+  el["investigation-zoom-out"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom / 1.2));
   el["investigation-zoom-reset"].addEventListener("click", resetInvestigationViewport);
-  el["investigation-zoom-in"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom + 0.15));
+  el["investigation-zoom-in"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom * 1.2));
   el["investigation-fit"].addEventListener("click", fitInvestigationContent);
   document.getElementById("flow-fit-roots").addEventListener("click", fitFlowRoots);
   document.getElementById("flow-fold-depth").addEventListener("change", event => {
@@ -509,6 +516,7 @@ async function loadBoard() {
   const projectId = state.projectId;
   if (state.boardLoadedProjectId !== projectId) {
     resetFlowDrill();
+    state.flowMapLod = null;
     state.flowFoldDepth = "saved";
     state.flowTraceCardKey = null;
     state.selectedInvestigationNodeId = null;
@@ -775,23 +783,86 @@ function renderDoneFilterControl() {
 
 function loadFlowZoomPreset() {
   const stored = localStorage.getItem("questboard.flowZoomPreset");
-  return ["40,100", "50,100", "65,125", "full"].includes(stored) ? stored : "50,100";
+  return stored === "full" ? "full" : "map";
 }
 
 function currentFlowDetail() {
   if (state.flowDetailOverride) return state.flowDetailOverride;
-  if (state.flowEditMode || state.flowZoomPreset === "full" || state.flowDrillStack.length) return "full";
+  if (state.flowEditMode || state.flowZoomPreset === "full") return "full";
+  if (state.flowZoomPreset === "map") return "map";
+  if (state.flowDrillStack.length) return "full";
   const [overview, full] = state.flowZoomPreset.split(",").map(Number);
   const zoom = state.investigationZoom * 100;
   return zoom < overview ? "overview" : zoom < full ? "cards" : "full";
 }
 
+// Hysteresis is expressed in screen pixels, independently for every group
+// and card. Cache the next crossing interval so ordinary pan/zoom need not
+// traverse the graph, measure DOM rectangles, or replace its presentation.
+function computeFlowMapLod(previous = state.flowMapLod) {
+  const zoom = state.investigationZoom;
+  const summarized = new Set(), compactCards = new Set();
+  let low = 0, high = Infinity;
+  const compact = (width, wasCompact, closeAt, openAt) => {
+    const closeZoom = closeAt / Math.max(1, width), openZoom = openAt / Math.max(1, width);
+    const small = wasCompact === undefined ? zoom < (closeZoom + openZoom) / 2 : wasCompact ? zoom < openZoom : zoom < closeZoom;
+    if (small) high = Math.min(high, openZoom);
+    else low = Math.max(low, closeZoom);
+    return small;
+  };
+  // A child must have a distinct reveal threshold after its parent, even
+  // when its saved width is identical or greater. Opened drill ancestors
+  // are already revealed and do not constrain their direct descendants.
+  const groups = new Map(state.flowWorkGroups.map(group => [group.id, group]));
+  const opened = new Set(state.flowDrillStack.map(entry => entry.groupId));
+  const revealWidths = new Map();
+  const revealWidth = group => {
+    if (revealWidths.has(group.id)) return revealWidths.get(group.id);
+    const parent = groups.get(group.parentGroupId);
+    const width = Math.min(Math.max(1, group.width), parent && !opened.has(parent.id) ? revealWidth(parent) / 1.25 : Infinity);
+    revealWidths.set(group.id,width);
+    return width;
+  };
+  for (const group of state.flowWorkGroups) {
+    const wasCompact = previous?.groupIds.has(group.id) ? previous.summarized.has(group.id) : undefined;
+    if (compact(revealWidth(group), wasCompact, 216, 264)) summarized.add(group.id);
+  }
+  const cardKeys = new Set();
+  for (const card of el["investigation-nodes"].children) {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    cardKeys.add(key);
+    const wasCompact = previous?.cardKeys.has(key) ? previous.compactCards.has(key) : undefined;
+    if (compact(card.offsetWidth || 330, wasCompact, 280, 320)) compactCards.add(key);
+  }
+  return { summarized, compactCards, groupIds: new Set(state.flowWorkGroups.map(g => g.id)), cardKeys, low, high };
+}
+
 function refreshFlowDetail() {
-  if (!state.flowPresentation || state.viewMode !== "investigation" ||
-      state.flowPresentation.detail === currentFlowDetail()) return;
-  renderInvestigationGroups();
+  if (!state.flowPresentation || state.viewMode !== "investigation") return;
+  const detail = currentFlowDetail();
+  let lod = null;
+  if (detail === state.flowPresentation.detail) {
+    if (detail !== "map") return;
+    const previous = state.flowMapLod;
+    if (previous && state.investigationZoom >= previous.low && state.investigationZoom < previous.high) return;
+    lod = computeFlowMapLod();
+    // A hidden descendant can cross its own threshold without changing
+    // the current projection. Keep its decision for later revelation.
+    const presentation = state.flowPresentation;
+    const sameVisibleGroups = state.flowWorkGroups.every(group =>
+      presentation.hiddenGroups.has(group.id) || presentation.folded.has(group.id) || presentation.opened.has(group.id) ||
+      presentation.summarized.has(group.id) === lod.summarized.has(group.id));
+    const sameVisibleCards = [...presentation.representatives].every(([key, representative]) =>
+      representative !== key || presentation.outsideCards.has(key) ||
+      presentation.compactCards.has(key) === lod.compactCards.has(key));
+    if (sameVisibleGroups && sameVisibleCards) {
+      state.flowMapLod = lod;
+      return;
+    }
+  }
+  renderInvestigationGroups(lod);
   syncInvestigationCanvasBounds();
-  drawInvestigationEdges();
+  drawInvestigationEdges(Boolean(lod));
 }
 
 function loadInvestigationZoom() {
@@ -2798,6 +2869,8 @@ function codeMapRelationBindingForInvestigationItem(itemId) {
 }
 
 function renderInvestigationBoard() {
+  clearFlowLodAnimations();
+  clearFlowMapLabels();
   state.flowPresentation = null;
   renderInvestigationControls();
   const canvas = el["investigation-canvas"];
@@ -3140,7 +3213,7 @@ function flowRawConnections() {
       }));
 }
 
-function buildFlowPresentation(detail = currentFlowDetail()) {
+function buildFlowPresentation(detail = currentFlowDetail(), lod = detail === "map" ? computeFlowMapLod() : null) {
   const groups = new Map(state.flowWorkGroups.map(group => [group.id, group]));
   const members = new Map(state.flowWorkGroupMemberships.map(m => [boardNodeKey(m.entityType, m.entityId), m.groupId]));
   const opened = new Set(state.flowDrillStack.map(entry => entry.groupId));
@@ -3153,6 +3226,9 @@ function buildFlowPresentation(detail = currentFlowDetail()) {
     return flowWorkGroupDepth(group) + 1 >= Number(state.flowFoldDepth);
   };
   const folded = new Set([...groups.values()].filter(collapsed).map(group => group.id));
+  const summarized = new Set([...groups.values()].filter(group =>
+    detail === "overview" || (detail === "map" && !folded.has(group.id) && !opened.has(group.id) && lod.summarized.has(group.id))
+  ).map(group => group.id));
   const collapsedAncestor = (id) => {
     let outer = null;
     const seen = new Set();
@@ -3160,7 +3236,7 @@ function buildFlowPresentation(detail = currentFlowDetail()) {
       seen.add(id);
       const group = groups.get(id);
       if (!group) break;
-      if (folded.has(group.id) || detail === "overview") outer = group.id;
+      if (folded.has(group.id) || summarized.has(group.id)) outer = group.id;
       id = group.parentGroupId;
     }
     return outer;
@@ -3171,11 +3247,12 @@ function buildFlowPresentation(detail = currentFlowDetail()) {
     if (scope && !scope.has(group.id)) { hiddenGroups.set(group.id, null); continue; }
     const ancestor = collapsedAncestor(group.parentGroupId);
     if (ancestor) hiddenGroups.set(group.id, ancestor);
-    else if (folded.has(group.id) || detail === "overview") summaries.set(group.id, { cards: 0, incoming: 0, outgoing: 0 });
+    else if (folded.has(group.id) || summarized.has(group.id)) summaries.set(group.id, { cards: 0, incoming: 0, outgoing: 0 });
   }
   const cardKeys = state.investigationGraphNodes.length
     ? state.investigationGraphNodes.map(n => boardNodeKey("investigation_node", n.id))
     : [...state.tasks.map(t => boardNodeKey("task", t.id)), ...state.projectArtifacts.map(a => boardNodeKey("artifact", a.id))];
+  const compactCards = detail === "map" ? lod.compactCards : new Set(detail === "full" ? [] : cardKeys);
   const outsideCards = new Set(cardKeys.filter(key => scope && !scope.has(members.get(key))));
   const representatives = new Map(cardKeys.map(key => {
     if (outsideCards.has(key)) return [key, key];
@@ -3216,7 +3293,7 @@ function buildFlowPresentation(detail = currentFlowDetail()) {
       continue;
     }
     const remapped = from !== entry.from || to !== entry.to;
-    const aggregate = remapped || detail !== "full";
+    const aggregate = remapped || compactCards.has(entry.from) || compactCards.has(entry.to);
     if (remapped && from === to) continue;
     if (!aggregate) {
       edges.push({ from, to, itemId: entry.itemId, links: [entry.link], aggregate: false });
@@ -3236,7 +3313,7 @@ function buildFlowPresentation(detail = currentFlowDetail()) {
     if (from.startsWith("flow_work_group:") && sourceSummary) sourceSummary.outgoing++;
     if (to.startsWith("flow_work_group:") && targetSummary) targetSummary.incoming++;
   }
-  return { detail, representatives, hiddenGroups, summaries, edges, outsideCards, boundaryEdges: [...boundaryBundles.values()], opened, folded, raw, members };
+  return { detail, representatives, hiddenGroups, summaries, edges, outsideCards, boundaryEdges: [...boundaryBundles.values()], opened, folded, summarized, compactCards, raw, members };
 }
 
 // Independent directed breadth-first walks: never traverse an incoming edge
@@ -3367,18 +3444,66 @@ function selectFlowLegacyCard(key) {
   renderInvestigationInspector();
 }
 
-function renderInvestigationGroups() {
+function clearFlowLodAnimations() {
+  for (const [element, animation] of state.flowLodAnimations) {
+    animation.cancel();
+    element.classList.remove("flow-lod-exiting");
+  }
+  state.flowLodAnimations.clear();
+  el["investigation-edges"]?.querySelector(".flow-lod-edge-ghost")?.remove();
+}
+
+// Keep visibility/selection authoritative immediately. Only the visual
+// opacity of an exiting inert element survives for a bounded 180ms.
+function animateFlowLod(element, hidden, wasHidden, changed = false) {
+  if (hidden === wasHidden && !changed) return;
+  const prior = state.flowLodAnimations.get(element);
+  const initial = prior ? Number(getComputedStyle(element).opacity) : wasHidden ? 0 : changed && !hidden ? .35 : Number(getComputedStyle(element).opacity);
+  prior?.cancel();
+  state.flowLodAnimations.delete(element);
+  element.classList.toggle("flow-lod-exiting", hidden);
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    element.classList.remove("flow-lod-exiting");
+    return;
+  }
+  const target = hidden ? 0 : Number(getComputedStyle(element).opacity);
+  const animation = element.animate([{opacity:initial},{opacity:target}], {duration:180,easing:"ease-out"});
+  state.flowLodAnimations.set(element, animation);
+  animation.onfinish = () => {
+    if (state.flowLodAnimations.get(element) !== animation) return;
+    state.flowLodAnimations.delete(element);
+    element.classList.remove("flow-lod-exiting");
+    animation.cancel();
+  };
+}
+
+function renderInvestigationGroups(lod = null) {
   const layer = el["investigation-groups"];
   if (!layer) return;
-  const presentation = state.flowPresentation = buildFlowPresentation();
+  const detail = currentFlowDetail();
+  const previous = state.flowPresentation;
+  const transition = Boolean(lod && detail === "map" && previous?.detail === "map");
+  if (!transition) clearFlowLodAnimations();
+  const oldShells = transition ? new Map([...layer.children].map(shell => [shell.dataset.flowWorkGroupId, shell])) : null;
+  const pending = [];
+  if (detail === "map") state.flowMapLod = lod ?? computeFlowMapLod();
+  const presentation = state.flowPresentation = buildFlowPresentation(detail, detail === "map" ? state.flowMapLod : null);
   el["investigation-canvas"].dataset.flowDetail = presentation.detail;
+  // Read the old full heights before changing any card's visibility or
+  // compactness. Interleaving these reads with writes forces layout for
+  // each card during a large detail transition.
+  for (const card of el["investigation-nodes"].children) {
+    if (!card.classList.contains("flow-compact-card")) card.dataset.flowFullHeight = String(card.offsetHeight);
+  }
   for (const card of el["investigation-nodes"].children) {
     const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
     const hidden = presentation.outsideCards.has(key) || (presentation.representatives.has(key) && presentation.representatives.get(key) !== key);
+    const wasHidden = card.inert;
+    const wasCompact = card.classList.contains("flow-compact-card");
     card.classList.toggle("flow-hidden-by-collapse", hidden);
-    if (!card.classList.contains("flow-compact-card")) card.dataset.flowFullHeight = String(card.offsetHeight);
-    card.classList.toggle("flow-compact-card", presentation.detail !== "full");
+    if (!transition || !hidden) card.classList.toggle("flow-compact-card", presentation.compactCards.has(key));
     card.inert = hidden;
+    if (transition) pending.push([card, hidden, wasHidden, !hidden && wasCompact !== presentation.compactCards.has(key)]);
   }
   const groups = [...state.flowWorkGroups].sort((left, right) => {
     const depthDelta = flowWorkGroupDepth(left) - flowWorkGroupDepth(right);
@@ -3386,8 +3511,21 @@ function renderInvestigationGroups() {
   });
   const shells = groups.map((group) => {
     const collapsed = presentation.folded.has(group.id);
+    const overview = presentation.summarized.has(group.id);
+    const hidden = presentation.hiddenGroups.has(group.id);
+    const old = oldShells?.get(group.id);
+    const content = JSON.stringify([collapsed, overview, presentation.summaries.get(group.id)]);
+    if (old && (hidden || old._flowLodContent === content)) {
+      const wasHidden = old.inert;
+      old.classList.toggle("flow-hidden-by-collapse", hidden);
+      old.inert = hidden;
+      old.classList.toggle("selected", state.selectedFlowGroupId === group.id);
+      pending.push([old, hidden, wasHidden]);
+      return old;
+    }
     const depth = flowWorkGroupDepth(group);
     const shell = node("section", `investigation-group flow-work-group depth-${Math.min(depth, 4)}`);
+    shell._flowLodContent = content;
     shell.dataset.flowWorkGroupId = group.id;
     shell.style.left = `${group.x}px`;
     shell.style.top = `${group.y}px`;
@@ -3395,9 +3533,8 @@ function renderInvestigationGroups() {
     shell.style.height = `${collapsed ? 56 : group.height}px`;
     shell.style.zIndex = String(depth + 1);
     shell.classList.toggle("collapsed", Boolean(collapsed));
-    const overview = presentation.detail === "overview";
     shell.classList.toggle("flow-overview-group", overview);
-    const hidden = presentation.hiddenGroups.has(group.id);
+    shell.classList.toggle("flow-map-summary", overview && presentation.detail === "map");
     shell.classList.toggle("flow-hidden-by-collapse", hidden);
     shell.inert = hidden;
     shell.classList.toggle("selected", state.selectedFlowGroupId === group.id);
@@ -3510,10 +3647,22 @@ function renderInvestigationGroups() {
         shell.append(taskRail);
       }
     }
+    if (transition && !hidden) pending.push([shell, false, old?.inert ?? true, Boolean(old && !old.inert)]);
+    if (old) {
+      state.flowLodAnimations.get(old)?.cancel();
+      state.flowLodAnimations.delete(old);
+    }
     return shell;
   });
-  layer.replaceChildren(...shells);
+  if (transition) {
+    // Preserve the connected DOM identity of unchanged groups, including
+    // their focus and any in-flight opacity transition.
+    for (let i = 0; i < shells.length; i++) {
+      if (layer.children[i] !== shells[i]) layer.replaceChild(shells[i], layer.children[i]);
+    }
+  } else layer.replaceChildren(...shells);
   placeFlowGroupHeaders();
+  updateFlowMapBoundaries(presentation);
   applyFlowCodeFocus();
   const selectedKey = state.selectedInvestigationNodeId && boardNodeKey("investigation_node", state.selectedInvestigationNodeId);
   const representative = selectedKey && presentation.representatives.get(selectedKey);
@@ -3528,6 +3677,54 @@ function renderInvestigationGroups() {
       (state.selectedFlowGroupId && presentation.hiddenGroups.has(state.selectedFlowGroupId))) clearInvestigationSelection();
   renderFlowDrillControls();
   applyFlowTrace();
+  for (const args of pending) animateFlowLod(...args);
+}
+
+// Only the painted boundary shrinks. The group shell remains the canonical
+// anchor and size used for LOD, header placement, editing and full measurement.
+function updateFlowMapBoundaries(presentation) {
+  if (presentation.detail !== "map") return;
+  const shells = new Map([...el["investigation-groups"].children].map(shell => [shell.dataset.flowWorkGroupId,shell]));
+  const bounds = new Map();
+  const groups = new Map(state.flowWorkGroups.map(group => [group.id,group]));
+  const merge = (a,b) => ({left:Math.min(a.left,b.left),top:Math.min(a.top,b.top),right:Math.max(a.right,b.right),bottom:Math.max(a.bottom,b.bottom)});
+  const children = new Map();
+  const add = (id,rect) => { if (id) children.set(id,children.has(id)?merge(children.get(id),rect):rect); };
+  for (const card of el["investigation-nodes"].children) {
+    if (card.inert) continue;
+    const key=boardNodeKey(card.dataset.entityType,card.dataset.entityId);
+    const pos=state.displayPositions.get(key);
+    if (pos) add(presentation.members.get(key),{left:pos.x,top:pos.y,right:pos.x+card.offsetWidth,bottom:pos.y+card.offsetHeight});
+  }
+  // Shells are in depth order; process deepest children first.
+  for (const [id,shell] of [...shells].reverse()) {
+    const group=groups.get(id);
+    if (!group || shell.inert) continue;
+    const original={left:group.x,top:group.y,right:group.x+group.width,bottom:group.y+shell.offsetHeight};
+    let rect=original;
+    const terminal=presentation.summarized.has(id)||presentation.folded.has(id);
+    if (!terminal) {
+      const head=shell.querySelector(".investigation-group-head");
+      let content={left:group.x,top:group.y,right:group.x+80,bottom:group.y+56};
+      for (const control of [head,shell.querySelector(".flow-work-group-actions"),shell.querySelector(".flow-work-group-task-rail"),shell.querySelector(".flow-code-lens")]) {
+        if (!control || !control.offsetWidth || !control.offsetHeight) continue;
+        content=merge(content,{left:group.x+control.offsetLeft,top:group.y+control.offsetTop,right:group.x+control.offsetLeft+control.offsetWidth,bottom:group.y+control.offsetTop+control.offsetHeight});
+      }
+      if(children.has(id)) content=merge(content,children.get(id));
+      rect={left:Math.min(group.x,content.left-16),top:Math.min(group.y,content.top-16),right:Math.max(group.x+80,content.right+16),bottom:Math.max(group.y+56,content.bottom+16)};
+      // Preserve the saved top-left when all content is inside the group.
+      if(content.left>=group.x) rect.left=group.x;
+      if(content.top>=group.y) rect.top=group.y;
+      shell.classList.add("flow-map-boundary");
+      shell.style.setProperty("--flow-boundary-left",(rect.left-group.x)+"px");
+      shell.style.setProperty("--flow-boundary-top",(rect.top-group.y)+"px");
+      shell.style.setProperty("--flow-boundary-width",(rect.right-rect.left)+"px");
+      shell.style.setProperty("--flow-boundary-height",(rect.bottom-rect.top)+"px");
+    } else shell.classList.remove("flow-map-boundary");
+    bounds.set(id,rect);
+    add(group.parentGroupId,rect);
+  }
+  presentation.mapBounds=bounds;
 }
 
 function placeFlowGroupHeaders() {
@@ -3850,8 +4047,15 @@ function syncInvestigationCanvasBounds() {
   });
   state.flowWorkGroups.forEach((group) => {
     if (state.flowPresentation?.hiddenGroups.has(group.id)) return;
-    maxX = Math.max(maxX, group.x + group.width);
-    maxY = Math.max(maxY, group.y + (state.flowPresentation?.detail === "overview" ? 192 : state.flowPresentation?.folded.has(group.id) ? 56 : group.height));
+    const displayed=state.flowPresentation?.mapBounds?.get(group.id);
+    if(displayed) {
+      maxX=Math.max(maxX,displayed.right);
+      maxY=Math.max(maxY,displayed.bottom);
+    } else {
+      maxX = Math.max(maxX, group.x + group.width);
+      const shell = flowWorkGroupShell(group.id);
+      maxY = Math.max(maxY, group.y + (shell?.offsetHeight ?? group.height));
+    }
     const head = flowWorkGroupShell(group.id)?.querySelector(".investigation-group-head");
     if (head) {
       maxX = Math.max(maxX, group.x + (Number.parseFloat(head.style.left) || 0) + head.offsetWidth);
@@ -3988,6 +4192,7 @@ function restoreFlowDrillViewport(entry) {
   state.investigationZoom = entry.zoom;
   state.investigationPan = { ...entry.pan };
   state.flowIsolated = entry.isolated;
+  state.flowMapLod = entry.mapLod ?? null;
 }
 
 function resetFlowDrill() {
@@ -4047,10 +4252,11 @@ function fitFlowDrillGroup(groupId) {
   const board = el["investigation-board"];
   const reserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
   const width = Math.max(240, board.clientWidth - reserve);
-  const height = Math.max(120, board.clientHeight - 112);
+  const inset = flowDrillInset();
+  const height = Math.max(120, board.clientHeight - inset - 16);
   const zoom = clamp(Math.min((width - 48) / Math.max(1, right - left), (height - 32) / Math.max(1, bottom - top)), 0.001, 2.5);
   state.investigationZoom = zoom;
-  state.investigationPan = { x: width / 2 - (left + right) / 2 * zoom, y: 64 + height / 2 - (top + bottom) / 2 * zoom };
+  state.investigationPan = { x: width / 2 - (left + right) / 2 * zoom, y: inset + height / 2 - (top + bottom) / 2 * zoom };
 }
 
 function redrawFlowDrill() {
@@ -4082,9 +4288,10 @@ function enterFlowGroup(groupId) {
   if (common < stack.length) leaveFlowGroup(common);
   clearInvestigationSelection();
   for (const id of target.slice(common)) {
-    stack.push({ groupId: id, zoom: state.investigationZoom, pan: { ...state.investigationPan }, isolated: state.flowIsolated });
+    stack.push({ groupId: id, zoom: state.investigationZoom, pan: { ...state.investigationPan }, isolated: state.flowIsolated, mapLod: state.flowMapLod });
     renderInvestigationGroups();
     fitFlowDrillGroup(id);
+    if (currentFlowDetail() === "map") state.flowMapLod = computeFlowMapLod();
   }
   fitFlowDrillGroup(groupId);
   redrawFlowDrill();
@@ -4099,6 +4306,7 @@ function renderFlowDrillControls() {
   const boundary = document.getElementById("flow-boundary-connections");
   if (!nav || !boundary) return;
   const stack = state.flowDrillStack;
+  el["investigation-board"].classList.toggle("flow-drilling", Boolean(stack.length));
   nav.classList.toggle("hidden", !stack.length);
   nav.replaceChildren();
   boundary.replaceChildren();
@@ -4139,6 +4347,10 @@ function renderFlowDrillControls() {
     button.addEventListener("click", () => inspectFlowBundle(edge));
     boundary.append(button);
   }
+}
+
+function flowDrillInset() {
+  return state.flowDrillStack.length ? 96 : 0;
 }
 
 function focusFlowWorkGroup(group) {
@@ -4190,6 +4402,8 @@ function navigateToInvestigationNode(nodeId, itemId = null) {
   }
   const key = boardNodeKey("investigation_node", nodeId);
   revealFlowExternalCard(key);
+  if (currentFlowDetail() === "map" && state.flowPresentation?.representatives.get(key) !== key)
+    revealFlowCardForNavigation(key);
   const representative = state.flowPresentation?.representatives.get(key);
   if (representative && representative !== key) {
     const group = flowWorkGroupById(representative.slice("flow_work_group:".length));
@@ -4231,6 +4445,7 @@ function clearInvestigationSelection() {
 
 function renderInvestigationInspector() {
   applyFlowTrace();
+  scheduleFlowMapLabels();
   const inspector = el["investigation-inspector"];
   if (!inspector) return;
   const group = state.flowWorkGroups.find((candidate) => candidate.id === state.selectedFlowGroupId);
@@ -4366,13 +4581,11 @@ function focusInvestigationNode(nodeId) {
   const position = state.displayPositions.get(boardNodeKey("investigation_node", nodeId));
   const card = [...el["investigation-nodes"].children].find((candidate) => candidate.dataset.entityId === nodeId);
   if (!position || !card) return;
-  const board = el["investigation-board"];
-  const inspectorReserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
-  const viewportWidth = Math.max(240, board.clientWidth - inspectorReserve);
+  const focal = flowViewportCenter();
   const centerX = position.x + card.offsetWidth / 2;
   const centerY = position.y + card.offsetHeight / 2;
-  state.investigationPan.x = viewportWidth / 2 - centerX * state.investigationZoom;
-  state.investigationPan.y = board.clientHeight / 2 - centerY * state.investigationZoom;
+  state.investigationPan.x = focal.x - centerX * state.investigationZoom;
+  state.investigationPan.y = focal.y - centerY * state.investigationZoom;
   persistInvestigationViewport();
   applyInvestigationViewport();
   card.classList.add("inspector-node-focus");
@@ -4450,14 +4663,16 @@ function renderFlowMiniMap() {
   for (const shell of el["investigation-groups"].children) {
     if (shell.inert) continue;
     const group = flowWorkGroupById(shell.dataset.flowWorkGroupId);
-    if (group) rects.push({ x: group.x, y: group.y, w: shell.offsetWidth, h: shell.offsetHeight, group: true });
+    const displayed=group && state.flowPresentation?.mapBounds?.get(group.id);
+    if (displayed) rects.push({x:displayed.left,y:displayed.top,w:displayed.right-displayed.left,h:displayed.bottom-displayed.top,group:true});
+    else if (group) rects.push({ x: group.x, y: group.y, w: shell.offsetWidth, h: shell.offsetHeight, group: true });
   }
   for (const card of el["investigation-nodes"].children) {
     if (card.inert) continue;
     const pos = state.displayPositions.get(boardNodeKey(card.dataset.entityType, card.dataset.entityId));
     if (pos) rects.push({ x: pos.x, y: pos.y, w: card.offsetWidth, h: card.offsetHeight, group: false });
   }
-  const hidden = !rects.length || Boolean(state.flowDetailOverride);
+  const hidden = !rects.length || Boolean(state.flowDetailOverride && state.flowDetailOverride !== "map");
   map.classList.toggle("hidden", hidden);
   if (hidden) { state.flowMiniMap = null; map.replaceChildren(); return; }
   const left = Math.min(...rects.map(r => r.x)), top = Math.min(...rects.map(r => r.y));
@@ -4484,11 +4699,11 @@ function renderFlowMiniMap() {
 function updateFlowMiniMapViewport() {
   const m = state.flowMiniMap;
   if (!m) return;
-  const board = el["investigation-board"], z = state.investigationZoom;
-  m.viewport.setAttribute("x", String(m.x - state.investigationPan.x / z * m.scale));
-  m.viewport.setAttribute("y", String(m.y - state.investigationPan.y / z * m.scale));
-  m.viewport.setAttribute("width", String(board.clientWidth / z * m.scale));
-  m.viewport.setAttribute("height", String(board.clientHeight / z * m.scale));
+  const viewport = flowEffectiveViewport(), z = state.investigationZoom;
+  m.viewport.setAttribute("x", String(m.x + (viewport.left-state.investigationPan.x) / z * m.scale));
+  m.viewport.setAttribute("y", String(m.y + (viewport.top-state.investigationPan.y) / z * m.scale));
+  m.viewport.setAttribute("width", String((viewport.right-viewport.left) / z * m.scale));
+  m.viewport.setAttribute("height", String((viewport.bottom-viewport.top) / z * m.scale));
 }
 
 function bindFlowMiniMap() {
@@ -4498,8 +4713,8 @@ function bindFlowMiniMap() {
     const m = state.flowMiniMap, matrix = map.getScreenCTM();
     if (!m || !matrix) return;
     const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
-    const board = el["investigation-board"], z = state.investigationZoom;
-    state.investigationPan = { x: board.clientWidth / 2 - (point.x - m.x) / m.scale * z, y: board.clientHeight / 2 - (point.y - m.y) / m.scale * z };
+    const center = flowViewportCenter(), z = state.investigationZoom;
+    state.investigationPan = { x: center.x - (point.x - m.x) / m.scale * z, y: center.y - (point.y - m.y) / m.scale * z };
     applyInvestigationViewport();
   };
   map.addEventListener("pointerdown", event => {
@@ -5214,7 +5429,7 @@ function setInvestigationZoom(value, focalPoint = null) {
   if (next === state.investigationZoom) return;
   const board = el["investigation-board"];
   const oldZoom = state.investigationZoom;
-  const point = focalPoint || { x: board.clientWidth / 2, y: board.clientHeight / 2 };
+  const point = focalPoint || flowViewportCenter();
   const worldX = (point.x - state.investigationPan.x) / oldZoom;
   const worldY = (point.y - state.investigationPan.y) / oldZoom;
   state.investigationZoom = next;
@@ -5223,6 +5438,25 @@ function setInvestigationZoom(value, focalPoint = null) {
   persistInvestigationViewport();
   applyInvestigationViewport();
   renderInvestigationControls();
+}
+
+function flowEffectiveViewport() {
+  const board = el["investigation-board"];
+  const rect = board.getBoundingClientRect();
+  const inspector = el["investigation-inspector"];
+  let right = board.clientWidth, bottom = board.clientHeight;
+  if (!inspector.classList.contains("hidden")) {
+    const panel = inspector.getBoundingClientRect();
+    if (panel.width < rect.width * .6 && panel.height > rect.height * .5) right = Math.max(0, panel.left - rect.left);
+    else bottom = Math.max(0, panel.top - rect.top);
+  }
+  const top = Math.max(44, flowDrillInset());
+  return { left:0, top:Math.min(top,bottom), right, bottom };
+}
+
+function flowViewportCenter() {
+  const {left,top,right,bottom}=flowEffectiveViewport();
+  return { x:(left+right)/2, y:(top+bottom)/2 };
 }
 
 function resetInvestigationViewport() {
@@ -5254,6 +5488,180 @@ function applyInvestigationViewport() {
   el["investigation-canvas"].style.transformOrigin = "top left";
   refreshFlowDetail();
   updateFlowMiniMapViewport();
+  scheduleFlowMapLabels();
+}
+
+// Screen-space text is a presentation of the existing interactive DOM,
+// never an input to layout, routing or full DOM measurement.
+function clearFlowMapLabels() {
+  if (state.flowMapLabelFrame) cancelAnimationFrame(state.flowMapLabelFrame);
+  state.flowMapLabelFrame = 0;
+  state.flowMapLabelCandidates = null;
+  state.flowMapLabelNodes.clear();
+  document.getElementById("flow-map-labels")?.replaceChildren();
+}
+
+function scheduleFlowMapLabels(invalidate = false) {
+  if (state.viewMode !== "investigation" || state.flowPresentation?.detail !== "map") {
+    if (state.flowMapLabelFrame || state.flowMapLabelCandidates) clearFlowMapLabels();
+    return;
+  }
+  if (invalidate) state.flowMapLabelCandidates = null;
+  if (!state.flowMapLabelFrame) state.flowMapLabelFrame = requestAnimationFrame(() => {
+    state.flowMapLabelFrame = 0;
+    renderFlowMapLabels();
+  });
+}
+
+function collectFlowMapLabels() {
+  const origin = el["investigation-canvas"].getBoundingClientRect(), z = state.investigationZoom;
+  const world = rect => ({ x:(rect.left-origin.left)/z, y:(rect.top-origin.top)/z, w:rect.width/z, h:rect.height/z });
+  const candidates = [];
+  const owners = [...el["investigation-groups"].children, ...el["investigation-nodes"].children];
+  for (const owner of owners) {
+    if (owner.inert) continue;
+    const group = owner.dataset.flowWorkGroupId;
+    const key = group ? boardNodeKey("flow_work_group", group) : boardNodeKey(owner.dataset.entityType, owner.dataset.entityId);
+    const titleClass = group ? "investigation-group-title" : "investigation-node-title";
+    const depth = group ? flowGroupAncestry(group).length - 1 : 0;
+    const summary = group && owner.classList.contains("flow-map-summary");
+    const compact = !group && owner.classList.contains("flow-compact-card");
+    const outer = world(owner.getBoundingClientRect());
+    const header = group && owner.querySelector(".investigation-group-head");
+    const head = header ? world(header.getBoundingClientRect()) : null;
+    let summarySlot = 0;
+    const sources = [...owner.querySelectorAll("strong, span, p, small, button")].filter(source =>
+      source.children.length === 0 && /[\p{L}\p{N}]/u.test(source.textContent.trim()));
+    if (summary) sources.sort((a,b) => {
+      const order = s => s.classList.contains(titleClass) ? 0 : s.classList.contains("flow-collapsed-summary") ? 1 : s.classList.contains("investigation-group-progress") ? 2 : 3;
+      return order(a)-order(b);
+    });
+    for (const source of sources) {
+      source.classList.add("flow-map-label-source");
+      const style = getComputedStyle(source), rect = source.getBoundingClientRect();
+      if (style.visibility !== "visible" || style.display === "none" || !rect.width || !rect.height) continue;
+      const title = source.classList.contains(titleClass);
+      const item = source.classList.contains("investigation-item-title");
+      const role = title ? group ? "group" : "card" : item ? "item" : "metadata";
+      let region = world(rect), slot = null;
+      if (head && (title || summary && header.contains(source))) {
+        region = {x:head.x,y:head.y,w:Math.min(head.w,outer.x+outer.w-head.x),h:Math.min(head.h,outer.y+outer.h-head.y)};
+        if (title && !summary) {
+          region.w = Math.max(region.w,outer.x+outer.w-head.x-4);
+          region.h = Math.max(region.h,outer.y+outer.h-head.y-4);
+        }
+        slot = summary ? summarySlot++ : 0;
+      } else if (title && compact) region = outer;
+      candidates.push({source,owner,key,role,depth,region,slot,compact,text:source.textContent.trim(),widths:new Map()});
+    }
+  }
+  for (const source of el["investigation-edges"].querySelectorAll("text[data-flow-edge-index]")) {
+    source.classList.add("flow-map-label-source");
+    candidates.push({source,owner:source,key:"edge:"+source.dataset.flowEdgeIndex,role:"edge",depth:0,region:world(source.getBoundingClientRect()),slot:null,compact:false,text:source.textContent.trim(),widths:new Map()});
+  }
+  const order = {group:0,card:1,item:2,metadata:3,edge:4};
+  return candidates.sort((a,b) => order[a.role]-order[b.role] || a.depth-b.depth || a.key.localeCompare(b.key));
+}
+
+function renderFlowMapLabels() {
+  const layer = document.getElementById("flow-map-labels");
+  if (!layer || state.flowPresentation?.detail !== "map" || state.viewMode !== "investigation") return;
+  const candidates = state.flowMapLabelCandidates ??= collectFlowMapLabels();
+  const frame = layer.getBoundingClientRect();
+  const origin = el["investigation-canvas"].getBoundingClientRect(), z = state.investigationZoom;
+  const selected = state.selectedFlowGroupId ? boardNodeKey("flow_work_group",state.selectedFlowGroupId) :
+    state.flowPresentation.representatives.get(state.flowTraceCardKey);
+  const selectedTitle = candidates.find(label => label.key === selected && ["group","card"].includes(label.role));
+  const ordered = selectedTitle ? [selectedTitle,...candidates.filter(label => label!==selectedTitle)] : candidates;
+  // Screen grid bounds collision work to nearby labels, not every pair.
+  const grid = new Map();
+  const cells = function*(r) {
+    for (let x=Math.floor(r.x/64);x<=Math.floor((r.x+r.w)/64);x++)
+      for (let y=Math.floor(r.y/64);y<=Math.floor((r.y+r.h)/64);y++) yield x+":"+y;
+  };
+  const reserve = r => { for (const cell of cells(r)) { if (!grid.has(cell)) grid.set(cell,[]); grid.get(cell).push(r); } };
+  const intersects = (a,b) => a.x < b.x+b.w+2 && a.x+a.w+2 > b.x && a.y < b.y+b.h+2 && a.y+a.h+2 > b.y;
+  const blocked = r => [...cells({x:r.x-2,y:r.y-2,w:r.w+4,h:r.h+4})].some(cell => grid.get(cell)?.some(other => intersects(r,other)));
+  for (const id of ["investigation-controls","investigation-inspector","flow-boundary-connections","flow-minimap"]) {
+    const obstruction = document.getElementById(id);
+    if (!obstruction || obstruction.classList.contains("hidden")) continue;
+    const r = obstruction.getBoundingClientRect();
+    if (r.width && r.height) reserve({x:r.left-frame.left,y:r.top-frame.top,w:r.width,h:r.height});
+  }
+  const context = state.flowMapLabelContext ??= document.createElement("canvas").getContext("2d");
+  const family = getComputedStyle(layer).fontFamily;
+  const accepted = new Set();
+  for (const candidate of ordered) {
+    const {source,owner,region,role,slot,compact,text} = candidate;
+    if (!source.isConnected || owner.inert || !text) continue;
+    let x = origin.left-frame.left+region.x*z, y = origin.top-frame.top+region.y*z;
+    let w = region.w*z, h = region.h*z;
+    // Edge labels are anchored to the route, not constrained by the
+    // shrunken SVG glyph rectangle. Use a screen-space text slot.
+    if (role === "edge") { x += w/2-100; y += h/2-7; w=200; h=14; }
+    if (x+w<0 || x>frame.width || y+h<0 || y>frame.height) continue;
+    const title = role==="group" || role==="card";
+    const pad = slot!==null || compact && title ? 3 : 0;
+    const startY = slot!==null ? y+pad+slot*21 : y+pad;
+    const availableH = y+h-startY-pad, availableW = Math.min(w-2*pad, title?240:200);
+    const desired = role==="group" ? (candidate.depth===0?16:14) : role==="card"?14:role==="item"?12:11;
+    const size = Math.min(desired,Math.floor(availableH/1.2));
+    if (size<11 || availableW<12) continue;
+    const lineHeight = Math.ceil(size*1.2);
+    const weight = title?700:500;
+    let natural = candidate.widths.get(size);
+    if (natural===undefined) {
+      if (context) {context.font=weight+" "+size+"px "+family;natural=context.measureText(text).width+2;}
+      else natural=text.length*size*.6+2;
+      candidate.widths.set(size,natural);
+    }
+    const width = Math.min(availableW,Math.ceil(natural));
+    if (width<Math.min(24,natural) || lineHeight>availableH) continue;
+    const lines = role==="card" && compact && natural>width && availableH>=lineHeight*2 ? 2 : 1;
+    const rect = {x:x+pad,y:startY,w:width,h:lineHeight*lines};
+    if (rect.x<0 || rect.y<0 || rect.x+rect.w>frame.width || rect.y+rect.h>frame.height || blocked(rect)) continue;
+    reserve(rect);
+    accepted.add(source);
+    let label = state.flowMapLabelNodes.get(source);
+    if (!label) {
+      label = node("span","flow-map-label",text);
+      label.dataset.flowLabelRole = role;
+      label.dataset.flowLabelKey = candidate.key;
+      label.title = text;
+      if (title || role==="edge" || source instanceof HTMLButtonElement) {
+        label.classList.add("flow-map-label-action");
+        label.addEventListener("pointerdown",event=>event.stopPropagation());
+        label.addEventListener("click",event=>{
+          event.stopPropagation();
+          if (!source.isConnected || owner.inert) return;
+          if (role==="group") owner.querySelector(".investigation-group-head")?.click();
+          else if (role==="card") owner.click();
+          else if (source instanceof HTMLButtonElement) source.click();
+          else source.dispatchEvent(new MouseEvent("click",{bubbles:true}));
+        });
+        if (role==="group") label.addEventListener("dblclick",event=>{
+          event.stopPropagation();
+          if (owner.isConnected && !owner.inert) enterFlowGroup(owner.dataset.flowWorkGroupId);
+        });
+      }
+      layer.append(label);
+      state.flowMapLabelNodes.set(source,label);
+    }
+    label.classList.toggle("flow-map-label-selected",candidate.key===selected && title);
+    label.classList.toggle("flow-map-label-dim",owner.classList.contains("flow-trace-dim") && candidate.key!==selected);
+    label.style.transform = `translate(${rect.x}px,${rect.y}px)`;
+    label.style.width = rect.w+"px";
+    label.style.height = rect.h+"px";
+    label.style.fontSize = size+"px";
+    label.style.fontWeight = String(weight);
+    label.style.lineHeight = lineHeight+"px";
+    label.style.setProperty("--flow-label-lines",String(lines));
+    label.classList.toggle("flow-map-label-two-lines",lines===2);
+  }
+  for (const [source,label] of state.flowMapLabelNodes) if (!accepted.has(source)) {
+    label.remove();
+    state.flowMapLabelNodes.delete(source);
+  }
 }
 
 function setInvestigationNodePosition(card, position) {
@@ -5412,6 +5820,34 @@ function investigationEdgePath(points) {
   return points.map((point, index) => `${index === 0 ? "M" : "L"} ${Math.round(point.x)} ${Math.round(point.y)}`).join(" ");
 }
 
+// Map routes use only the endpoint neighborhood. If densely overlapping
+// rectangles block every local corridor, prefer the least obstructed short
+// route rather than traversing the far edge of the entire scene.
+function routeFlowMapEdge(start,end,obstacles) {
+  const a=investigationEdgeLead(start), b=investigationEdgeLead(end);
+  const margin=160;
+  const left=Math.min(a.x,b.x)-margin,right=Math.max(a.x,b.x)+margin;
+  const top=Math.min(a.y,b.y)-margin,bottom=Math.max(a.y,b.y)+margin;
+  const local=obstacles.filter(r=>r.right>=left&&r.left<=right&&r.bottom>=top&&r.top<=bottom);
+  const midX=(a.x+b.x)/2,midY=(a.y+b.y)/2;
+  const corridors=(values,lo,hi,mid)=>[...new Set(values.filter(v=>v>=lo&&v<=hi))].sort((x,y)=>Math.abs(x-mid)-Math.abs(y-mid)).slice(0,12);
+  const xs=corridors([a.x,b.x,midX,left,right,...local.flatMap(r=>[r.left-1,r.right+1])],left,right,midX);
+  const ys=corridors([a.y,b.y,midY,top,bottom,...local.flatMap(r=>[r.top-1,r.bottom+1])],top,bottom,midY);
+  let best=null, bestHits=Infinity,bestScore=Infinity;
+  const consider=points=>{
+    const route=simplifyOrthogonalPoints([start,a,...points,b,end]);
+    let hits=0;
+    for(const rect of local) {
+      if(route.some((point,i)=>i>0&&orthogonalSegmentHitsRect(route[i-1],point,rect))) hits++;
+    }
+    const score=orthogonalRouteScore(route);
+    if(hits<bestHits||hits===bestHits&&score<bestScore){best=route;bestHits=hits;bestScore=score;}
+  };
+  for(const x of xs) consider([{x,y:a.y},{x,y:b.y}]);
+  for(const y of ys) consider([{x:a.x,y},{x:b.x,y}]);
+  return best;
+}
+
 function investigationArrowDefs() {
   const defs = svgNode("defs");
   const marker = svgNode("marker");
@@ -5445,14 +5881,13 @@ function flowBundleKinds(edge) {
     const kind = link.kind || "link";
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
-  return [...counts].map(([kind, count]) => kind + " " + count).join(" · ");
+  return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([kind, count]) => kind + " " + count).join(" · ");
 }
 
-function navigateFlowBundleCard(key) {
+function revealFlowCardForNavigation(key) {
   revealFlowExternalCard(key);
-  const separator = key.indexOf(":");
-  const type = key.slice(0, separator), id = key.slice(separator + 1);
-  const threshold = state.flowZoomPreset === "full" ? 100 : Number(state.flowZoomPreset.split(",")[1]);
+  const targetCard = [...el["investigation-nodes"].children].find(card => boardNodeKey(card.dataset.entityType, card.dataset.entityId) === key);
+  const threshold = state.flowZoomPreset === "map" ? Math.max(100, 32100 / (targetCard?.offsetWidth || 330)) : state.flowZoomPreset === "full" ? 100 : Number(state.flowZoomPreset.split(",")[1]);
   setInvestigationZoom(Math.max(state.investigationZoom, threshold / 100));
   const representative = state.flowPresentation?.representatives.get(key);
   if (representative && representative !== key) {
@@ -5460,6 +5895,12 @@ function navigateFlowBundleCard(key) {
     if (member) enterFlowGroup(member);
     setInvestigationZoom(Math.max(state.investigationZoom, threshold / 100));
   }
+}
+
+function navigateFlowBundleCard(key) {
+  revealFlowCardForNavigation(key);
+  const separator = key.indexOf(":");
+  const type = key.slice(0, separator), id = key.slice(separator + 1);
   if (type === "investigation_node") {
     navigateToInvestigationNode(id);
     return;
@@ -5468,10 +5909,9 @@ function navigateFlowBundleCard(key) {
   const position = state.displayPositions.get(key);
   if (card && position && !card.inert) {
     selectFlowLegacyCard(key);
-    const board = el["investigation-board"];
-    const reserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
-    state.investigationPan.x = Math.max(240, board.clientWidth - reserve) / 2 - (position.x + card.offsetWidth / 2) * state.investigationZoom;
-    state.investigationPan.y = board.clientHeight / 2 - (position.y + card.offsetHeight / 2) * state.investigationZoom;
+    const focal=flowViewportCenter();
+    state.investigationPan.x = focal.x - (position.x + card.offsetWidth / 2) * state.investigationZoom;
+    state.investigationPan.y = focal.y - (position.y + card.offsetHeight / 2) * state.investigationZoom;
     persistInvestigationViewport();
     applyInvestigationViewport();
     card.classList.add("inspector-node-focus");
@@ -5511,7 +5951,7 @@ function inspectFlowBundle(edge) {
   body.replaceChildren(list);
 }
 
-function drawInvestigationEdges() {
+function drawInvestigationEdges(transition = false) {
   const svg = el["investigation-edges"];
   svg.setAttribute("width", String(el["investigation-canvas"].clientWidth || 1800));
   svg.setAttribute("height", String(el["investigation-canvas"].clientHeight || 1000));
@@ -5573,11 +6013,15 @@ function drawInvestigationEdges() {
     const obstacles = allRects.filter(rect => rect !== from && rect !== to).map(rect => ({
       ...rect, left: rect.left - 12, right: rect.right + 12, top: rect.top - 12, bottom: rect.bottom + 12,
     }));
-    const points = routeInvestigationEdge(start, end, obstacles, allRects);
+    const points = presentation.detail === "map" ? routeFlowMapEdge(start,end,obstacles) : routeInvestigationEdge(start, end, obstacles, allRects);
     const path = svgNode("path");
     path.setAttribute("d", investigationEdgePath(points));
     path.setAttribute("class", "investigation-edge-line investigation-flow-line" + (edge.aggregate ? " flow-aggregate-edge" : ""));
     path.setAttribute("marker-end", "url(#investigation-flow-arrow)");
+    if(presentation.detail==="map") {
+      path.setAttribute("vector-effect","non-scaling-stroke");
+      path.style.strokeWidth=String(edge.aggregate?Math.min(7,2+Math.log2(edge.links.length)):1.4);
+    }
     path.dataset.flowFrom = edge.from;
     path.dataset.flowTo = edge.to;
     path.dataset.flowEdgeIndex = String(edgeIndex);
@@ -5586,7 +6030,7 @@ function drawInvestigationEdges() {
       path.dataset.count = String(edge.links.length);
       const kinds = flowBundleKinds(edge);
       path.dataset.kinds = kinds;
-      path.style.strokeWidth = String(Math.min(9, 2.6 + Math.log2(edge.links.length)));
+      if(presentation.detail!=="map") path.style.strokeWidth = String(Math.min(9, 2.6 + Math.log2(edge.links.length)));
       path.setAttribute("role", "button");
       path.setAttribute("tabindex", "0");
       path.setAttribute("aria-label", flowEntityTitle(edge.from) + " to " + flowEntityTitle(edge.to) + " · " + kinds);
@@ -5595,6 +6039,12 @@ function drawInvestigationEdges() {
       path.addEventListener("keydown", event => {
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); inspect(event); }
       });
+      if(presentation.detail==="map") {
+        const title=svgNode("title");
+        title.textContent=flowEntityTitle(edge.from)+" → "+flowEntityTitle(edge.to)+" · "+kinds;
+        path.append(title);
+        if(edge.links.length===1) continue;
+      }
       const label = svgNode("text");
       label.setAttribute("class", "flow-aggregate-label");
       label.dataset.flowEdgeIndex = String(edgeIndex);
@@ -5614,8 +6064,34 @@ function drawInvestigationEdges() {
       children.push(label);
     }
   }
-  svg.replaceChildren(...children);
+  // Keep only the departing geometry as a non-interactive visual overlay.
+  // Active edges always refer to the new projection and its original links.
+  const animate = transition && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const signature = e => JSON.stringify([e.tagName, e.getAttribute("d"), e.getAttribute("x1"), e.getAttribute("y1"), e.getAttribute("x2"), e.getAttribute("y2"), e.getAttribute("x"), e.getAttribute("y"), e.textContent, e.style.strokeWidth]);
+  const prior = animate ? [...svg.children].filter(e => e.hasAttribute("data-flow-edge-index")) : [];
+  const priorKeys = new Set(prior.map(signature));
+  const nextKeys = new Set(animate ? children.slice(1).map(signature) : []);
+  const departing = prior.filter(e => !nextKeys.has(signature(e)));
+  const entering = animate ? children.slice(1).filter(e => !priorKeys.has(signature(e))) : [];
+  const ghost = departing.length ? svgNode("g") : null;
+  if (ghost) {
+    ghost.setAttribute("class", "flow-lod-edge-ghost");
+    ghost.setAttribute("aria-hidden", "true");
+    for (const edge of departing) {
+      const copy = edge.cloneNode(true);
+      for (const attr of ["data-flow-edge-index","data-flow-from","data-flow-to","role","tabindex","aria-label"]) copy.removeAttribute(attr);
+      ghost.append(copy);
+    }
+  }
+  svg.replaceChildren(...children, ...(ghost ? [ghost] : []));
   applyFlowTrace();
+  const enteringOpacities = entering.map(edge => Number(getComputedStyle(edge).opacity));
+  for (const [i,edge] of entering.entries()) edge.animate([{opacity:0},{opacity:enteringOpacities[i]}], {duration:180,easing:"ease-out"});
+  if (ghost) {
+    const fade = ghost.animate([{opacity:1},{opacity:0}], {duration:180,easing:"ease-out"});
+    fade.onfinish = () => ghost.remove();
+  }
+  scheduleFlowMapLabels(true);
 }
 
 async function persistInvestigationPosition(entityType, entityId, position) {
@@ -5635,6 +6111,9 @@ async function persistInvestigationPosition(entityType, entityId, position) {
 }
 
 function clearInvestigationBoard() {
+  clearFlowLodAnimations();
+  clearFlowMapLabels();
+  el["investigation-board"].classList.remove("flow-drilling");
   state.selectedInvestigationNodeId = null;
   state.flowTraceCardKey = null;
   state.flowPresentation = null;

@@ -235,6 +235,8 @@ main { min-width: 0; }
 .flow-work-group.collapsed { background: rgba(116,134,255,.02); }
 /* Preserve intrinsic rectangles for full geometry reads and expansion. */
 .flow-hidden-by-collapse, .flow-hidden-by-collapse * { visibility: hidden !important; pointer-events: none !important; }
+.flow-hidden-by-collapse.flow-lod-exiting, .flow-hidden-by-collapse.flow-lod-exiting * { visibility: visible !important; pointer-events: none !important; }
+.flow-lod-edge-ghost, .flow-lod-edge-ghost * { pointer-events: none !important; }
 .investigation-flow-line.flow-aggregate-edge { stroke-width: 2.6px; }
 .flow-aggregate-label { fill: #c7d2fe; font-size: 12px; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: #0c0f13; stroke-width: 3px; }
 .flow-aggregate-edge { pointer-events: stroke; cursor: pointer; }
@@ -248,7 +250,8 @@ main { min-width: 0; }
 .flow-compact-card .investigation-graph-identity > :not(.investigation-node-title) { display: none; }
 .flow-compact-card .investigation-node-title { display: block; font-size: 28px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .investigation-canvas[data-flow-detail="overview"] .flow-compact-card .investigation-node-title { font-size: 32px; }
-.flow-work-group.flow-overview-group { height: 192px !important; background: #1a2230; }
+.flow-work-group.flow-overview-group { background: #1a2230; }
+.flow-work-group.flow-overview-group:not(.flow-map-summary) { height: 192px !important; }
 .flow-overview-group .investigation-group-head { inset: 8px; max-width: none; min-width: 0; padding: 10px 12px; box-shadow: none; }
 .flow-overview-group .investigation-group-summary { display: grid; gap: 2px; overflow: hidden; }
 .flow-overview-group .investigation-group-title { font-size: 32px; max-width: none; line-height: 1.15; }
@@ -261,6 +264,32 @@ main { min-width: 0; }
 .flow-bundle-kinds { color: #abb6c9; overflow-wrap: anywhere; }
 .flow-drill-navigation, .flow-boundary-connections { position: absolute; z-index: 11; left: 12px; right: 12px; display: flex; gap: 6px; align-items: center; overflow-x: auto; padding: 5px 7px; border: 1px solid #374960; border-radius: 7px; background: #121820f5; color: #abb6c9; }
 .flow-drill-navigation { top: 52px; }
+.flow-canvas-viewport { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.flow-drilling .flow-canvas-viewport { top: 96px; }
+.flow-drilling .flow-canvas-viewport > .investigation-canvas { top: -96px; }
+.investigation-canvas[data-flow-detail="map"] .flow-map-label-source { color: transparent !important; text-shadow: none !important; }
+.investigation-canvas[data-flow-detail="map"] text.flow-map-label-source { fill: transparent !important; stroke: transparent !important; pointer-events: none; }
+.investigation-canvas[data-flow-detail="map"] .flow-compact-card .investigation-node-title {
+  font-size: 16px; line-height: 1.15; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  max-height: 2.3em; overflow: hidden; white-space: normal; overflow-wrap: anywhere;
+}
+.investigation-canvas[data-flow-detail="map"] .flow-compact-card { overflow: hidden; }
+.flow-map-labels { position: absolute; inset: 0; z-index: 4; overflow: hidden; pointer-events: none; }
+.flow-map-label { position: absolute; top: 0; left: 0; margin: 0; padding: 0; box-sizing: border-box; display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #e5eaf2; text-shadow: 0 1px 3px #0c0f13, 0 0 3px #0c0f13; pointer-events: none; }
+.flow-map-label[data-flow-label-role="metadata"], .flow-map-label[data-flow-label-role="edge"] { color: #abb6c9; }
+.flow-map-label-two-lines { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--flow-label-lines); white-space: normal; overflow-wrap: anywhere; }
+.flow-map-label-action { pointer-events: auto; cursor: pointer; }
+.flow-map-label-selected { color: #c4cdff; text-shadow: 0 0 4px #5a6fe0, 0 1px 3px #0c0f13; }
+.flow-map-label-dim { opacity: .55; }
+.investigation-canvas[data-flow-detail="map"] .flow-map-boundary { border-color: transparent; background: transparent; }
+.investigation-canvas[data-flow-detail="map"] .flow-map-boundary::before {
+  content: ""; position: absolute; pointer-events: none; box-sizing: border-box;
+  left: var(--flow-boundary-left); top: var(--flow-boundary-top); width: var(--flow-boundary-width); height: var(--flow-boundary-height);
+  border: 1px solid rgba(116,134,255,.35); border-radius: 14px; background: rgba(116,134,255,.025);
+}
+.investigation-canvas[data-flow-detail="map"] .flow-map-boundary:not(.depth-0)::before { border-color: rgba(116,134,255,.16); background: rgba(116,134,255,.012); }
+.investigation-canvas[data-flow-detail="map"] .flow-map-boundary.selected::before,
+.investigation-canvas[data-flow-detail="map"] .flow-map-boundary.flow-trace-related::before { border-color: #929fff; }
 .flow-boundary-connections { bottom: 12px; }
 .flow-drill-navigation button, .flow-boundary-link { flex: 0 0 auto; border: 1px solid #374960; border-radius: 5px; padding: 6px 9px; background: #1a2230; color: #dce5ff; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .flow-drill-navigation button:disabled { border-color: transparent; color: #e0e7ff; background: transparent; cursor: default; }

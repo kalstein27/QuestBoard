@@ -32,7 +32,7 @@ test("Quest stays flat while Flow Work Groups are an explicit nested visual hier
   assert.match(app, /function flowWorkGroupDescendantIds\(groupId\)/);
   assert.match(app, /function flowWorkGroupDirectMemberships\(groupId\)/);
   assert.match(app, /function flowWorkGroupPathLabel\(group\)/);
-  assert.match(app, /function renderInvestigationGroups\(\)/);
+  assert.match(app, /function renderInvestigationGroups\(lod = null\)/);
   assert.match(app, /investigation-group-progress/);
   assert.match(app, /investigation-group-goal/);
   assert.match(app, /flow-work-group-task/);

@@ -160,12 +160,15 @@ export interface FlowImageCapture {
   geometry: { unit: "unscaled_canvas_css_px"; source: "browser_dom" };
   cards: Array<{ entityType: string; entityId: string; x: number; y: number; width: number; height: number }>;
   groups: Array<{ entityId: string; x: number; y: number; width: number; height: number }>;
-  detail: FlowDetail;
+  detail: FlowDetail | "map";
+  zoom?: number;
+  pan?: { x: number; y: number };
+  displayBounds?: Array<{ entityId: string; x: number; y: number; width: number; height: number }>;
   connections: FlowDisplayConnection[];
   cleanupWarning?: "flow_capture_profile_cleanup_failed";
 }
 /** Geometry-only variant avoids allocating/transporting a PNG for layout reads. */
-export type FlowDomGeometry = Omit<FlowImageCapture, "kind" | "imageBase64" | "detail" | "connections"> & {
+export type FlowDomGeometry = Omit<FlowImageCapture, "kind" | "imageBase64" | "detail" | "connections" | "zoom" | "pan" | "displayBounds"> & {
   kind: "flow_dom_geometry";
 };
 
@@ -241,7 +244,7 @@ export class ChromeDebug {
 let captureActive = false;
 export async function captureFlowView(
   projectId: string,
-  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string; detail?: FlowDetail } = {},
+  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string; detail?: FlowDetail; zoom?: number } = {},
 ): Promise<FlowImageCapture> {
   return captureBrowserFlow(projectId, options, true) as Promise<FlowImageCapture>;
 }
@@ -255,13 +258,17 @@ export async function measureFlowView(
 
 async function captureBrowserFlow(
   projectId: string,
-  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string; detail?: FlowDetail },
+  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string; detail?: FlowDetail; zoom?: number },
   includeScreenshot: boolean,
 ): Promise<FlowImageCapture | FlowDomGeometry> {
   const width = options.viewportWidth ?? 1440;
   const height = options.viewportHeight ?? 900;
-  const detail = includeScreenshot ? options.detail ?? "full" : "full";
-  if (!["overview", "cards", "full"].includes(detail)) throw new TypeError("Unknown Flow detail");
+  const zoom = includeScreenshot ? options.zoom : undefined;
+  if (zoom !== undefined && (!Number.isFinite(zoom) || zoom < 0.001 || zoom > 2.5))
+    throw new TypeError("Flow zoom must be a number within 0.001..2.5 (1 = 100%)");
+  if (zoom !== undefined && options.detail !== undefined) throw new TypeError("Specify either zoom or detail, not both");
+  const detail = zoom !== undefined ? "map" : includeScreenshot ? options.detail ?? "full" : "full";
+  if (zoom === undefined && !["overview", "cards", "full"].includes(detail)) throw new TypeError("Unknown Flow detail");
   if (!Number.isInteger(width) || width < 400 || width > 1920 ||
       !Number.isInteger(height) || height < 320 || height > 1200) {
     throw new TypeError("Flow image viewport must be 400..1920 wide and 320..1200 high");
@@ -333,6 +340,9 @@ async function captureBrowserFlow(
     const cdp = new ChromeDebug(socket);
     await cdp.call("Page.enable");
     await cdp.call("Runtime.enable");
+    if (zoom !== undefined) await cdp.call("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
     await cdp.call("Emulation.setDeviceMetricsOverride", {
       width, height, deviceScaleFactor: 1, mobile: false,
     });
@@ -364,6 +374,20 @@ async function captureBrowserFlow(
     if (!loaded) throw new FlowCaptureError(stage, "readiness");
     // Board loading precedes the animation-frame layout and collapse projection.
     await cdp.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    if (zoom !== undefined) {
+      // Start at the normal fitted center, then use the Web camera and
+      // fresh per-element decisions (no inherited zoom history).
+      await cdp.eval(`(() => {
+        setInvestigationZoom(${JSON.stringify(zoom)});
+        state.flowMapLod = null;
+        redrawFlowDrill();
+      })()`);
+      await cdp.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+      if (!await cdp.eval(`state.flowPresentation?.detail === "map" &&
+          state.investigationZoom === ${JSON.stringify(zoom)} &&
+          !state.flowMapLabelFrame && state.flowMapLabelCandidates !== null`))
+        throw new FlowCaptureError("flow_view_not_ready", "map_projection");
+    }
     const measurementExpr = [
       '(() => {',
       '  const position = el => ({',
@@ -395,6 +419,12 @@ async function captureBrowserFlow(
       return {from:edge.from,to:edge.to,count:edge.links.length,kinds,aggregate:edge.aggregate};
     })`) as FlowDisplayConnection[];
     if (!Array.isArray(connections)) throw new FlowCaptureError("flow_geometry_failed", "connections");
+    const mapMetadata = zoom === undefined ? {} : await cdp.eval(`({
+      zoom: state.investigationZoom, pan: state.investigationPan,
+      displayBounds: [...state.flowPresentation.mapBounds].map(([entityId,r]) => ({
+        entityId,x:r.left,y:r.top,width:r.right-r.left,height:r.bottom-r.top
+      }))
+    })`) as Pick<FlowImageCapture, "zoom" | "pan" | "displayBounds">;
     stage = "flow_screenshot_failed";
     const response = await cdp.call("Page.captureScreenshot", {
       format: "png", fromSurface: true, captureBeyondViewport: false,
@@ -405,7 +435,7 @@ async function captureBrowserFlow(
     if (imageBase64.length > 12_000_000) throw new FlowCaptureError("flow_screenshot_too_large", "screenshot");
     result = {
       kind: "flow_png_capture", imageBase64, detail, connections,
-      ...geometry,
+      ...geometry, ...mapMetadata,
     };
     return result;
   } catch (error) {
