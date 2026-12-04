@@ -131,16 +131,29 @@
                 <button id="investigation-zoom-out" class="investigation-control-button" type="button" aria-label="Zoom out" title="Zoom out">−</button>
                 <button id="investigation-zoom-reset" class="investigation-zoom-label" type="button" aria-label="Reset zoom" title="Reset zoom">100%</button>
                 <button id="investigation-zoom-in" class="investigation-control-button" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+                <select id="flow-zoom-detail" class="investigation-fit-button" aria-label="Flow detail thresholds">
+                  <option value="50,100">Auto 50/100%</option>
+                  <option value="40,100">Auto 40/100%</option>
+                  <option value="65,125">Auto 65/125%</option>
+                  <option value="full">Full detail</option>
+                </select>
                 <span class="investigation-control-divider" aria-hidden="true"></span>
                 <button id="investigation-fit" class="investigation-fit-button" type="button" title="Fit nodes to view">Fit</button>
+                <button id="flow-fit-roots" class="investigation-fit-button" type="button" title="Fit top-level groups only">Fit roots</button>
+                <select id="flow-fold-depth" class="investigation-fit-button" aria-label="Temporary group folding depth" title="Temporary folding; saved group state and semantic zoom remain independent">
+                  <option value="saved">Saved folding</option>
+                </select>
                 <span class="investigation-control-divider" aria-hidden="true"></span>
                 <button id="investigation-code-lens" class="investigation-fit-button" type="button" aria-pressed="false" title="Show CodeScopes related to Flow work">Show code</button>
               </div>
               <div id="investigation-canvas" class="investigation-canvas">
                 <div id="investigation-groups" class="investigation-groups"></div>
-                <svg id="investigation-edges" class="investigation-edges" aria-hidden="true"></svg>
+                <svg id="investigation-edges" class="investigation-edges" aria-label="Flow connections"></svg>
                 <div id="investigation-nodes" class="investigation-nodes"></div>
               </div>
+              <nav id="flow-drill-navigation" class="flow-drill-navigation hidden" aria-label="Flow group path"></nav>
+              <nav id="flow-boundary-connections" class="flow-boundary-connections hidden" aria-label="External Flow connections"></nav>
+              <svg id="flow-minimap" class="flow-minimap hidden" viewBox="0 0 180 112" tabindex="0" role="group" aria-label="Flow minimap: click or drag to move, or use arrow keys"></svg>
               <aside id="investigation-inspector" class="investigation-inspector hidden" aria-label="Flow node inspector">
                 <div class="investigation-inspector-head">
                   <div>

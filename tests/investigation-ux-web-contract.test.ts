@@ -69,7 +69,7 @@ test("Flow layout changes require an explicit edit mode while wheel zoom and ins
   assert.match(app, /body: \{ \.\.\.size, expectedRevision: group\.revision \}/);
   assert.match(app, /items\.slice\(0, 4\)/);
   assert.doesNotMatch(app, /if \(item\.description\) wrapper\.append\(node\("p", "investigation-item-description"/);
-  assert.match(app, /event\.target\.closest\("#investigation-inspector, #investigation-controls"\)/);
+  assert.match(app, /event\.target\.closest\("#investigation-inspector, #investigation-controls, #flow-minimap"\)/);
   assert.match(app, /state\.investigationZoom \* Math\.exp\(-delta/);
   assert.match(css, /\.investigation-inspector-body \{[^}]*overflow-y: auto;[^}]*touch-action: pan-y/);
   assert.match(css, /\.investigation-inspector-item-description \{[^}]*white-space: pre-wrap/);

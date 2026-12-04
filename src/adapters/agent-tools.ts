@@ -641,25 +641,27 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_capture_flow_view",
-    description: "Capture the actual QuestBoard Flow browser viewport as PNG and report DOM-measured card and group geometry in unscaled CSS pixels. Read-only, requires local Chrome or Edge on the running QuestBoard daemon host. Capture failures identify their stage and cause code. Unlike estimated browser-free layout dimensions, measurements are exact for the rendered viewport.",
+    description: "Capture actual QuestBoard Flow as PNG. detail=overview shows root group summaries and grouped connections; cards shows card titles; full (default) shows detailed cards. All respect saved folding. Returns visible card/group DOM geometry and directed connection counts; not complete geometry for arrangement. Read-only, requires local Chrome or Edge on the daemon host.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
         viewportWidth: { type: "integer", minimum: 400, maximum: 1920 },
         viewportHeight: { type: "integer", minimum: 320, maximum: 1200 },
+        detail: { type: "string", enum: ["overview", "cards", "full"] },
       },
       required: ["projectId"],
     },
   },
   {
     name: "questboard_generate_flow_image",
-    description: "Generate a browser-free Flow diagram from persisted scene data. Default format=png returns image/png; format=svg returns image/svg+xml without rasterization dependencies. Both return card/group geometry. SVG image-display support varies by MCP client; use PNG as a compatibility fallback. These estimates are not exact browser DOM measurements.",
+    description: "Generate a browser-free Flow diagram from persisted scene data. detail=overview/cards/full (default full) follows Web visibility, saved folding and directed connection aggregation. Default format=png; format=svg needs no rasterization dependency. Returns visible geometry and connection counts; approximate geometry, not browser DOM measurement.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
         format: { type: "string", enum: ["png", "svg"] },
+        detail: { type: "string", enum: ["overview", "cards", "full"] },
         width: { type: "integer", minimum: 320, maximum: 8192 },
         height: { type: "integer", minimum: 320, maximum: 8192 },
       },
@@ -1765,6 +1767,7 @@ export function executeQuestBoardAgentTool(
       const projectId = requireString(args, "projectId");
       service.getProject(projectId);
       return captureFlowView(projectId, {
+        detail: args.detail === undefined ? "full" : requireEnum(args, "detail", ["overview", "cards", "full"] as const),
         ...(args.viewportWidth === undefined ? {} : { viewportWidth: requirePositiveInteger(args, "viewportWidth") }),
         ...(args.viewportHeight === undefined ? {} : { viewportHeight: requirePositiveInteger(args, "viewportHeight") }),
       });
@@ -1780,20 +1783,22 @@ export function executeQuestBoardAgentTool(
       if (height !== undefined && (height < 320 || height > 8192)) {
         throw new TypeError("height must be 320..8192");
       }
-      const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId));
+      const graph = service.getInvestigationGraph(projectId);
+      const scene = flowLayoutScene(projectId, graph);
       const viewport = {
         ...(width === undefined ? {} : { width }),
         ...(height === undefined ? {} : { height }),
       };
+      const presentation = { graph, detail: args.detail === undefined ? "full" as const : requireEnum(args, "detail", ["overview", "cards", "full"] as const) };
       if (args.format === "svg") {
-        const { svg, ...metadata } = renderFlowSvg(scene, viewport);
+        const { svg, ...metadata } = renderFlowSvg(scene, viewport, presentation);
         if (Buffer.byteLength(svg, "utf8") > 1024 * 1024) {
           throw new TypeError("Generated Flow SVG exceeds the 1 MiB MCP image budget");
         }
         return { ...metadata, imageBase64: Buffer.from(svg, "utf8").toString("base64") };
       }
       if (args.format !== undefined && args.format !== "png") throw new TypeError("Unknown Flow image format");
-      return renderFlowPng(scene, viewport);
+      return renderFlowPng(scene, viewport, presentation);
     }
     case "questboard_arrange_flow_visual_layout": {
       const projectId = requireString(args, "projectId");

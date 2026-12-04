@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, win32 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { FlowDetail, FlowDisplayConnection } from "./flow-svg-render.js";
 
 const BROWSER_SETTING = "QUESTBOARD_FLOW_BROWSER_EXECUTABLE";
 const captureMessages = {
@@ -159,10 +160,12 @@ export interface FlowImageCapture {
   geometry: { unit: "unscaled_canvas_css_px"; source: "browser_dom" };
   cards: Array<{ entityType: string; entityId: string; x: number; y: number; width: number; height: number }>;
   groups: Array<{ entityId: string; x: number; y: number; width: number; height: number }>;
+  detail: FlowDetail;
+  connections: FlowDisplayConnection[];
   cleanupWarning?: "flow_capture_profile_cleanup_failed";
 }
 /** Geometry-only variant avoids allocating/transporting a PNG for layout reads. */
-export type FlowDomGeometry = Omit<FlowImageCapture, "kind" | "imageBase64"> & {
+export type FlowDomGeometry = Omit<FlowImageCapture, "kind" | "imageBase64" | "detail" | "connections"> & {
   kind: "flow_dom_geometry";
 };
 
@@ -238,7 +241,7 @@ export class ChromeDebug {
 let captureActive = false;
 export async function captureFlowView(
   projectId: string,
-  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string } = {},
+  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string; detail?: FlowDetail } = {},
 ): Promise<FlowImageCapture> {
   return captureBrowserFlow(projectId, options, true) as Promise<FlowImageCapture>;
 }
@@ -252,11 +255,13 @@ export async function measureFlowView(
 
 async function captureBrowserFlow(
   projectId: string,
-  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string },
+  options: { viewportWidth?: number; viewportHeight?: number; baseUrl?: string; detail?: FlowDetail },
   includeScreenshot: boolean,
 ): Promise<FlowImageCapture | FlowDomGeometry> {
   const width = options.viewportWidth ?? 1440;
   const height = options.viewportHeight ?? 900;
+  const detail = includeScreenshot ? options.detail ?? "full" : "full";
+  if (!["overview", "cards", "full"].includes(detail)) throw new TypeError("Unknown Flow detail");
   if (!Number.isInteger(width) || width < 400 || width > 1920 ||
       !Number.isInteger(height) || height < 320 || height > 1200) {
     throw new TypeError("Flow image viewport must be 400..1920 wide and 320..1200 high");
@@ -336,7 +341,8 @@ async function captureBrowserFlow(
         ');localStorage.setItem("questboard.viewMode","investigation");',
     });
     stage = "flow_navigation_failed";
-    const navigation = await cdp.call("Page.navigate", { url: baseUrl + "/?view=investigation" });
+    // Geometry-only measurement always uses the complete, full-detail DOM.
+    const navigation = await cdp.call("Page.navigate", { url: baseUrl + "/?view=investigation&flowDetail=" + detail });
     if (navigation.errorText) throw new FlowCaptureError(stage, "navigation");
     const ready = 'typeof state !== "undefined" && state.boardLoadedProjectId === ' +
       JSON.stringify(projectId) + ' && state.viewMode === "investigation" && ' +
@@ -356,6 +362,8 @@ async function captureBrowserFlow(
       await sleep(75);
     }
     if (!loaded) throw new FlowCaptureError(stage, "readiness");
+    // Board loading precedes the animation-frame layout and collapse projection.
+    await cdp.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     const measurementExpr = [
       '(() => {',
       '  const position = el => ({',
@@ -364,9 +372,9 @@ async function captureBrowserFlow(
       '    width: el.offsetWidth, height: el.offsetHeight,',
       '  });',
       '  return {',
-      '    cards: [...document.querySelectorAll("#investigation-nodes > .investigation-node")]',
+      '    cards: [...document.querySelectorAll("#investigation-nodes > .investigation-node' + (includeScreenshot ? ':not(.flow-hidden-by-collapse)' : '') + '")]',
       '      .map(el => ({ entityType: el.dataset.entityType, entityId: el.dataset.entityId, ...position(el) })),',
-      '    groups: [...document.querySelectorAll("#investigation-groups > .flow-work-group")]',
+      '    groups: [...document.querySelectorAll("#investigation-groups > .flow-work-group' + (includeScreenshot ? ':not(.flow-hidden-by-collapse)' : '') + '")]',
       '      .map(el => ({ entityId: el.dataset.flowWorkGroupId, ...position(el) })),',
       '  };',
       '})()',
@@ -381,6 +389,12 @@ async function captureBrowserFlow(
       cards: measurements.cards, groups: measurements.groups,
     };
     if (!includeScreenshot) { result = { kind: "flow_dom_geometry", ...geometry }; return result; }
+    const connections = await cdp.eval(`state.flowPresentation.edges.map(edge => {
+      const kinds = Object.create(null);
+      for (const link of edge.links) { const kind = link.kind || "link"; kinds[kind] = (Object.hasOwn(kinds, kind) ? kinds[kind] : 0) + 1; }
+      return {from:edge.from,to:edge.to,count:edge.links.length,kinds,aggregate:edge.aggregate};
+    })`) as FlowDisplayConnection[];
+    if (!Array.isArray(connections)) throw new FlowCaptureError("flow_geometry_failed", "connections");
     stage = "flow_screenshot_failed";
     const response = await cdp.call("Page.captureScreenshot", {
       format: "png", fromSurface: true, captureBeyondViewport: false,
@@ -390,7 +404,7 @@ async function captureBrowserFlow(
       throw new FlowCaptureError(stage, "screenshot");
     if (imageBase64.length > 12_000_000) throw new FlowCaptureError("flow_screenshot_too_large", "screenshot");
     result = {
-      kind: "flow_png_capture", imageBase64,
+      kind: "flow_png_capture", imageBase64, detail, connections,
       ...geometry,
     };
     return result;

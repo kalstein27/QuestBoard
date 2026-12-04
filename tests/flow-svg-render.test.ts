@@ -73,6 +73,52 @@ test("SVG text wrapping handles mixed Korean/English and returns bounded lines",
   assert.deepEqual(wrapFlowLabel("", 200, 11), [""]);
 });
 
+test("full generated SVG fits visible geometry in explicit output dimensions and ignores far hidden descendants", async () => {
+  const repo = new SqliteQuestBoardRepository();
+  try {
+    const service = new QuestBoardService(repo);
+    const project = service.createProject({name:"Review projection bounds"}, actor);
+    const group = service.createFlowWorkGroup({projectId:project.id,title:"Collapsed",x:40,y:90,width:500,height:400}, actor);
+    const hidden = service.createInvestigationNode({projectId:project.id,title:"Far hidden"}, actor);
+    const visible = service.createInvestigationNode({projectId:project.id,title:"Visible"}, actor);
+    service.setFlowWorkGroupMembership({groupId:group.id,entityType:"investigation_node",entityId:hidden.id},actor);
+    service.setBoardPosition(project.id,{entityType:"investigation_node",entityId:hidden.id,x:12000,y:100},actor);
+    service.setBoardPosition(project.id,{entityType:"investigation_node",entityId:visible.id,x:700,y:120},actor);
+    const item=service.createInvestigationItem({nodeId:hidden.id,title:"External link"},actor);
+    service.createInvestigationItemLink({fromItemId:item.id,toNodeId:visible.id},actor);
+    service.updateFlowWorkGroup(group.id,{collapsed:true},actor);
+    const graph=service.getInvestigationGraph(project.id);
+    const scene=flowLayoutScene(project.id,graph);
+    assert.ok(scene.bounds.width>8192);
+    const folded=renderFlowSvg(scene,undefined,{detail:"full",graph});
+    assert.ok(folded.width<1600);
+    assert.deepEqual(folded.cards.map(c=>c.entityId),[visible.id]);
+    assert.equal(folded.connections.length,1);
+    service.updateFlowWorkGroup(group.id,{collapsed:false},actor);
+    const expandedGraph=service.getInvestigationGraph(project.id);
+    const expandedScene=flowLayoutScene(project.id,expandedGraph);
+    const diagram=renderFlowSvg(expandedScene,{width:640,height:480},{detail:"full",graph:expandedGraph});
+    assert.equal(diagram.width,640);
+    assert.equal(diagram.height,480);
+    const match=diagram.svg.match(/viewBox="([^"]+)"/);
+    assert.ok(match);
+    const [x,y,w,h]=match[1]!.split(" ").map(Number) as [number,number,number,number];
+    assert.ok(w>12000);
+    for(const card of [...diagram.cards,...diagram.groups]){
+      assert.ok(card.x>=x&&card.y>=y&&card.x+card.width<=x+w&&card.y+card.height<=y+h);
+    }
+    for(const edge of diagram.connections)for(const point of [edge.start,edge.end]){
+      assert.ok(point.x>=x&&point.y>=y&&point.x<=x+w&&point.y<=y+h);
+    }
+    const png=await renderFlowPng(expandedScene,{width:640,height:480},{detail:"full",graph:expandedGraph});
+    const bytes=Buffer.from(png.imageBase64,"base64");
+    assert.equal(bytes.readUInt32BE(16),640);
+    assert.equal(bytes.readUInt32BE(20),480);
+    assert.deepEqual(png.cards,diagram.cards);
+    assert.deepEqual(png.connections,diagram.connections);
+  } finally {repo.close();}
+});
+
 test("SVG protects against excessive output dimensions and entity counts", () => {
   const scene = {
     projectId: "test", digest: "0", graphMode: true,

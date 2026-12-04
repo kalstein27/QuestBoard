@@ -1,4 +1,4 @@
-import { renderFlowSvg, type RenderedFlowSvg } from "./flow-svg-render.js";
+import { renderFlowSvg, type RenderedFlowSvg, type FlowImagePresentation } from "./flow-svg-render.js";
 import type { FlowLayoutScene } from "../../application/flow-visual-layout.js";
 
 export interface GeneratedFlowPng extends Omit<RenderedFlowSvg, "svg" | "kind"> {
@@ -12,8 +12,9 @@ export interface GeneratedFlowPng extends Omit<RenderedFlowSvg, "svg" | "kind"> 
 export async function renderFlowPng(
   scene: FlowLayoutScene,
   viewport?: { width?: number; height?: number },
+  presentation?: FlowImagePresentation,
 ): Promise<GeneratedFlowPng> {
-  const { svg, kind: _kind, ...metadata } = renderFlowSvg(scene, viewport);
+  const { svg, kind: _kind, ...metadata } = renderFlowSvg(scene, viewport, presentation);
   // Bound native raster memory before allocation; the existing byte cap only
   // applies after the PNG has already been rendered.
   if (metadata.width * metadata.height > 16_000_000) {

@@ -106,7 +106,7 @@ try {
       ? new Promise(resolve=>setTimeout(resolve,800)).then(()=>originalFetch(...args))
       : originalFetch(...args);
   })();`});
-  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
+  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation&flowDetail=full"});
   await cdp.wait("state.viewMode==='investigation' && document.querySelectorAll('.investigation-graph-node').length===2 && document.querySelector('.flow-work-group-actions button')","Flow fixture render");
   const initialFlowVisibleMs=await cdp.eval("Math.round(performance.now())");
   const firstVisibleWhileCodeMapLoading=await cdp.eval("state.codeMapLoading");
@@ -498,7 +498,7 @@ try {
   await cdp.call("Emulation.setTouchEmulationEnabled",{enabled:false});
   await cdp.call("Emulation.setDeviceMetricsOverride",{width:1440,height:900,deviceScaleFactor:1,mobile:false});
   await cdp.eval(`localStorage.setItem('questboard.projectId',${JSON.stringify(calibration.id)})`);
-  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
+  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation&flowDetail=full"});
   await cdp.wait(`typeof state!=='undefined' && state.boardLoadedProjectId===${JSON.stringify(calibration.id)} && document.querySelectorAll('.investigation-graph-node').length===${cases.length}`,"font calibration render");
   const fontMatrix=[];
   for(const family of ["", "Arial, sans-serif", "Helvetica Neue, sans-serif"]){
@@ -628,6 +628,336 @@ try {
     assert.deepEqual(scopedAfter.cards.find(c=>c.entityId===sb.id),outsideBefore);
     assert.equal(scopedApplied.applied,1);
     console.log("FLOW_SCOPED_REFLOW_GUARD="+JSON.stringify({blockedModes:["grid","flow"],outsideYBefore:outsideBefore.y,outsideYAfter:scopedAfter.cards.find(c=>c.entityId===sb.id).y,applied:scopedApplied.applied}));
+    // Collapsed ancestors are display representatives, never destructive layout changes.
+    const cp=service.createProject({name:"Nested collapse fixture"},actor);
+    const root=service.createFlowWorkGroup({projectId:cp.id,title:"Outer",x:40,y:90,width:850,height:650},actor);
+    const child=service.createFlowWorkGroup({projectId:cp.id,title:"Inner",parentGroupId:root.id,x:60,y:190,width:400,height:400},actor);
+    const a=service.createInvestigationNode({projectId:cp.id,title:"Nested member"},actor);
+    const b=service.createInvestigationNode({projectId:cp.id,title:"Direct member"},actor);
+    const c=service.createInvestigationNode({projectId:cp.id,title:"Outside"},actor);
+    for(const [n,g,x,y] of [[a,child,80,260],[b,root,510,200],[c,null,980,200]]) {
+      if(g)service.setFlowWorkGroupMembership({groupId:g.id,entityType:"investigation_node",entityId:n.id},actor);
+      service.setBoardPosition(cp.id,{entityType:"investigation_node",entityId:n.id,x,y},actor);
+    }
+    const aItems=Array.from({length:5},(_,i)=>service.createInvestigationItem({nodeId:a.id,title:"Item "+i},actor));
+    const bi=service.createInvestigationItem({nodeId:b.id,title:"Direct item"},actor);
+    const ci=service.createInvestigationItem({nodeId:c.id,title:"Outside item"},actor);
+    for(const [item,target,kind] of [[aItems[0],c,"call"],[aItems[4],c,"write"],[bi,c,"call"],[ci,a,"call"],[aItems[1],b,"call"]])service.createInvestigationItemLink({fromItemId:item.id,toNodeId:target.id,label:kind,kind},actor);
+    const t=service.createTask({projectId:cp.id,title:"Completed task",status:"done"},actor);
+    service.setFlowWorkGroupMembership({groupId:child.id,entityType:"task",entityId:t.id},actor);
+    const beforeCollapse=service.getInvestigationGraph(cp.id);
+    const fullBefore=await measureFlowView(cp.id,{viewportWidth:1440});
+    service.updateFlowWorkGroup(child.id,{collapsed:true},actor);
+    service.updateFlowWorkGroup(root.id,{collapsed:true},actor);
+    await cdp.eval(`(async()=>{state.projectId=${JSON.stringify(cp.id)};await loadBoard();await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));})()`);
+    const collapsed=await cdp.eval(`(()=>{
+      const cards=[...document.querySelectorAll("#investigation-nodes > .investigation-node")];
+      const groups=[...document.querySelectorAll("#investigation-groups > .flow-work-group")];
+      const edges=[...document.querySelectorAll(".flow-aggregate-edge")].map(e=>({from:e.dataset.flowFrom,to:e.dataset.flowTo,count:Number(e.dataset.count),d:e.getAttribute("d")}));
+      return {visibleCards:cards.filter(e=>getComputedStyle(e).visibility==="visible").map(e=>e.dataset.entityId),hiddenCards:cards.filter(e=>e.inert&&getComputedStyle(e).visibility==="hidden").map(e=>e.dataset.entityId),
+        visibleGroups:groups.filter(e=>!e.inert).map(e=>e.dataset.flowWorkGroupId),summary:groups.find(e=>!e.inert).querySelector(".investigation-group-summary").textContent,edges,
+        edgeCount:document.querySelectorAll("path.investigation-flow-line").length,labels:[...document.querySelectorAll(".flow-aggregate-label")].map(e=>e.textContent)};
+    })()`);
+    assert.deepEqual(collapsed.visibleCards,[c.id]);
+    assert.deepEqual(new Set(collapsed.hiddenCards),new Set([a.id,b.id]));
+    assert.deepEqual(collapsed.visibleGroups,[root.id]);
+    assert.match(collapsed.summary,/2 cards · in 1 · out 3/);
+    assert.match(collapsed.summary,/1\/1 done/);
+    assert.equal(collapsed.edgeCount,2);
+    assert.deepEqual(collapsed.edges.map(e=>[e.from,e.to,e.count]),[[`flow_work_group:${root.id}`,`investigation_node:${c.id}`,3],[`investigation_node:${c.id}`,`flow_work_group:${root.id}`,1]]);
+    assert.notEqual(collapsed.edges[0].d,collapsed.edges[1].d);
+    assert.deepEqual(collapsed.labels,["→ 3","→ 1"]);
+    const canonical=await measureFlowView(cp.id,{viewportWidth:1440});
+    assert.deepEqual(canonical.cards,fullBefore.cards,"collapsed cards retain canonical geometry");
+    assert.equal(canonical.groups.length,2);
+    const canonicalScene=flowLayoutScene(cp.id,service.getInvestigationGraph(cp.id));
+    assert.equal(withMeasuredFlowGeometry(canonicalScene,canonical).elements.length,5);
+    const snap=await call("questboard_capture_flow_view",{projectId:cp.id,viewportWidth:1440,viewportHeight:900});
+    assert.deepEqual(snap.cards.map(e=>e.entityId),[c.id]);
+    assert.deepEqual(snap.groups.map(e=>e.entityId),[root.id]);
+    service.updateFlowWorkGroup(root.id,{collapsed:false},actor);
+    await cdp.eval("loadBoard()");
+    await cdp.wait("document.querySelectorAll('.flow-hidden-by-collapse.investigation-node').length===1","expand outer, retain inner collapse");
+    service.updateFlowWorkGroup(child.id,{collapsed:false},actor);
+    await cdp.eval("loadBoard()");
+    await cdp.wait("document.querySelectorAll('.flow-hidden-by-collapse').length===0 && document.querySelectorAll('path.investigation-flow-line').length===5","restore all five original connections including fifth item");
+    assert.deepEqual(service.getInvestigationGraph(cp.id).positions,beforeCollapse.positions);
+    assert.deepEqual(service.getInvestigationGraph(cp.id).itemLinks,beforeCollapse.itemLinks);
+    console.log("FLOW_NESTED_COLLAPSE="+JSON.stringify({hiddenCards:2,hiddenGroups:1,bundles:[3,1],internalHidden:1,expandedEdges:5,canonicalCards:canonical.cards.length,captureCards:snap.cards.length,positionsUnchanged:true}));
+    // Exercise automatic detail levels on the same complete graph, not the
+    // explicit full-detail mode used by the canonical geometry fixtures.
+    await cdp.eval("state.flowDetailOverride=null;state.flowZoomPreset='50,100';state.flowEditMode=false;setInvestigationZoom(0.4);refreshFlowDetail()");
+    const overview=await cdp.eval(`(()=>{
+      const canvas=document.querySelector("#investigation-canvas");
+      const visible=[...document.querySelectorAll(".investigation-node")].filter(e=>!e.inert);
+      const groups=[...document.querySelectorAll(".flow-work-group")].filter(e=>!e.inert);
+      const paths=[...document.querySelectorAll(".flow-aggregate-edge")];
+      window.semanticPresentation=state.flowPresentation;
+      return {detail:canvas.dataset.flowDetail,cards:visible.map(e=>e.dataset.entityId),groups:groups.map(e=>e.dataset.flowWorkGroupId),counts:paths.map(e=>Number(e.dataset.count)),kinds:paths.map(e=>e.dataset.kinds),labelFont:parseFloat(getComputedStyle(document.querySelector(".flow-aggregate-label")).fontSize)*state.investigationZoom,titleFont:parseFloat(getComputedStyle(groups[0].querySelector(".investigation-group-title")).fontSize)*state.investigationZoom};
+    })()`);
+    assert.equal(overview.detail,"overview");
+    assert.deepEqual(overview.cards,[c.id]);
+    assert.deepEqual(overview.groups,[root.id]);
+    assert.deepEqual(overview.counts,[3,1]);
+    assert.deepEqual(overview.kinds,["call 2 · write 1","call 1"]);
+    assert.ok(overview.labelFont>=11 && overview.titleFont>=11);
+    assert.equal(await cdp.eval("setInvestigationZoom(0.45);state.flowPresentation===window.semanticPresentation"),true,"zoom inside one tier must not rebuild projection");
+    await cdp.eval("setInvestigationZoom(0.75)");
+    const compact=await cdp.eval(`(()=>({
+      detail:document.querySelector("#investigation-canvas").dataset.flowDetail,
+      cards:[...document.querySelectorAll(".investigation-node")].filter(e=>!e.inert).length,
+      compact:[...document.querySelectorAll(".flow-compact-card .investigation-item-list")].every(e=>getComputedStyle(e).display==="none"),
+      edges:document.querySelectorAll(".flow-aggregate-edge").length
+    }))()`);
+    assert.deepEqual(compact,{detail:"cards",cards:3,compact:true,edges:4});
+    await cdp.eval("setInvestigationZoom(0.4);clearInvestigationSelection();state.investigationPan={x:100,y:160};applyInvestigationViewport()");
+    const hit=await cdp.eval(`(()=>{const label=document.querySelector(".flow-aggregate-label");const r=label.getBoundingClientRect();for(let y=r.top+1;y<r.bottom;y+=2)for(let x=r.left+1;x<r.right;x+=2)if(document.elementFromPoint(x,y)===label)return {x,y};return null})()`);
+    assert.ok(hit,"bundle label must be pointer-accessible");
+    await cdp.call("Input.dispatchMouseEvent",{type:"mousePressed",x:hit.x,y:hit.y,button:"left",clickCount:1});
+    await cdp.call("Input.dispatchMouseEvent",{type:"mouseReleased",x:hit.x,y:hit.y,button:"left",clickCount:1});
+    assert.equal(await cdp.eval("document.querySelectorAll('.flow-bundle-pair').length"),2);
+    await cdp.eval(`document.querySelector('[data-flow-bundle-card="investigation_node:${a.id}"]').click()`);
+    assert.equal(await cdp.eval("state.selectedInvestigationNodeId"),a.id);
+    assert.equal(await cdp.eval("document.querySelector('#investigation-canvas').dataset.flowDetail"),"full");
+    assert.equal(await cdp.eval("document.querySelectorAll('path.investigation-flow-line').length"),5);
+    await cdp.eval("setInvestigationZoom(0.55);document.getElementById('flow-zoom-detail').value='65,125';document.getElementById('flow-zoom-detail').dispatchEvent(new Event('change'))");
+    assert.equal(await cdp.eval("state.flowPresentation.detail"),"overview");
+    assert.deepEqual((await measureFlowView(cp.id,{viewportWidth:1440})).cards,fullBefore.cards);
+    assert.deepEqual(service.getInvestigationGraph(cp.id).positions,beforeCollapse.positions);
+    const other=service.createFlowWorkGroup({projectId:cp.id,title:"Other root",goal:"Receive the data",x:960,y:90,width:400,height:500},actor);
+    service.setFlowWorkGroupMembership({groupId:other.id,entityType:"investigation_node",entityId:c.id},actor);
+    await cdp.eval("loadBoard()");
+    await cdp.wait("document.querySelectorAll('.flow-overview-group:not(.flow-hidden-by-collapse)').length===2","root summaries");
+    const groupEdges=await cdp.eval(`[...document.querySelectorAll(".flow-aggregate-edge")].map(e=>({from:e.dataset.flowFrom,to:e.dataset.flowTo,kinds:e.dataset.kinds,count:Number(e.dataset.count),width:Number(e.style.strokeWidth)}))`);
+    assert.deepEqual(groupEdges.map(e=>[e.from,e.to,e.kinds,e.count]),[[`flow_work_group:${root.id}`,`flow_work_group:${other.id}`,"call 2 · write 1",3],[`flow_work_group:${other.id}`,`flow_work_group:${root.id}`,"call 1",1]]);
+    assert.ok(groupEdges[0].width>groupEdges[1].width);
+    console.log("FLOW_SEMANTIC_ZOOM="+JSON.stringify({overview,compact,groupEdges,thresholdChange:true,realPointerClick:true,cardNavigation:true,canonicalUnchanged:true}));
+    service.updateFlowWorkGroup(root.id,{collapsed:true},actor);
+    service.updateFlowWorkGroup(child.id,{collapsed:true},actor);
+    const drillGraphBefore=service.getInvestigationGraph(cp.id);
+    const drillGeometryBefore=await measureFlowView(cp.id,{viewportWidth:1440});
+    await cdp.eval("loadBoard()");
+    await cdp.wait("state.flowPresentation?.detail==='overview'","drill overview ready");
+    await cdp.eval("clearInvestigationSelection();setInvestigationZoom(0.4);state.investigationPan={x:110,y:150};applyInvestigationViewport();persistInvestigationViewport()");
+    const view=()=>cdp.eval("({zoom:state.investigationZoom,pan:{...state.investigationPan}})");
+    const baseView=await view();
+    const groupHit=await cdp.eval(`(()=>{const head=document.querySelector('[data-flow-work-group-id="${root.id}"] .investigation-group-head');const r=head.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,hit:head.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))}})()`);
+    assert.ok(groupHit.hit,"overview group must be pointer accessible");
+    for(const count of [1,2]){
+      await cdp.call("Input.dispatchMouseEvent",{type:"mousePressed",x:groupHit.x,y:groupHit.y,button:"left",clickCount:count});
+      await cdp.call("Input.dispatchMouseEvent",{type:"mouseReleased",x:groupHit.x,y:groupHit.y,button:"left",clickCount:count});
+    }
+    assert.deepEqual(await cdp.eval("state.flowDrillStack.map(e=>e.groupId)"),[root.id]);
+    assert.equal(await cdp.eval("state.flowPresentation.detail"),"full");
+    const parentView=await view();
+    assert.ok(parentView.zoom>baseView.zoom,"group fit must increase zoom for this fixture");
+    assert.equal(await cdp.eval(`document.querySelector('[data-flow-work-group-id="${root.id}"]').classList.contains('collapsed')`),false);
+    assert.equal(await cdp.eval(`document.querySelector('[data-flow-work-group-id="${child.id}"]').classList.contains('collapsed')`),true);
+    await cdp.eval("document.querySelector('.flow-drill-isolate').click()");
+    const boundary=await cdp.eval(`[...document.querySelectorAll('.flow-boundary-link')].map(e=>({direction:e.dataset.direction,count:Number(e.dataset.count),text:e.textContent}))`);
+    assert.deepEqual(boundary.map(e=>[e.direction,e.count]),[["outgoing",3],["incoming",1]]);
+    assert.ok(boundary.every(e=>e.text.includes("Other root")));
+    assert.equal(await cdp.eval(`document.querySelector('[data-entity-id="${c.id}"]').inert`),true);
+    assert.equal(await cdp.eval(`document.querySelector('[data-flow-work-group-id="${other.id}"]').inert`),true);
+    await cdp.eval("document.querySelector('.flow-boundary-link').click()");
+    assert.equal(await cdp.eval("document.querySelectorAll('.flow-bundle-pair').length"),2);
+    await cdp.eval(`document.querySelector('[data-flow-work-group-id="${child.id}"] .investigation-group-head').click()`);
+    await cdp.eval("[...document.querySelectorAll('#investigation-inspector-body button')].find(e=>e.textContent==='Enter group').click()");
+    assert.deepEqual(await cdp.eval("state.flowDrillStack.map(e=>e.groupId)"),[root.id,child.id]);
+    assert.equal(await cdp.eval(`document.querySelector('[data-entity-id="${a.id}"]').inert`),false);
+    assert.equal(await cdp.eval(`document.querySelector('[data-entity-id="${b.id}"]').inert`),true);
+    const crumbs=await cdp.eval("[...document.querySelectorAll('.flow-drill-crumb')].map(e=>e.textContent)");
+    assert.deepEqual(crumbs,["All Flow","Outer","Inner"]);
+    await cdp.call("Input.dispatchKeyEvent",{type:"keyDown",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+    await cdp.call("Input.dispatchKeyEvent",{type:"keyUp",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+    assert.deepEqual(await cdp.eval("state.flowDrillStack.map(e=>e.groupId)"),[root.id]);
+    assert.deepEqual(await view(),parentView);
+    assert.equal(await cdp.eval("state.flowIsolated"),true);
+    await cdp.eval("document.querySelector('[data-flow-drill-depth=\"0\"]').click()");
+    assert.deepEqual(await view(),baseView);
+    assert.equal(await cdp.eval("state.flowDrillStack.length"),0);
+    assert.equal(await cdp.eval("state.flowPresentation.detail"),"overview");
+    assert.deepEqual(await measureFlowView(cp.id,{viewportWidth:1440}),drillGeometryBefore);
+    assert.deepEqual(service.getInvestigationGraph(cp.id),drillGraphBefore);
+    console.log("FLOW_DRILL_DOWN="+JSON.stringify({baseView,parentView,boundary,crumbs,escapeRestored:true,rootRestored:true,canonicalUnchanged:true,collapsedPreserved:true}));
+    await cdp.eval(`enterFlowGroup(${JSON.stringify(root.id)});document.querySelector('.flow-drill-isolate').click();state.flowTraceDepth=1;selectInvestigationNode(${JSON.stringify(b.id)})`);
+    const projectedTrace=await cdp.eval(`(()=>{
+      const shell=document.querySelector('[data-flow-work-group-id="${child.id}"]');
+      return {relatedCollapsed:shell.classList.contains('flow-trace-related')&&!shell.inert,
+        boundary:[...document.querySelectorAll('.flow-boundary-link')].map(e=>({direction:e.dataset.direction,count:Number(e.dataset.count),dim:e.classList.contains('flow-trace-dim'),opacity:Number(getComputedStyle(e).opacity)}))};
+    })()`);
+    assert.equal(projectedTrace.relatedCollapsed,true);
+    assert.deepEqual(projectedTrace.boundary.map(e=>[e.direction,e.count,e.dim]),[["outgoing",3,false],["incoming",1,true]]);
+    assert.ok(projectedTrace.boundary[1].opacity<projectedTrace.boundary[0].opacity);
+    await cdp.eval("leaveFlowGroup(0)");
+    assert.equal(await cdp.eval("document.querySelectorAll('.flow-trace-dim,.flow-trace-related').length"),0);
+    assert.deepEqual(service.getInvestigationGraph(cp.id),drillGraphBefore);
+    console.log("FLOW_PROJECTED_TRACE="+JSON.stringify(projectedTrace));
+    // Directional traversal must not turn around at an upstream neighbor.
+    const traceProject=service.createProject({name:"Directed trace cycle fixture"},actor);
+    const traceNodes={};
+    for(const [index,title] of ["A","B","C","U","D","E"].entries()){
+      const n=service.createInvestigationNode({projectId:traceProject.id,title},actor);
+      service.setBoardPosition(traceProject.id,{entityType:"investigation_node",entityId:n.id,x:60+(index%3)*420,y:100+Math.floor(index/3)*340},actor);
+      traceNodes[title]=n;
+    }
+    for(const [from,to] of [["U","A"],["A","B"],["B","C"],["C","A"],["U","D"],["E","U"],["B","A"]]){
+      const item=service.createInvestigationItem({nodeId:traceNodes[from].id,title:from+" to "+to},actor);
+      service.createInvestigationItemLink({fromItemId:item.id,toNodeId:traceNodes[to].id,kind:"call"},actor);
+    }
+    const traceBefore=service.getInvestigationGraph(traceProject.id);
+    const traceGeometry=await measureFlowView(traceProject.id,{viewportWidth:1440});
+    await cdp.eval(`state.projectId=${JSON.stringify(traceProject.id)};loadBoard()`);
+    await cdp.wait("state.flowPresentation?.raw.length===7","trace fixture ready");
+    await cdp.eval("state.flowZoomPreset='50,100';setInvestigationZoom(1);state.flowTraceDepth=1");
+    await cdp.eval(`document.querySelector('[data-entity-id="${traceNodes.A.id}"]').click()`);
+    const traceView=()=>cdp.eval(`(()=>{
+      const lists={};
+      for(const list of document.querySelectorAll('.flow-trace-list'))lists[list.dataset.flowTraceDirection]=[...list.querySelectorAll('[data-flow-trace-target]')].map(b=>[flowEntityTitle(b.dataset.flowTraceTarget),Number(b.dataset.hops)]);
+      return {lists,dimCards:[...document.querySelectorAll('.investigation-node.flow-trace-dim')].map(c=>flowEntityTitle(boardNodeKey(c.dataset.entityType,c.dataset.entityId))).sort(),
+      dimEdges:[...document.querySelectorAll('path.flow-trace-dim')].map(e=>flowEntityTitle(e.dataset.flowFrom)+'>'+flowEntityTitle(e.dataset.flowTo)).sort(),
+      both:[...document.querySelectorAll('path.flow-trace-incoming.flow-trace-outgoing')].map(e=>flowEntityTitle(e.dataset.flowFrom)+'>'+flowEntityTitle(e.dataset.flowTo)).sort()};
+    })()`);
+    const one=await traceView();
+    assert.deepEqual(one.lists,{incoming:[["U",1],["C",1],["B",1]],outgoing:[["B",1]]});
+    assert.deepEqual(one.dimCards,["D","E"]);
+    assert.deepEqual(one.dimEdges,["B>C","E>U","U>D"]);
+    await cdp.eval("const depth=document.querySelector('.flow-trace-depth select');depth.value='2';depth.dispatchEvent(new Event('change'))");
+    const two=await traceView();
+    assert.deepEqual(two.lists,{incoming:[["U",1],["C",1],["B",1],["E",2]],outgoing:[["B",1],["C",2]]});
+    assert.deepEqual(two.dimCards,["D"]);
+    assert.deepEqual(two.dimEdges,["U>D"]);
+    assert.ok(two.both.includes("A>B"));
+    assert.ok(two.both.includes("B>A"));
+    await cdp.eval("document.querySelector('.flow-trace-list[data-flow-trace-direction=outgoing] [data-hops=\"2\"]').click()");
+    assert.equal(await cdp.eval("state.selectedInvestigationNodeId"),traceNodes.C.id);
+    await cdp.eval("const off=document.querySelector('.flow-trace-depth select');off.value='0';off.dispatchEvent(new Event('change'))");
+    assert.equal(await cdp.eval("document.querySelectorAll('.flow-trace-dim').length"),0);
+    await cdp.eval("clearInvestigationSelection()");
+    assert.equal(await cdp.eval("document.querySelectorAll('.flow-trace-related,.flow-trace-incoming,.flow-trace-outgoing').length"),0);
+    assert.deepEqual(service.getInvestigationGraph(traceProject.id),traceBefore);
+    assert.deepEqual(await measureFlowView(traceProject.id,{viewportWidth:1440}),traceGeometry);
+    console.log("FLOW_DIRECTED_TRACE="+JSON.stringify({one,two,cardNavigation:true,offRestored:true,canonicalUnchanged:true}));
+    // Temporary folding, root-only fit, progress and minimap navigation.
+    service.createTask({projectId:cp.id,title:"Planned fixture",status:"planned"},actor);
+    const activeTask=service.createTask({projectId:cp.id,title:"Active fixture",status:"in_progress"},actor);
+    const plannedTask=service.getInvestigationGraph(cp.id).tasks.find(t=>t.title==="Planned fixture");
+    service.setFlowWorkGroupMembership({groupId:root.id,entityType:"task",entityId:plannedTask.id},actor);
+    service.setFlowWorkGroupMembership({groupId:child.id,entityType:"task",entityId:activeTask.id},actor);
+    const distant=service.createInvestigationNode({projectId:cp.id,title:"Distant ungrouped card"},actor);
+    service.setBoardPosition(cp.id,{entityType:"investigation_node",entityId:distant.id,x:3300,y:300},actor);
+    const navigationBefore=service.getInvestigationGraph(cp.id);
+    const navigationGeometry=await measureFlowView(cp.id,{viewportWidth:1440});
+    await cdp.eval(`state.projectId=${JSON.stringify(cp.id)};loadBoard()`);
+    await cdp.wait("state.flowPresentation?.representatives.size===4","navigation fixture ready");
+    await cdp.eval("clearInvestigationSelection();state.flowDetailOverride=null;state.flowZoomPreset='50,100';setInvestigationZoom(1)");
+    const fold=async value=>cdp.eval(`(()=>{const s=document.getElementById('flow-fold-depth');s.value=${JSON.stringify(value)};s.dispatchEvent(new Event('change'));return {folded:state.flowPresentation.folded.size,visible:[...document.querySelectorAll('.investigation-node')].filter(c=>!c.inert).length};})()`);
+    assert.deepEqual(await fold("expanded"),{folded:0,visible:4});
+    assert.deepEqual(await fold("2"),{folded:1,visible:3});
+    assert.deepEqual(await fold("1"),{folded:3,visible:1});
+    const progress=await cdp.eval(`[...document.querySelector('[data-flow-work-group-id="${root.id}"] .flow-group-progress-bar').children].map(e=>Number(e.dataset.count))`);
+    assert.deepEqual(progress,[1,1,1]);
+    assert.deepEqual(await fold("saved"),{folded:2,visible:2});
+    await fold("expanded");
+    await cdp.eval("document.getElementById('investigation-edit-mode').click()");
+    assert.equal(await cdp.eval("state.flowPresentation.folded.size"),2);
+    await cdp.eval("document.getElementById('investigation-edit-mode').click()");
+    assert.equal(await cdp.eval("state.flowPresentation.folded.size"),0);
+    await cdp.eval("document.getElementById('investigation-fit').click()");
+    const allView=await view();
+    await cdp.eval("document.getElementById('flow-fit-roots').click()");
+    const rootsView=await view();
+    assert.ok(rootsView.zoom>allView.zoom,"root fit excludes distant ungrouped card");
+    const mapInfo=await cdp.eval(`(()=>{const m=document.getElementById('flow-minimap');const rect=m.getBoundingClientRect();window.minimapViewport=state.flowMiniMap.viewport;window.minimapFirst=m.firstElementChild;return {x:rect.left,y:rect.top,w:rect.width,h:rect.height,visible:!m.classList.contains('hidden'),groups:m.querySelectorAll('.flow-minimap-group').length};})()`);
+    assert.ok(mapInfo.visible&&mapInfo.groups>=2);
+    const clickX=mapInfo.x+mapInfo.w*.35,clickY=mapInfo.y+mapInfo.h*.45;
+    await cdp.call("Input.dispatchMouseEvent",{type:"mousePressed",x:clickX,y:clickY,button:"left",clickCount:1});
+    await cdp.call("Input.dispatchMouseEvent",{type:"mouseReleased",x:clickX,y:clickY,button:"left",clickCount:1});
+    const clickedView=await view();
+    assert.notDeepEqual(clickedView.pan,rootsView.pan);
+    assert.equal(clickedView.zoom,rootsView.zoom);
+    await cdp.call("Input.dispatchMouseEvent",{type:"mousePressed",x:clickX,y:clickY,button:"left",clickCount:1});
+    await cdp.call("Input.dispatchMouseEvent",{type:"mouseMoved",x:mapInfo.x+mapInfo.w*.75,y:clickY,button:"left",buttons:1});
+    await cdp.call("Input.dispatchMouseEvent",{type:"mouseReleased",x:mapInfo.x+mapInfo.w*.75,y:clickY,button:"left",clickCount:1});
+    const draggedView=await view();
+    assert.ok(draggedView.pan.x<clickedView.pan.x);
+    assert.equal(await cdp.eval("state.flowMiniMap.viewport===window.minimapViewport&&document.getElementById('flow-minimap').firstElementChild===window.minimapFirst"),true);
+    assert.deepEqual(service.getInvestigationGraph(cp.id),navigationBefore);
+    assert.deepEqual(await measureFlowView(cp.id,{viewportWidth:1440}),navigationGeometry);
+    console.log("FLOW_NAVIGATION_TOOLS="+JSON.stringify({progress,allZoom:allView.zoom,rootsZoom:rootsView.zoom,clickPan:clickedView.pan,dragPan:draggedView.pan,stableMiniMap:true,canonicalUnchanged:true}));
+    const parity=[];
+    const ids=values=>values.map(e=>e.entityId).sort();
+    const edgeSignature=values=>values.map(e=>JSON.stringify([e.from,e.to,e.count,Object.entries(e.kinds).sort(),e.aggregate])).sort();
+    for (const folded of [true,false]) {
+      service.updateFlowWorkGroup(root.id,{collapsed:folded},actor);
+      service.updateFlowWorkGroup(child.id,{collapsed:folded},actor);
+      const graph=service.getInvestigationGraph(cp.id);
+      const expectedGeometry=await measureFlowView(cp.id,{viewportWidth:1440});
+      for(const detail of ["overview","cards","full"]){
+        const captured=await call("questboard_capture_flow_view",{projectId:cp.id,viewportWidth:1440,viewportHeight:900,detail});
+        const svg=await call("questboard_generate_flow_image",{projectId:cp.id,format:"svg",width:1440,height:900,detail});
+        assert.equal(captured.detail,detail);
+        assert.equal(svg.detail,detail);
+        assert.deepEqual(ids(captured.cards),ids(svg.cards));
+        assert.deepEqual(ids(captured.groups),ids(svg.groups));
+        assert.deepEqual(edgeSignature(captured.connections),edgeSignature(svg.connections));
+        assert.equal(captured.cards.length,detail==="overview"?1:folded?2:4);
+        assert.equal(captured.groups.length,detail==="overview"||folded?2:3);
+        assert.equal(captured.connections.reduce((n,e)=>n+e.count,0),detail==="overview"||folded?4:5);
+        if(detail!=="full") assert.ok(svg.cards.every(c=>c.itemLineCounts.length===0));
+        parity.push({folded,detail,cards:captured.cards.length,groups:captured.groups.length,edges:captured.connections.length});
+      }
+      assert.deepEqual(await measureFlowView(cp.id,{viewportWidth:1440}),expectedGeometry);
+      assert.deepEqual(service.getInvestigationGraph(cp.id),graph);
+    }
+    const generatedPng=await call("questboard_generate_flow_image",{projectId:cp.id,format:"png",width:1440,height:900,detail:"overview"});
+    assert.equal(generatedPng.detail,"overview");
+    assert.equal(generatedPng.cards.length,1);
+    assert.equal(generatedPng.connections.length,2);
+    console.log("FLOW_MCP_DETAIL_PARITY="+JSON.stringify({parity,png:true,canonicalUnchanged:true}));
+    // Review regressions: a distant visible node and a distant hidden member
+    // must not be clipped or inflate the saved-fold image dimensions.
+    const large=service.createProject({name:"Large Flow review fixture"},actor);
+    const left=service.createFlowWorkGroup({projectId:large.id,title:"Left root",x:40,y:90,width:800,height:500},actor);
+    const inner=service.createFlowWorkGroup({projectId:large.id,parentGroupId:left.id,title:"Inner",x:60,y:160,width:400,height:350},actor);
+    const right=service.createFlowWorkGroup({projectId:large.id,title:"Right root",x:10000,y:90,width:800,height:500},actor);
+    const hidden=service.createInvestigationNode({projectId:large.id,title:"Hidden target"},actor);
+    const outside=service.createInvestigationNode({projectId:large.id,title:"Distant visible"},actor);
+    service.setFlowWorkGroupMembership({groupId:inner.id,entityType:"investigation_node",entityId:hidden.id},actor);
+    service.setFlowWorkGroupMembership({groupId:right.id,entityType:"investigation_node",entityId:outside.id},actor);
+    service.setBoardPosition(large.id,{entityType:"investigation_node",entityId:hidden.id,x:120,y:240},actor);
+    service.setBoardPosition(large.id,{entityType:"investigation_node",entityId:outside.id,x:10100,y:240},actor);
+    const sourceItem=service.createInvestigationItem({nodeId:outside.id,title:"Link to hidden"},actor);
+    service.createInvestigationItemLink({fromItemId:sourceItem.id,toNodeId:hidden.id,kind:"call"},actor);
+    service.updateFlowWorkGroup(left.id,{collapsed:true},actor);
+    service.updateFlowWorkGroup(inner.id,{collapsed:true},actor);
+    const largeBefore=service.getInvestigationGraph(large.id);
+    const largeGeometry=await measureFlowView(large.id,{viewportWidth:1440});
+    await cdp.eval(`state.projectId=${JSON.stringify(large.id)};loadBoard()`);
+    await cdp.wait("state.flowPresentation?.representatives.size===2","large review fixture");
+    await cdp.eval("clearInvestigationSelection();state.flowZoomPreset='50,100';setInvestigationZoom(1);document.getElementById('investigation-fit').click()");
+    const checkFit=()=>cdp.eval(`(()=>{const board=document.getElementById('investigation-board').getBoundingClientRect();const groups=[...document.querySelectorAll('.flow-work-group')].filter(e=>!e.inert);return {zoom:state.investigationZoom,inside:groups.every(e=>{const r=e.getBoundingClientRect();return r.left>=board.left-1&&r.right<=board.right+1&&r.top>=board.top-1&&r.bottom<=board.bottom+1}),persisted:loadInvestigationZoom()};})()`);
+    const largeFit=await checkFit();
+    assert.ok(largeFit.zoom<.15&&largeFit.inside);
+    assert.equal(largeFit.persisted,largeFit.zoom);
+    await cdp.eval("document.getElementById('flow-fit-roots').click()");
+    const rootFit=await checkFit();
+    assert.ok(rootFit.zoom<.15&&rootFit.inside);
+    await cdp.eval("document.querySelector('.flow-aggregate-edge').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))");
+    await cdp.eval(`document.querySelector('[data-flow-bundle-card="investigation_node:${hidden.id}"]').click()`);
+    const jump=await cdp.eval(`({selected:state.selectedInvestigationNodeId,visible:!document.querySelector('[data-entity-id="${hidden.id}"]').inert,stack:state.flowDrillStack.map(e=>e.groupId),zoom:state.investigationZoom})`);
+    assert.equal(jump.selected,hidden.id);
+    assert.ok(jump.visible&&jump.zoom>=1);
+    assert.deepEqual(jump.stack,[left.id,inner.id]);
+    await cdp.eval("leaveFlowGroup(0)");
+    assert.deepEqual(service.getInvestigationGraph(large.id),largeBefore);
+    assert.deepEqual(await measureFlowView(large.id,{viewportWidth:1440}),largeGeometry);
+    const largeSvg=await call("questboard_generate_flow_image",{projectId:large.id,format:"svg",detail:"full",width:640,height:480});
+    const largePng=await call("questboard_generate_flow_image",{projectId:large.id,format:"png",detail:"full",width:640,height:480});
+    assert.equal(largeSvg.cards.length,1);
+    assert.deepEqual(largeSvg.cards,largePng.cards);
+    assert.deepEqual(edgeSignature(largeSvg.connections),edgeSignature(largePng.connections));
+    console.log("FLOW_REVIEW_REGRESSIONS="+JSON.stringify({largeFit,rootFit,jumpVisible:jump.visible,jumpDepth:jump.stack.length,canonicalUnchanged:true,png:true}));
   } finally {
     if(measuredPort===undefined)delete process.env.QUESTBOARD_PORT;
     else process.env.QUESTBOARD_PORT=measuredPort;

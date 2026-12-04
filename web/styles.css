@@ -233,6 +233,65 @@ main { min-width: 0; }
 .investigation-group.code-focus-selected { border-color: rgba(116,134,255,.95); box-shadow: 0 0 0 3px rgba(116,134,255,.14); }
 .investigation-item.code-focus-related, .flow-work-group-task.code-focus-related { border-color: rgba(116,134,255,.68); background: rgba(116,134,255,.09); }
 .flow-work-group.collapsed { background: rgba(116,134,255,.02); }
+/* Preserve intrinsic rectangles for full geometry reads and expansion. */
+.flow-hidden-by-collapse, .flow-hidden-by-collapse * { visibility: hidden !important; pointer-events: none !important; }
+.investigation-flow-line.flow-aggregate-edge { stroke-width: 2.6px; }
+.flow-aggregate-label { fill: #c7d2fe; font-size: 12px; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: #0c0f13; stroke-width: 3px; }
+.flow-aggregate-edge { pointer-events: stroke; cursor: pointer; }
+.flow-aggregate-edge:hover, .flow-aggregate-edge:focus-visible { stroke: #c7d2fe; outline: none; }
+.flow-aggregate-label { pointer-events: all; cursor: pointer; }
+.investigation-canvas[data-flow-detail="cards"] .flow-aggregate-label { font-size: 28px; }
+.investigation-canvas[data-flow-detail="overview"] .flow-aggregate-label { font-size: 32px; }
+.investigation-node.flow-compact-card { min-height: 0; height: auto; padding: 12px; display: block; }
+.flow-compact-card > :not(.investigation-node-head):not(.investigation-node-title),
+.flow-compact-card .investigation-node-head > :not(.investigation-graph-identity),
+.flow-compact-card .investigation-graph-identity > :not(.investigation-node-title) { display: none; }
+.flow-compact-card .investigation-node-title { display: block; font-size: 28px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.investigation-canvas[data-flow-detail="overview"] .flow-compact-card .investigation-node-title { font-size: 32px; }
+.flow-work-group.flow-overview-group { height: 192px !important; background: #1a2230; }
+.flow-overview-group .investigation-group-head { inset: 8px; max-width: none; min-width: 0; padding: 10px 12px; box-shadow: none; }
+.flow-overview-group .investigation-group-summary { display: grid; gap: 2px; overflow: hidden; }
+.flow-overview-group .investigation-group-title { font-size: 32px; max-width: none; line-height: 1.15; }
+.flow-overview-group .investigation-group-progress, .flow-overview-group .investigation-group-goal { font-size: 32px; line-height: 1.15; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-overview-group .investigation-group-kicker, .flow-overview-group .flow-work-group-actions,
+.flow-overview-group .flow-work-group-resize, .flow-overview-group .flow-work-group-task-rail, .flow-overview-group .flow-code-lens { display: none; }
+.flow-bundle-list { display: grid; gap: 10px; }
+.flow-bundle-pair { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; border: 1px solid #374960; border-radius: 7px; }
+.flow-bundle-pair .investigation-target-jump { width: auto; max-width: 100%; }
+.flow-bundle-kinds { color: #abb6c9; overflow-wrap: anywhere; }
+.flow-drill-navigation, .flow-boundary-connections { position: absolute; z-index: 11; left: 12px; right: 12px; display: flex; gap: 6px; align-items: center; overflow-x: auto; padding: 5px 7px; border: 1px solid #374960; border-radius: 7px; background: #121820f5; color: #abb6c9; }
+.flow-drill-navigation { top: 52px; }
+.flow-boundary-connections { bottom: 12px; }
+.flow-drill-navigation button, .flow-boundary-link { flex: 0 0 auto; border: 1px solid #374960; border-radius: 5px; padding: 6px 9px; background: #1a2230; color: #dce5ff; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.flow-drill-navigation button:disabled { border-color: transparent; color: #e0e7ff; background: transparent; cursor: default; }
+.flow-drill-isolate { margin-left: auto; }
+.flow-drill-navigation.hidden, .flow-boundary-connections.hidden { display: none; }
+.investigation-node.flow-trace-dim, .flow-work-group.flow-trace-dim,
+.investigation-edges .flow-trace-dim, .flow-boundary-link.flow-trace-dim { opacity: .23; }
+.investigation-node.flow-trace-related { border-color: #929fff; }
+.flow-work-group.flow-trace-related > .investigation-group-head { border-color: #929fff; }
+.investigation-edges .flow-trace-incoming { stroke: #55c9b4; opacity: 1; }
+.investigation-edges .flow-trace-outgoing { stroke: #9faaff; opacity: 1; }
+.investigation-edges .flow-trace-incoming.flow-trace-outgoing { stroke: #f3c676; }
+.investigation-edges .flow-aggregate-label.flow-trace-incoming { fill: #55c9b4; stroke: #0c0f13; }
+.investigation-edges .flow-aggregate-label.flow-trace-outgoing { fill: #9faaff; stroke: #0c0f13; }
+.investigation-edges .flow-aggregate-label.flow-trace-incoming.flow-trace-outgoing { fill: #f3c676; }
+.flow-boundary-link.flow-trace-incoming { border-color: #55c9b4; }
+.flow-boundary-link.flow-trace-outgoing { border-color: #9faaff; }
+.flow-trace-depth { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.flow-trace-depth select { width: auto; }
+.flow-trace-list { display: grid; gap: 4px; }
+.flow-group-progress-bar { display: flex; width: 100%; min-width: 72px; height: 5px; flex-shrink: 0; overflow: hidden; border-radius: 3px; background: #374151; }
+.flow-overview-group .flow-group-progress-bar { height: 10px; }
+.flow-progress-planned { background: #64748b; }
+.flow-progress-active { background: #d6a44c; }
+.flow-progress-done { background: #45b881; }
+.flow-minimap { position: absolute; left: 12px; bottom: 12px; z-index: 10; width: 180px; max-width: 35%; height: auto; aspect-ratio: 180 / 112; border: 1px solid #46546b; border-radius: 7px; background: #121820f5; overflow: hidden; cursor: crosshair; touch-action: none; }
+.flow-boundary-connections:not(.hidden) + .flow-minimap { bottom: 58px; }
+.flow-minimap.hidden { display: none; }
+.flow-minimap-group { fill: #818cf81c; stroke: #8796d6; stroke-width: 1; }
+.flow-minimap-card { fill: #9ba8bf; fill-opacity: .55; }
+.flow-minimap-viewport { fill: #6dd5c51a; stroke: #6dd5c5; stroke-width: 1.5; }
 .flow-group-membership-section { gap: 7px; }
 .flow-group-membership-select { width: 100%; min-width: 0; }
 @media (pointer: coarse) { .investigation-group-head { min-height: 44px; padding: 6px 9px; } }

@@ -54,7 +54,7 @@ test("Quest stays flat while Flow Work Groups are an explicit nested visual hier
   assert.match(css, /\.investigation-group \{/);
   assert.match(css, /\.investigation-group-head[^}]*touch-action: manipulation/);
   assert.match(css, /\.investigation-group-goal \{/);
-  assert.match(app, /summary\.append\(node\("span", "investigation-group-goal", "Goal"\)\)/);
+  assert.match(app, /const goal = node\("span", "investigation-group-goal", overview \? group\.goal : "Goal"\);[\s\S]*?summary\.append\(goal\)/);
   assert.doesNotMatch(app, /head\.append\(node\("span", "investigation-group-goal", group\.goal\)\)/);
   assert.match(app, /function placeFlowGroupHeaders\(\)/);
   assert.match(app, /function selectFlowWorkGroup\(groupId\)/);

@@ -109,7 +109,7 @@ test("Flow canvas bounds follow measured laid-out extents", () => {
 test("Flow edges route orthogonally around Node obstacles with directional arrowheads", () => {
   assert.match(app, /function routeInvestigationEdge\(sourceAnchor, targetAnchor, obstacles, allRects\)/);
   assert.match(app, /function orthogonalRouteClear\(points, obstacles\)/);
-  assert.match(app, /investigationEdgeRect\(card, 12\)/);
+  assert.match(app, /allRects\.filter\(rect => rect !== from && rect !== to\)[\s\S]*left: rect\.left - 12, right: rect\.right \+ 12, top: rect\.top - 12, bottom: rect\.bottom \+ 12/);
   assert.match(app, /path\.setAttribute\("d", investigationEdgePath\(points\)\)/);
   assert.match(app, /path\.setAttribute\("marker-end", "url\(#investigation-flow-arrow\)"\)/);
   assert.match(app, /investigationArrowDefs\(\)/);
