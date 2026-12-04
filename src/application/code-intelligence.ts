@@ -84,6 +84,9 @@ export interface CodeProviderCoverage {
   relationCount: number;
 }
 
+/** Invocation route, not proof of an indexer's internal exclusion policy. */
+export type PhpNativeSelectionMode = "explicit_project_files" | "external_indexer";
+
 export interface CodeLanguageCoverage {
   language: string;
   fileCount: number;
@@ -100,6 +103,7 @@ export interface CodeLanguageCoverage {
   semanticFileDiagnostics?: readonly {
     path: string;
     reason: "scip_php_document_missing" | "scip_php_outside_composer_scope" | "scip_php_template_excluded" | "scip_php_parse_failed";
+    nativeSelectionMode?: PhpNativeSelectionMode;
     line?: number;
     message?: string;
   }[];

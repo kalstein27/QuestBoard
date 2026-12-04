@@ -409,6 +409,46 @@ try {
     assert.equal(capture.cards.length,2);
     assert.equal(capture.groups.length,1);
     assert.equal(capture.cards.find(c=>c.entityId===rich.id).width,330);
+    // Position the two existing cards in the gap between the real rich
+    // card's bottom and its estimated bottom. Only the estimate intersects.
+    const viewportWidth=1100;
+    const actualHeight=capture.cards.find(c=>c.entityId===rich.id).height;
+    const estimate=flowLayoutScene(project.id,service.getInvestigationGraph(project.id),viewportWidth)
+      .elements.find(e=>e.entityId===rich.id).height;
+    assert.ok(estimate-actualHeight>=4,"fixture must have an actual overestimate");
+    const x=100,y=100,gap=Math.floor((estimate-actualHeight)/2);
+    service.setBoardPosition(project.id,{entityType:"investigation_node",entityId:rich.id,x,y},actor);
+    const placeCompact=offset=>service.setBoardPosition(project.id,{
+      entityType:"investigation_node",entityId:compact.id,x,y:y+actualHeight+offset
+    },actor);
+    placeCompact(gap);
+    const read=async(mode,id)=>{
+      const rpc=await handler.handle({jsonrpc:"2.0",id,method:"tools/call",params:{
+        name:"questboard_get_flow_visual_layout",arguments:{projectId:project.id,viewportWidth,geometryMode:mode}
+      }});
+      assert.equal(rpc.result.isError,undefined,JSON.stringify(rpc.result));
+      return rpc.result.structuredContent;
+    };
+    const before=service.getInvestigationGraph(project.id).positions;
+    const potential=await read("estimated",78);
+    const measuredClear=await read("browser_dom",79);
+    const cardPair=result=>result.overlaps.some(o=>o.kind==="card_card"
+      && [o.firstId,o.secondId].includes(rich.id)&&[o.firstId,o.secondId].includes(compact.id));
+    assert.ok(cardPair(potential),"estimated dimensions must reproduce the false positive");
+    assert.equal(cardPair(measuredClear),false,"real browser geometry must disprove the estimated collision");
+    assert.deepEqual(service.getInvestigationGraph(project.id).positions,before,"layout reads must not move cards");
+    placeCompact(-12);
+    const measuredHit=await read("browser_dom",80);
+    assert.ok(cardPair(measuredHit),"real browser must still report genuine collisions");
+    console.log("FLOW_OVERLAP_COUNTEREXAMPLE="+JSON.stringify({actualHeight,estimate,gap,
+      estimatedOverlap:cardPair(potential),actualOverlap:cardPair(measuredClear),actualCollision:cardPair(measuredHit)}));
+    assert.equal(potential.geometry.overlapVerification,"unverified");
+    assert.deepEqual(potential.overlapVerificationRequest,{tool:"questboard_get_flow_visual_layout",
+      arguments:{projectId:project.id,viewportWidth,geometryMode:"browser_dom"}});
+    assert.equal(measuredClear.geometry.overlapVerification,"browser_dom_verified");
+    assert.equal(measuredHit.geometry.overlapVerification,"browser_dom_verified");
+    assert.equal(measuredClear.overlapVerificationRequest,undefined);
+    assert.equal(measuredHit.overlapVerificationRequest,undefined);
   }finally{
     if(oldCapturePort===undefined)delete process.env.QUESTBOARD_PORT;
     else process.env.QUESTBOARD_PORT=oldCapturePort;

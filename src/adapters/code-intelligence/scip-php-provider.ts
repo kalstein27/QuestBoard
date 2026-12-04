@@ -7,6 +7,7 @@ import type {
   CodeIndexRequest,
   CodeIntelligenceCapabilities,
   CodeIntelligenceProvider,
+  PhpNativeSelectionMode,
 } from "../../application/code-intelligence.js";
 import { CodeMapSemanticIndexFailureError } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
@@ -177,6 +178,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     mkdirSync(dirname(indexPath), { recursive: true });
 
     let selectionDirectory: string | undefined;
+    let phpNativeSelectionMode: PhpNativeSelectionMode = "external_indexer";
     try {
       const invocation = scipPhpNativeInvocation(request.rootPath, executable);
       if (invocation.args.length) {
@@ -186,6 +188,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
           .map(entry => entry.path)
           .filter(path => !isCodeMapPathExcluded(path, request.excludedPaths))), { flag: "wx", mode: 0o600 });
         invocation.args.push(selectionPath);
+        phpNativeSelectionMode = "explicit_project_files";
       }
       await this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath });
       if (!existsSync(generatedIndexPath)) {
@@ -215,7 +218,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       if (this.#graphLoader) {
         return await this.#graphLoader.load({
           indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
-          eligiblePhpPaths, discoveredPhpPaths,
+          eligiblePhpPaths, discoveredPhpPaths, phpNativeSelectionMode,
         });
       }
       const index = normalizePhpScipDocumentPaths(
@@ -230,6 +233,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         indexArtifactSha256,
         phpEligibleFilePaths: eligiblePhpPaths,
         phpDiscoveredFilePaths: discoveredPhpPaths,
+        phpNativeSelectionMode,
         ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
       });
     } catch (error) {

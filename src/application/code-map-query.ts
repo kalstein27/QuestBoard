@@ -12,6 +12,7 @@ import {
   type CodeNodeKind,
   type CodeRelation,
   type CodeRelationKind,
+  type PhpNativeSelectionMode,
 } from "./code-intelligence.js";
 import { classifyCodeFileType, inferCodeLanguageFromPath } from "./code-map-hierarchy.js";
 
@@ -215,7 +216,7 @@ export type CodeMapQueryResult =
         analysisState: "included" | "excluded" | "failed";
         providerIds: readonly string[];
         reason: string;
-        diagnostic?: { line?: number; message?: string };
+        diagnostic?: { line?: number; message?: string; nativeSelectionMode?: PhpNativeSelectionMode };
       }[];
       matchedCount: number;
       offset: number;
@@ -959,7 +960,14 @@ export function queryCodeGraph(
         return { path, language, fileType: fileType.type, classificationReason: fileType.reason,
           analysisLevel, analysisState, providerIds,
           ...(parseFailed ? { diagnostic: { ...(detail?.line !== undefined ? { line: detail.line } : {}),
-            ...(detail?.message !== undefined ? { message: detail.message } : {}) } } : {}),
+            ...(detail?.message !== undefined ? { message: detail.message } : {}) } }
+            : diagnostic === "scip_php_document_missing" && analysisLevel !== "semantic" && detail?.nativeSelectionMode
+              ? { diagnostic: {
+                nativeSelectionMode: detail.nativeSelectionMode,
+                message: detail.nativeSelectionMode === "external_indexer"
+                  ? "Native SCIP document missing; QuestBoard invoked the external indexer without an explicit file list. Inspect the wrapper's effective file selection and Composer PSR-4/classmap rules. Namespace absence alone does not explain the omission."
+                  : "Native SCIP document missing after explicit project file selection. Inspect Composer exclusions and source eligibility. The exact exclusion reason was not recorded.",
+              } } : {}),
           reason: parseFailed ? "scip_php_parse_failed" : excludedByScope ? diagnostic ?? "provider_project_scope"
             : providerFailed ? "provider_failed_language_scope"
               : analysisLevel === "semantic" ? "native_scip_evidence"

@@ -14,6 +14,7 @@ import {
   type CodeSourceLocation,
   type CodeRelation,
   type CodeRelationKind,
+  type PhpNativeSelectionMode,
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
 import { isCodeMapPathExcluded, scopedCodeMapGraph } from "../../application/code-map-path-scope.js";
@@ -153,6 +154,7 @@ export interface NormalizeScipGraphInput {
   phpEligibleFilePaths?: readonly string[];
   /** All first-party PHP paths, including files outside Composer autoload scope. */
   phpDiscoveredFilePaths?: readonly string[];
+  phpNativeSelectionMode?: PhpNativeSelectionMode;
   /** Verified PHP AST extents; SCIP PHP currently emits no enclosingRange. */
   phpLexicalScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
   /** AST scopes for omitted scripts; only exact native-target file calls can be recovered. */
@@ -857,7 +859,9 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       if (nativeIndexedFirstPartyPhpPaths?.has(path)) continue;
       phpFileDiagnostics.push({ path, reason: effectiveEligiblePhpPaths.has(path)
         ? "scip_php_document_missing" : path.endsWith(".blade.php")
-          ? "scip_php_template_excluded" : "scip_php_outside_composer_scope" });
+          ? "scip_php_template_excluded" : "scip_php_outside_composer_scope",
+        ...(effectiveEligiblePhpPaths.has(path) && input.phpNativeSelectionMode
+          ? { nativeSelectionMode: input.phpNativeSelectionMode } : {}) });
     }
   }
   for (const failure of parseFailures.values()) {

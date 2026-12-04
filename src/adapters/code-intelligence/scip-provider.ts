@@ -10,6 +10,7 @@ import type {
   CodeIndexRequest,
   CodeIntelligenceCapabilities,
   CodeIntelligenceProvider,
+  PhpNativeSelectionMode,
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
@@ -108,6 +109,8 @@ export interface ScipGraphLoadInput {
   eligiblePhpPaths?: readonly string[];
   /** All first-party PHP-shaped files, including out-of-scope templates and scripts. */
   discoveredPhpPaths?: readonly string[];
+  /** How the native PHP executable was actually invoked. */
+  phpNativeSelectionMode?: PhpNativeSelectionMode;
 }
 
 export interface ScipGraphLoader {
@@ -269,6 +272,7 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     ...(input.request.excludedPaths ? { excludedPaths: input.request.excludedPaths } : {}),
     ...(input.eligiblePhpPaths ? { phpEligibleFilePaths: input.eligiblePhpPaths } : {}),
     ...(input.discoveredPhpPaths ? { phpDiscoveredFilePaths: input.discoveredPhpPaths } : {}),
+    ...(input.phpNativeSelectionMode ? { phpNativeSelectionMode: input.phpNativeSelectionMode } : {}),
     ...(phpLexicalScopes ? { phpLexicalScopes } : {}),
     ...(phpSyntaxOnlyScopes ? { phpSyntaxOnlyScopes } : {}),
     ...(failures.length ? { phpParseFailures: failures } : {}),

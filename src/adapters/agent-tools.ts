@@ -624,7 +624,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_get_flow_visual_layout",
-    description: "Read paginated Flow spatial geometry, connections, groups and collisions. Default geometryMode=estimated is fast and browser-free: card heights are estimates, and possible height-only group escapes are not asserted. Set geometryMode=browser_dom for precise live card/group dimensions and boundary checks without downloading a screenshot (requires local Chrome and daemon; slower). Page elements and connections until nextOffset is null.",
+    description: "Read paginated Flow spatial geometry, connections, groups and overlap candidates. Default geometryMode=estimated is fast and browser-free: overlapCount/overlaps are unverified candidates, not proof of actual overlap or its absence; possible height-only group escapes are not asserted. Follow overlapVerificationRequest with geometryMode=browser_dom before moving cards to fix a reported overlap. Browser DOM provides measured rectangles and boundary checks without a screenshot (requires Chrome or Edge on the daemon host; slower). If measurement fails, estimated results remain unverified. Page elements and connections until nextOffset is null.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -1732,8 +1732,16 @@ export function executeQuestBoardAgentTool(
             cardDimensions: measured ? "browser_dom" : "estimated",
             groupDimensions: measured ? "browser_dom" : "persisted",
             overlapAccuracy: measured ? "browser_dom" : "conservative_estimate",
+            overlapVerification: measured ? "browser_dom_verified" : "unverified",
             viewportWidthAssumption: viewportWidth },
           bounds: layout.bounds, overlapCount: layout.overlaps.length, overlaps: layout.overlaps.slice(0, 30),
+          ...(!measured && layout.overlaps.length > 0 ? {
+            overlapWarning: "Estimated overlap candidates may be false positives. Verify with browser_dom before changing positions; if measurement fails, the candidates remain unverified.",
+            overlapVerificationRequest: {
+              tool: "questboard_get_flow_visual_layout",
+              arguments: { projectId, viewportWidth, geometryMode: "browser_dom" },
+            },
+          } : {}),
           ...(layout.cleanupWarning ? { cleanupWarning: layout.cleanupWarning } : {}),
           ...elements, connectionPage: connections.page, connections: connections.connections,
         };
