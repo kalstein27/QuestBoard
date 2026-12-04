@@ -123,14 +123,16 @@
             </div>
             <div id="investigation-board" class="investigation-board hidden" aria-label="Flow board">
               <div id="investigation-controls" class="investigation-controls hidden" role="group" aria-label="Flow board controls">
-                <button id="investigation-edit-mode" class="investigation-fit-button" type="button" aria-pressed="false" title="Enable card moving and group resizing">Edit layout</button>
-                <span class="investigation-control-divider" aria-hidden="true"></span>
-                <button id="investigation-undo" class="investigation-control-button" type="button" aria-label="Undo node move" title="Undo node move (⌘/Ctrl+Z)">↶</button>
-                <button id="investigation-redo" class="investigation-control-button" type="button" aria-label="Redo node move" title="Redo node move (⌘/Ctrl+Shift+Z)">↷</button>
-                <span class="investigation-control-divider" aria-hidden="true"></span>
+                <div class="flow-zoom-controls" role="group" aria-label="Map zoom">
                 <button id="investigation-zoom-out" class="investigation-control-button" type="button" aria-label="Zoom out" title="Zoom out">−</button>
                 <button id="investigation-zoom-reset" class="investigation-zoom-label" type="button" aria-label="Reset zoom" title="Reset zoom">100%</button>
                 <button id="investigation-zoom-in" class="investigation-control-button" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+                </div>
+                <button id="investigation-fit" class="investigation-fit-button" type="button" title="Fit nodes to view">Fit</button>
+                <details id="flow-display-settings" class="flow-display-settings">
+                  <summary class="investigation-fit-button">View</summary>
+                  <div id="flow-display-options" class="flow-display-options">
+                <label for="flow-zoom-detail">Detail</label>
                 <select id="flow-zoom-detail" class="investigation-fit-button" aria-label="Flow detail mode">
                   <option value="map">Map auto detail</option>
                   <option value="50,100">Fixed 50/100% (legacy)</option>
@@ -138,14 +140,19 @@
                   <option value="65,125">Fixed 65/125% (legacy)</option>
                   <option value="full">Full detail</option>
                 </select>
-                <span class="investigation-control-divider" aria-hidden="true"></span>
-                <button id="investigation-fit" class="investigation-fit-button" type="button" title="Fit nodes to view">Fit</button>
-                <button id="flow-fit-roots" class="investigation-fit-button" type="button" title="Fit top-level groups only">Fit roots</button>
+                <label for="flow-fold-depth">Groups</label>
                 <select id="flow-fold-depth" class="investigation-fit-button" aria-label="Temporary group folding depth" title="Temporary folding; saved group state and semantic zoom remain independent">
                   <option value="saved">Saved folding</option>
                 </select>
-                <span class="investigation-control-divider" aria-hidden="true"></span>
+                <button id="flow-fit-roots" class="investigation-fit-button" type="button" title="Fit top-level groups only">Fit roots</button>
                 <button id="investigation-code-lens" class="investigation-fit-button" type="button" aria-pressed="false" title="Show CodeScopes related to Flow work">Show code</button>
+                  </div>
+                </details>
+                <button id="investigation-edit-mode" class="investigation-fit-button" type="button" aria-pressed="false" title="Enable card moving and group resizing">Edit layout</button>
+                <div id="flow-edit-history" class="flow-edit-history hidden" role="group" aria-label="Layout editing history">
+                  <button id="investigation-undo" class="investigation-control-button" type="button" aria-label="Undo node move" title="Undo node move (⌘/Ctrl+Z)">↶</button>
+                  <button id="investigation-redo" class="investigation-control-button" type="button" aria-label="Redo node move" title="Redo node move (⌘/Ctrl+Shift+Z)">↷</button>
+                </div>
               </div>
               <div class="flow-canvas-viewport">
               <div id="investigation-canvas" class="investigation-canvas">
@@ -164,7 +171,10 @@
                     <span class="investigation-inspector-kicker">Selected node</span>
                     <strong id="investigation-inspector-title"></strong>
                   </div>
-                  <button id="investigation-inspector-close" class="graph-icon-button" type="button" aria-label="Close inspector">×</button>
+                  <div class="investigation-inspector-controls">
+                    <button id="investigation-inspector-toggle" class="button compact secondary" type="button" aria-controls="investigation-inspector-body" aria-expanded="true">Collapse</button>
+                    <button id="investigation-inspector-close" class="button compact secondary" type="button" aria-label="Close inspector">Close</button>
+                  </div>
                 </div>
                 <div id="investigation-inspector-body" class="investigation-inspector-body"></div>
               </aside>
