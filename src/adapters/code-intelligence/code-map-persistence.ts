@@ -62,7 +62,8 @@ function stagedSnapshotPath(storageRoot: string, projectId: string, token: strin
 /** Child prepares the same durable envelope without replacing the last-good snapshot. */
 export function stageCodeMapSnapshot(storageRoot: string, projectId: string, token: string,
   snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1]): void {
-  writeSnapshot(stagedSnapshotPath(storageRoot, projectId, token), snapshot);
+  const path = stagedSnapshotPath(storageRoot, projectId, token);
+  writeSnapshot(path, snapshot, path + ".tmp");
 }
 
 /** Called synchronously by the parent only after the trusted root/scope fence. */
@@ -71,29 +72,88 @@ export function publishStagedCodeMapSnapshot(storageRoot: string, projectId: str
 }
 
 export function discardStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
-  rmSync(stagedSnapshotPath(storageRoot, projectId, token), { force: true });
+  const path = stagedSnapshotPath(storageRoot, projectId, token);
+  // The isolated parent retries discard on child close, including after a
+  // timeout. Both names belong exclusively to this publication token.
+  try {
+    rmSync(path, { force: true });
+  } finally {
+    rmSync(path + ".tmp", { force: true });
+  }
 }
 
-function writeSnapshot(path: string, snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1]): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temporaryPath = path + "." + process.pid + "." + randomUUID() + ".tmp";
-  const serialized = JSON.stringify(snapshot) + "\n";
-  const bytes = Buffer.byteLength(serialized);
+function streamSnapshot(snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1],
+  consume: (chunk: string) => void): void {
+    // Persist the same JSON envelope, but serialize the large graph arrays
+    // incrementally. Graph/envelope values are plain JSON data. Preserve
+    // property order, optional fields, UTF-8 bytes and the trailing newline.
+    let chunk = "";
+    const flush = () => {
+      if (chunk) consume(chunk);
+      chunk = "";
+    };
+    const append = (text: string) => {
+      chunk += text;
+      if (chunk.length >= 64 * 1024) flush();
+    };
+    const writeObject = (object: object, graph: boolean) => {
+      append("{");
+      let first = true;
+      for (const [key, value] of Object.entries(object)) {
+        const nestedGraph = !graph && key === "graph";
+        const array = graph && Array.isArray(value);
+        const encoded = nestedGraph || array ? undefined : JSON.stringify(value);
+        if (!nestedGraph && !array && encoded === undefined) continue;
+        if (!first) append(",");
+        first = false;
+        append(JSON.stringify(key) + ":");
+        if (nestedGraph) {
+          writeObject(value, true);
+        } else if (array) {
+          append("[");
+          for (let i = 0; i < value.length; i++) {
+            if (i) append(",");
+            append(JSON.stringify(value[i]) ?? "null");
+          }
+          append("]");
+        } else {
+          append(encoded!);
+        }
+      }
+      append("}");
+    };
+    writeObject(snapshot, false);
+    append("\n");
+    flush();
+}
+
+function writeSnapshot(path: string, snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1],
+  temporaryPath = path + "." + process.pid + "." + randomUUID() + ".tmp"): void {
   const limitBytes = maxSnapshotBytes();
-  if (bytes > limitBytes) {
-    throw snapshotSizeError(bytes, limitBytes);
-  }
+  // Preflight exact UTF-8 size without allocating the whole envelope or
+  // touching disk. An oversized snapshot must report its size even on a
+  // full filesystem. Serialization operates on the same synchronous data.
+  let bytes = 0;
+  streamSnapshot(snapshot, chunk => { bytes += Buffer.byteLength(chunk); });
+  if (bytes > limitBytes) throw snapshotSizeError(bytes, limitBytes);
+  mkdirSync(dirname(path), { recursive: true });
   let descriptor: number | undefined;
+  let ownsTemporary = false;
   try {
     descriptor = openSync(temporaryPath, "wx", 0o600);
-    writeFileSync(descriptor, serialized, "utf8");
+    ownsTemporary = true;
+    const fd = descriptor;
+    streamSnapshot(snapshot, chunk => { writeFileSync(fd, chunk, "utf8"); });
     fsyncSync(descriptor);
     closeSync(descriptor);
     descriptor = undefined;
     renameSync(temporaryPath, path);
   } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-    rmSync(temporaryPath, { force: true });
+    try {
+      if (descriptor !== undefined) closeSync(descriptor);
+    } finally {
+      if (ownsTemporary) rmSync(temporaryPath, { force: true });
+    }
   }
 }
 

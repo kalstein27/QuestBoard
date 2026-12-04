@@ -14,7 +14,42 @@ function canonical(value: unknown): string {
 }
 
 function sha256(value: unknown): string {
-  return createHash("sha256").update(canonical(value)).digest("hex");
+  const hash = createHash("sha256");
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return hash.update(canonical(value)).digest("hex");
+  }
+  // The graph's node/relation arrays dominate its canonical representation.
+  // Feed the exact existing serialization in bounded batches instead of
+  // materializing the entire graph as one string. Keep nested canonical
+  // ordering and the persisted digest contract unchanged.
+  let chunk = "";
+  const append = (text: string) => {
+    chunk += text;
+    if (chunk.length >= 64 * 1024) {
+      hash.update(chunk);
+      chunk = "";
+    }
+  };
+  append("{");
+  let first = true;
+  for (const [key, entry] of Object.entries(value)
+    .filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!first) append(",");
+    first = false;
+    append(JSON.stringify(key) + ":");
+    if (Array.isArray(entry)) {
+      append("[");
+      for (let i = 0; i < entry.length; i++) {
+        if (i) append(",");
+        append(canonical(entry[i]) ?? "");
+      }
+      append("]");
+    } else {
+      append(String(canonical(entry)));
+    }
+  }
+  append("}");
+  return hash.update(chunk).digest("hex");
 }
 
 export interface CodeMapSnapshotIdentity {
