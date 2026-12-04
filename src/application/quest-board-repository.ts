@@ -40,6 +40,7 @@ export interface TaskListFilter {
 }
 
 export interface QuestBoardRepository {
+  readMutationReplay<T>(request: MutationRequest): MutationExecution<T> | undefined;
   runIdempotentMutation<T>(request: MutationRequest | undefined, operation: () => T): MutationExecution<T>;
 
   createProject(project: Project): void;

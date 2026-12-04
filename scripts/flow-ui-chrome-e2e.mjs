@@ -473,6 +473,11 @@ try {
     ["mixed-boundary",Array(4).fill("W".repeat(20)+"한")],
     ["digits",Array(4).fill("8".repeat(33))],
     ["narrow",Array(4).fill("i".repeat(68))],
+    ["rev10-korean-spaced",Array(4).fill("변경 파일만 다시 분석하여 호출 관계 및 실제 코드 맵 결과를 검증합니다")],
+    ["rev10-mixed-technical",Array(4).fill("PHP Code Map 증분 인덱싱: changedPaths 기반 변경 파일 분석 및 기존 스냅샷 병합 검증")],
+    ["rev10-hyphenated",Array(4).fill("cross-platform browser-dom geometry / flow-visual-layout estimated-height calibration")],
+    ["rev10-path",Array(4).fill("src/application/flow-visual-layout.ts / scripts/flow-ui-chrome-e2e.mjs")],
+    ["rev10-varied",[longKorean, longEnglish, "작업 그룹의 상대적인 위치를 보존하고 기존 좌표를 유지합니다", "Validate browser_dom / estimated layout preview"]],
   );
   const ids=new Map();
   for(const [name,titles] of cases){
@@ -489,6 +494,34 @@ try {
     return {name:ids.get(c.entityId),actual:c.height,estimated:estimate,error:estimate-c.height};
   });
   console.log("FLOW_HEIGHT_MATRIX="+JSON.stringify(heights));
+  // Font-family sensitivity is diagnostic, not a substitute for Windows acceptance.
+  await cdp.call("Emulation.setTouchEmulationEnabled",{enabled:false});
+  await cdp.call("Emulation.setDeviceMetricsOverride",{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await cdp.eval(`localStorage.setItem('questboard.projectId',${JSON.stringify(calibration.id)})`);
+  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
+  await cdp.wait(`typeof state!=='undefined' && state.boardLoadedProjectId===${JSON.stringify(calibration.id)} && document.querySelectorAll('.investigation-graph-node').length===${cases.length}`,"font calibration render");
+  const fontMatrix=[];
+  for(const family of ["", "Arial, sans-serif", "Helvetica Neue, sans-serif"]){
+    const rows=await cdp.eval(`(async()=>{
+      document.documentElement.style.fontFamily=${JSON.stringify(family)};
+      await document.fonts.ready;
+      return [...document.querySelectorAll('.investigation-graph-node')].map(card=>({
+        id:card.dataset.entityId,height:card.offsetHeight,
+        rows:[...card.querySelectorAll('.investigation-item')].map(row=>{
+          const t=row.querySelector('.investigation-item-title'), s=getComputedStyle(t);
+          return {width:t.offsetWidth,height:row.offsetHeight,lines:Math.round(t.offsetHeight/parseFloat(s.lineHeight)),font:s.fontFamily,weight:s.fontWeight};
+        })
+      }));
+    })()`);
+    assert.equal(rows.length,cases.length);
+    fontMatrix.push({family:family||"default",cards:rows.map(c=>({name:ids.get(c.id),actual:c.height,
+      error:expectedScene.elements.find(e=>e.entityId===c.id).height-c.height,rows:c.rows}))});
+  }
+  await cdp.eval("document.documentElement.style.fontFamily=''");
+  console.log("FLOW_FONT_SENSITIVITY="+JSON.stringify(fontMatrix.map(f=>({family:f.family,
+    rowWidths:[...new Set(f.cards.flatMap(c=>c.rows.map(r=>r.width)))],
+    font:f.cards.flatMap(c=>c.rows)[0]?.font,weight:f.cards.flatMap(c=>c.rows)[0]?.weight,
+    cards:f.cards.map(c=>({name:c.name,actual:c.actual,error:c.error,lines:c.rows.map(r=>r.lines),rowHeights:c.rows.map(r=>r.height)}))}))));
   const arranged=service.arrangeProjectFlowLayout(calibration.id,{mode:"grid",columns:1},actor);
   assert.ok(arranged.applied>0,"automatic arrangement must persist positions");
   const arrangedScene=flowLayoutScene(calibration.id,service.getInvestigationGraph(calibration.id),1440);
@@ -504,6 +537,101 @@ try {
   assert.ok(heights.reduce((sum,c)=>sum+Math.abs(c.error),0)/heights.length<=12,
     "calibration must reduce mean absolute height error across varied titles");
   assert.ok(heights.every(c=>Math.abs(c.error)<=30),"no fixture should exceed the requested 30px spacing");
+  // Measured MCP preview and atomic apply must use the same actual heights.
+  const mp=service.createProject({name:"Measured arrangement fixture"},actor);
+  const ma=service.createInvestigationNode({projectId:mp.id,title:"First"},actor);
+  const mb=service.createInvestigationNode({projectId:mp.id,title:"Second"},actor);
+  const mc=service.createInvestigationNode({projectId:mp.id,title:"Third"},actor);
+  for(let i=0;i<4;i++)service.createInvestigationItem({nodeId:ma.id,title:longEnglish},actor);
+  for(const [i,n] of [ma,mb,mc].entries())service.setBoardPosition(mp.id,{entityType:"investigation_node",entityId:n.id,x:40,y:90+i*10},actor);
+  const measuredPort=process.env.QUESTBOARD_PORT;
+  process.env.QUESTBOARD_PORT=String(server.address().port);
+  try {
+    const h=createQuestBoardMcpHandler(service,"measured-arrangement-e2e");
+    let rpcId=100;
+    const call=async(name,args)=>{
+      const reply=await h.handle({jsonrpc:"2.0",id:rpcId++,method:"tools/call",params:{name,arguments:args}});
+      assert.equal(reply.result.isError,undefined,JSON.stringify(reply.result));
+      return reply.result.structuredContent;
+    };
+    const opts={projectId:mp.id,mode:"flow"};
+    const beforePositions=service.listBoardPositions(mp.id);
+    const exactBefore=await call("questboard_get_flow_visual_layout",{projectId:mp.id,geometryMode:"browser_dom"});
+    const firstHeight=exactBefore.elements.find(e=>e.entityId===ma.id).height;
+    const estimated=await call("questboard_arrange_flow_visual_layout",opts);
+    const measuredOpts={...opts,geometryMode:"browser_dom",viewportWidth:1440};
+    const preview=await call("questboard_arrange_flow_visual_layout",{...measuredOpts,changeLimit:1});
+    assert.equal(preview.geometryMode,"browser_dom");
+    assert.equal(preview.changePage.nextOffset,1);
+    const page2=await call("questboard_arrange_flow_visual_layout",{...measuredOpts,changeLimit:1,changeOffset:1,expectedArrangementDigest:preview.arrangementDigest});
+    assert.equal(page2.arrangementDigest,preview.arrangementDigest);
+    const planned=[...preview.changes,...page2.changes];
+    assert.equal(planned.find(c=>c.entityId===mb.id).y,90+firstHeight+28);
+    assert.notEqual(estimated.changes.find(c=>c.entityId===mb.id).y,planned.find(c=>c.entityId===mb.id).y,"fixture must distinguish measured from estimated heights");
+    assert.deepEqual(service.listBoardPositions(mp.id),beforePositions);
+    const request={...measuredOpts,actor,requestId:"chrome-measured-arrange-001",expectedLayoutDigest:preview.layoutDigest,expectedArrangementDigest:preview.arrangementDigest};
+    const applied=await call("questboard_apply_project_flow_arrangement",request);
+    assert.equal(applied.applied,planned.length);
+    for(const change of planned){
+      const stored=service.listBoardPositions(mp.id).find(p=>p.entityId===change.entityId);
+      assert.deepEqual([stored.x,stored.y],[change.x,change.y]);
+    }
+    const actual=await call("questboard_get_flow_visual_layout",{projectId:mp.id,geometryMode:"browser_dom"});
+    assert.equal(actual.overlapCount,0);
+    const cards=[...actual.elements].sort((a,b)=>a.y-b.y);
+    assert.deepEqual(cards.slice(1).map((c,i)=>c.y-cards[i].y-cards[i].height),[28,28]);
+    const replay=await call("questboard_apply_project_flow_arrangement",request);
+    assert.deepEqual(replay,applied);
+    console.log("FLOW_MEASURED_ARRANGEMENT="+JSON.stringify({firstHeight,estimatedSecondY:estimated.changes.find(c=>c.entityId===mb.id).y,measuredSecondY:planned.find(c=>c.entityId===mb.id).y,applied:applied.applied,actualOverlaps:actual.overlapCount,actualGaps:[28,28]}));
+    // A real 10px overlap should move just one card, not rearrange the board.
+    const rp=service.createProject({name:"Overlap repair fixture"},actor);
+    const ra=service.createInvestigationNode({projectId:rp.id,title:"Left"},actor);
+    const rb=service.createInvestigationNode({projectId:rp.id,title:"Right"},actor);
+    const rc=service.createInvestigationNode({projectId:rp.id,title:"Unrelated"},actor);
+    for(const [i,n] of [ra,rb,rc].entries())service.setBoardPosition(rp.id,{entityType:"investigation_node",entityId:n.id,x:[40,360,900][i],y:90},actor);
+    const beforeRepair=service.listBoardPositions(rp.id);
+    const repairOpts={projectId:rp.id,mode:"resolve_overlaps"};
+    const repair=await call("questboard_arrange_flow_visual_layout",repairOpts);
+    assert.equal(repair.geometryMode,"browser_dom");
+    assert.deepEqual(repair.changes,[{entityType:"investigation_node",entityId:rb.id,x:370,y:90}]);
+    assert.deepEqual(service.listBoardPositions(rp.id),beforeRepair);
+    const repaired=await call("questboard_apply_project_flow_arrangement",{...repairOpts,actor,requestId:"chrome-resolve-overlap-001",expectedLayoutDigest:repair.layoutDigest,expectedArrangementDigest:repair.arrangementDigest});
+    assert.equal(repaired.applied,1);
+    assert.deepEqual(service.listBoardPositions(rp.id).filter(p=>p.entityId!==rb.id),beforeRepair.filter(p=>p.entityId!==rb.id));
+    const repairedDom=await call("questboard_get_flow_visual_layout",{projectId:rp.id,geometryMode:"browser_dom"});
+    assert.equal(repairedDom.overlapCount,0);
+    const repeated=await call("questboard_arrange_flow_visual_layout",repairOpts);
+    assert.equal(repeated.changeCount,0);
+    console.log("FLOW_RESOLVE_OVERLAPS="+JSON.stringify({moved:repaired.applied,dx:10,unrelatedUnchanged:true,actualOverlaps:repairedDom.overlapCount,repeatChanges:repeated.changeCount}));
+    // Real narrow-viewport regression: a saved card moving out of the default
+    // column must not silently pull an unrelated automatic card from y311 to y90.
+    const sp=service.createProject({name:"Scoped reflow fixture"},actor);
+    const sg=service.createFlowWorkGroup({projectId:sp.id,title:"Selected",x:400,y:90,width:400,height:600},actor);
+    const sa=service.createInvestigationNode({projectId:sp.id,title:"Inside"},actor);
+    const sb=service.createInvestigationNode({projectId:sp.id,title:"Outside"},actor);
+    service.setFlowWorkGroupMembership({groupId:sg.id,entityType:"investigation_node",entityId:sa.id},actor);
+    service.setBoardPosition(sp.id,{entityType:"investigation_node",entityId:sa.id,x:40,y:200},actor);
+    const measureScoped=()=>measureFlowView(sp.id,{viewportWidth:400});
+    const scopedBefore=await measureScoped();
+    const outsideBefore=scopedBefore.cards.find(c=>c.entityId===sb.id);
+    assert.equal(outsideBefore.y,311);
+    for(const mode of ["grid","flow"]){
+      await assert.rejects(service.previewMeasuredFlowArrangement(sp.id,{mode,groupId:sg.id},400,measureScoped),/unsaved cards outside/);
+    }
+    assert.equal(service.listBoardPositions(sp.id).length,1);
+    service.setBoardPosition(sp.id,{entityType:"investigation_node",entityId:sb.id,x:outsideBefore.x,y:outsideBefore.y},actor);
+    const scopeOptions={mode:"flow",groupId:sg.id};
+    const scopedPreview=await service.previewMeasuredFlowArrangement(sp.id,scopeOptions,400,measureScoped);
+    const scopedApplied=await service.applyMeasuredFlowArrangement(sp.id,scopeOptions,400,measureScoped,actor,
+      {requestId:"chrome-scoped-reflow-001"},scopedPreview.layoutDigest,scopedPreview.arrangementDigest);
+    const scopedAfter=await measureScoped();
+    assert.deepEqual(scopedAfter.cards.find(c=>c.entityId===sb.id),outsideBefore);
+    assert.equal(scopedApplied.applied,1);
+    console.log("FLOW_SCOPED_REFLOW_GUARD="+JSON.stringify({blockedModes:["grid","flow"],outsideYBefore:outsideBefore.y,outsideYAfter:scopedAfter.cards.find(c=>c.entityId===sb.id).y,applied:scopedApplied.applied}));
+  } finally {
+    if(measuredPort===undefined)delete process.env.QUESTBOARD_PORT;
+    else process.env.QUESTBOARD_PORT=measuredPort;
+  }
   console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",initialFlowVisibleMs,firstVisibleWhileCodeMapLoading,refreshVisible,spinnerModes,result,locked,moved,
     resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
     capture:{source:capture.geometry.source,cards:capture.cards.length,groups:capture.groups.length},

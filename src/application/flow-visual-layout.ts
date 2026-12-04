@@ -382,10 +382,79 @@ export function withMeasuredFlowGeometry(
 }
 
 export interface FlowArrangeOptions {
-  mode: "grid" | "flow";
+  mode: "grid" | "flow" | "resolve_overlaps";
   groupId?: string;
   columns?: number;
   resizeGroup?: boolean;
+}
+
+/** Bind a measured plan to the precise canonical snapshot and browser rectangles.
+ *  A different font, viewport, position, or option must be previewed again. */
+export function measuredFlowArrangement(
+  canonical: FlowLayoutScene, measured: FlowDomGeometry, options: FlowArrangeOptions,
+): { changes: FlowLayoutChange[]; warnings: string[]; arrangementDigest: string } {
+  const scene = withMeasuredFlowGeometry(canonical, measured);
+  const plan = planFlowArrangement(scene, options);
+  // A card with no persisted coordinates may be automatically reflowed by the
+  // browser after other cards move. Persist its planned position in the full
+  // arrangement, even when the measured starting position was already right.
+  // Scoped arrangements must not materialize unrelated cards.
+  const changes = new Map(plan.changes.map(c => [c.entityType + ":" + c.entityId, c]));
+  const groups = new Map(scene.elements.filter(e => e.entityType === "flow_work_group")
+    .map(e => [e.entityId, e]));
+  const inScope = (e: FlowLayoutElement): boolean => {
+    if (!options.groupId) return true;
+    const visited = new Set<string>();
+    let groupId = e.groupId;
+    while (groupId && !visited.has(groupId)) {
+      if (groupId === options.groupId) return true;
+      visited.add(groupId);
+      groupId = groups.get(groupId)?.parentGroupId;
+    }
+    return false;
+  };
+  const canonicalById = new Map(canonical.elements.map(e => [e.entityType + ":" + e.entityId, e]));
+  const preserve = options.mode === "resolve_overlaps";
+  // Browser auto-placement can otherwise relocate unrelated unsaved cards
+  // when a saved card changes. Only pin unchanged coordinates if needed.
+  const pinUnsaved = !preserve || (scene.graphMode &&
+    plan.changes.some(c => c.entityType !== "flow_work_group"));
+  if (scene.graphMode && options.groupId &&
+      plan.changes.some(c => c.entityType !== "flow_work_group") && scene.elements.some(e => {
+    const key = e.entityType + ":" + e.entityId;
+    return e.entityType !== "flow_work_group" && !inScope(e) && !changes.has(key) &&
+      canonicalById.get(key)!.positionSource !== "persisted";
+  })) {
+    // The browser balances unsaved cards against earlier saved coordinates.
+    // A scoped plan cannot silently reflow or persist unrelated cards.
+    const warning = "Scoped measured arrangement cannot preserve unsaved cards outside the group; no changes proposed. Save their positions or use a whole-project measured preview.";
+    if (!preserve) throw new TypeError(warning);
+    plan.changes = [];
+    changes.clear();
+    plan.warnings = [warning];
+  }
+  let pinned = 0;
+  for (const e of scene.elements) {
+    const key = e.entityType + ":" + e.entityId;
+    const prior = canonicalById.get(key)!;
+    if (pinUnsaved && (!preserve || changes.size > 0) &&
+        e.entityType !== "flow_work_group" && inScope(e) && !changes.has(key) &&
+        (prior.positionSource !== "persisted" || prior.x !== e.x || prior.y !== e.y)) {
+      changes.set(key, { entityType: e.entityType, entityId: e.entityId, x: e.x, y: e.y });
+      pinned++;
+    }
+  }
+  if (preserve && pinned) plan.warnings.push(
+    `Preserved ${pinned} automatically positioned card(s) at their existing measured coordinates to prevent browser reflow.`);
+  const finalChanges = [...changes.values()];
+  const rectangles = scene.elements.map(e => [e.entityType, e.entityId, e.x, e.y, e.width, e.height])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1])));
+  const arrangementDigest = createHash("sha256").update(JSON.stringify({
+    layoutDigest: scene.digest, viewport: measured.viewport, rectangles,
+    options: [options.mode, options.groupId, options.columns, options.resizeGroup],
+    changes: finalChanges,
+  })).digest("hex");
+  return { changes: finalChanges, warnings: plan.warnings, arrangementDigest };
 }
 
 /** Condense directed feedback loops before layering. Kahn's algorithm on raw
@@ -451,6 +520,7 @@ function directedBlockLevels(
 export function planFlowArrangement(
   scene: FlowLayoutScene, options: FlowArrangeOptions,
 ): { changes: FlowLayoutChange[]; warnings: string[] } {
+  if (options.mode === "resolve_overlaps") return resolveFlowOverlaps(scene, options);
   const elements = scene.elements.map(element => ({ ...element }));
   const groups = elements.filter(e => e.entityType === "flow_work_group");
   const cards = elements.filter(e => e.entityType !== "flow_work_group");
@@ -673,5 +743,142 @@ export function planFlowArrangement(
   if (introduced.length) warnings.push("Proposed layout introduces " + introduced.length +
     " overlap/boundary issue(s); review before applying.");
   if (after.length) warnings.push("Preview has " + after.length + " overlap/boundary issue(s).");
+  return { changes, warnings };
+}
+
+/** Conservative local repair: move only a colliding card/group, or a member
+ * outside its parent. Never introduce a collision, resize, or reorder an
+ * existing aligned row/column or directed connection. Group moves are rigid
+ * subtree translations. A bounded greedy search may leave issues unresolved. */
+function resolveFlowOverlaps(scene: FlowLayoutScene, options: FlowArrangeOptions):
+  { changes: FlowLayoutChange[]; warnings: string[] } {
+  if (options.columns !== undefined || options.resizeGroup === true) {
+    throw new TypeError("resolve_overlaps does not use columns or resize groups");
+  }
+  const elements = scene.elements.map(e => ({ ...e }));
+  const byId = new Map(elements.map(e => [e.entityId, e]));
+  const original = new Map(scene.elements.map(e => [e.entityId, e]));
+  const parentId = (e: FlowLayoutElement) => e.entityType === "flow_work_group" ? e.parentGroupId : e.groupId;
+  const ancestors = (e: FlowLayoutElement): string[] => {
+    const ids: string[] = [];
+    let p = parentId(e);
+    while (p && !ids.includes(p)) {
+      ids.push(p);
+      const parent = byId.get(p);
+      p = parent && parentId(parent);
+    }
+    return ids;
+  };
+  const parents = new Map(elements.map(e => [e.entityId, ancestors(e)]));
+  const selected = options.groupId ? byId.get(options.groupId) : undefined;
+  if (options.groupId && selected?.entityType !== "flow_work_group") {
+    throw new TypeError("Flow group was not found in this project");
+  }
+  if (selected?.collapsed) throw new TypeError("Expand the collapsed Flow group before arranging its cards");
+  const movable = (e: FlowLayoutElement) => {
+    const ids = parents.get(e.entityId)!;
+    return (!selected || ids.includes(selected.entityId)) &&
+      !ids.some(id => byId.get(id)?.collapsed);
+  };
+  const subtrees = new Map(elements.filter(e => e.entityType === "flow_work_group").map(g =>
+    [g.entityId, elements.filter(e => e === g || parents.get(e.entityId)!.includes(g.entityId))]));
+  const center = (e: Rect, axis: "x" | "y") => e[axis] + (axis === "x" ? e.width : e.height) / 2;
+  const reversed = (before: number, after: number) => before * after < 0;
+  const orderPreserved = (moved: FlowLayoutElement[]) => {
+    const movedIds = new Set(moved.map(e => e.entityId));
+    for (const e of moved) {
+      const a = original.get(e.entityId)!;
+      for (const other of elements) {
+        if (movedIds.has(other.entityId) || parentId(e) !== parentId(other)) continue;
+        const b = original.get(other.entityId)!;
+        // Preserve order along the axis of an existing row or column.
+        if (a.y < b.y + b.height && a.y + a.height > b.y &&
+            reversed(center(a, "x") - center(b, "x"), center(e, "x") - center(other, "x"))) return false;
+        if (a.x < b.x + b.width && a.x + a.width > b.x &&
+            reversed(center(a, "y") - center(b, "y"), center(e, "y") - center(other, "y"))) return false;
+      }
+    }
+    for (const edge of scene.connections) {
+      if (!movedIds.has(edge.fromNodeId) && !movedIds.has(edge.toNodeId)) continue;
+      const a = original.get(edge.fromNodeId), b = original.get(edge.toNodeId);
+      const from = byId.get(edge.fromNodeId), to = byId.get(edge.toNodeId);
+      if (a && b && from && to &&
+          reversed(center(a, "x") - center(b, "x"), center(from, "x") - center(to, "x"))) return false;
+      // A previously non-leftward arrow, including equal x, must not turn left.
+      if (a && b && from && to && center(a, "x") <= center(b, "x") &&
+          center(from, "x") > center(to, "x")) return false;
+    }
+    return true;
+  };
+  const key = (o: FlowLayoutOverlap) => [o.kind, ...[o.firstId, o.secondId].sort()].join(":");
+  const priority: Record<FlowLayoutOverlap["kind"], number> = {
+    group_outside_parent: 0, group_group: 1, card_outside_group: 2, card_group: 3, card_card: 4,
+  };
+  const sortedIssues = (issues: FlowLayoutOverlap[]) => [...issues].sort((a, b) =>
+    priority[a.kind] - priority[b.kind] || key(a).localeCompare(key(b)));
+  const warnings: string[] = [];
+  let issues = detectFlowLayoutOverlaps(elements);
+  let attempts = 0;
+  const maxAttempts = 2048;
+  while (issues.length && attempts < maxAttempts) {
+    const beforeKeys = new Set(issues.map(key));
+    let accepted = false;
+    for (const issue of sortedIssues(issues)) {
+      const a = byId.get(issue.firstId)!, b = byId.get(issue.secondId)!;
+      const containment = issue.kind === "card_outside_group" || issue.kind === "group_outside_parent";
+      const candidates: Array<{ e: FlowLayoutElement; dx: number; dy: number }> = [];
+      const propose = (e: FlowLayoutElement, obstacle: FlowLayoutElement) => {
+        if (!movable(e)) return;
+        if (containment) {
+          if (obstacle.collapsed || e.width > obstacle.width || e.height > obstacle.height) return;
+          const x = Math.max(obstacle.x, Math.min(e.x, obstacle.x + obstacle.width - e.width));
+          const y = Math.max(obstacle.y, Math.min(e.y, obstacle.y + obstacle.height - e.height));
+          candidates.push({ e, dx: x - e.x, dy: y - e.y });
+        } else {
+          candidates.push(
+            { e, dx: obstacle.x - (e.x + e.width), dy: 0 },
+            { e, dx: obstacle.x + obstacle.width - e.x, dy: 0 },
+            { e, dx: 0, dy: obstacle.y - (e.y + e.height) },
+            { e, dx: 0, dy: obstacle.y + obstacle.height - e.y });
+        }
+      };
+      propose(a, b);
+      if (!containment) propose(b, a);
+      // Prefer the smallest displacement; on ties move fewer elements, then
+      // the later (lower/rightward) block. ID tie-break makes output stable.
+      candidates.sort((l, r) => Math.abs(l.dx) + Math.abs(l.dy) - Math.abs(r.dx) - Math.abs(r.dy) ||
+        (subtrees.get(l.e.entityId)?.length ?? 1) - (subtrees.get(r.e.entityId)?.length ?? 1) ||
+        r.e.y - l.e.y || r.e.x - l.e.x || l.e.entityId.localeCompare(r.e.entityId) ||
+        r.dy - l.dy || r.dx - l.dx);
+      for (const c of candidates) {
+        if (++attempts > maxAttempts) break;
+        if (!c.dx && !c.dy) continue;
+        const moved = subtrees.get(c.e.entityId) ?? [c.e];
+        if (moved.some(e => e.x + c.dx < 0 || e.y + c.dy < 0 ||
+            e.x + c.dx > 20000 || e.y + c.dy > 20000)) continue;
+        const previous = moved.map(e => ({ e, x: e.x, y: e.y }));
+        for (const e of moved) { e.x += c.dx; e.y += c.dy; }
+        const after = orderPreserved(moved) ? detectFlowLayoutOverlaps(elements) : undefined;
+        if (after && after.length < issues.length && !after.some(o => !beforeKeys.has(key(o))) &&
+            !after.some(o => key(o) === key(issue))) {
+          issues = after;
+          accepted = true;
+          break;
+        }
+        for (const p of previous) { p.e.x = p.x; p.e.y = p.y; }
+      }
+      if (accepted || attempts >= maxAttempts) break;
+    }
+    if (!accepted) break;
+  }
+  if (issues.length) warnings.push(
+    `Unresolved overlap/boundary issues: ${issues.length}. No safe local move found within current scope, order, containment and search limits. ` +
+    sortedIssues(issues).slice(0, 10).map(o => `${o.kind}(${o.firstId},${o.secondId})`).join(", "));
+  const changes = elements.flatMap(e => {
+    const prior = original.get(e.entityId)!;
+    if (e.x === prior.x && e.y === prior.y) return [];
+    return [{ entityType: e.entityType, entityId: e.entityId, x: e.x, y: e.y,
+      ...(e.entityType === "flow_work_group" && e.revision !== undefined ? { expectedRevision: e.revision } : {}) }];
+  });
   return { changes, warnings };
 }

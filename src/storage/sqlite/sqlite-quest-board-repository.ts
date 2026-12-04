@@ -299,25 +299,26 @@ export class SqliteQuestBoardRepository implements QuestBoardRepository {
     this.databaseId = this.ensureDatabaseId();
   }
 
+  readMutationReplay<T>(request: MutationRequest): MutationExecution<T> | undefined {
+    const existing = this.db
+      .prepare("SELECT * FROM mutation_receipts WHERE request_id = ?")
+      .get(request.requestId) as MutationReceiptRow | undefined;
+    if (!existing) return undefined;
+    if (existing.operation !== request.operation || existing.actor_id !== request.actorId ||
+        existing.fingerprint !== request.fingerprint) {
+      throw new MutationRequestConflictError(request.requestId);
+    }
+    return { value: JSON.parse(existing.result_json) as T, replayed: true };
+  }
+
   runIdempotentMutation<T>(request: MutationRequest | undefined, operation: () => T): MutationExecution<T> {
     if (!request) {
       return this.transaction(() => ({ value: operation(), replayed: false }));
     }
 
     return this.transaction(() => {
-      const existing = this.db
-        .prepare("SELECT * FROM mutation_receipts WHERE request_id = ?")
-        .get(request.requestId) as MutationReceiptRow | undefined;
-      if (existing) {
-        if (
-          existing.operation !== request.operation
-          || existing.actor_id !== request.actorId
-          || existing.fingerprint !== request.fingerprint
-        ) {
-          throw new MutationRequestConflictError(request.requestId);
-        }
-        return { value: JSON.parse(existing.result_json) as T, replayed: true };
-      }
+      const replay = this.readMutationReplay<T>(request);
+      if (replay) return replay;
 
       const value = operation();
       this.db

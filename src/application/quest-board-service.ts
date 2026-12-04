@@ -25,7 +25,8 @@ import type {
 } from "../core/domain.js";
 import { defaultTaskGoal, defaultTaskNext, defaultTaskNow } from "../core/domain.js";
 import { normalizeCodeMapExcludedPaths } from "./code-map-path-scope.js";
-import { findVacantFlowGroupPosition, flowLayoutDigest, flowLayoutScene, planFlowArrangement, type FlowArrangeOptions, type FlowLayoutChange } from "./flow-visual-layout.js";
+import { findVacantFlowGroupPosition, flowLayoutDigest, flowLayoutScene, planFlowArrangement, measuredFlowArrangement, type FlowArrangeOptions, type FlowLayoutChange } from "./flow-visual-layout.js";
+import type { FlowDomGeometry } from "../adapters/mcp/flow-capture.js";
 import {
   ClaimConflictError,
   ClaimGenerationConflictError,
@@ -1494,6 +1495,9 @@ export class QuestBoardService {
     projectId: string, arrangement: FlowArrangeOptions,
     actor: ActorRef, options: MutationOptions = {}, expectedLayoutDigest?: string,
   ): { applied: number; changeCount: number; layoutDigest: string; warnings: string[] } {
+    if (arrangement.mode === "resolve_overlaps") {
+      throw new TypeError("resolve_overlaps apply requires geometryMode=browser_dom and measured preview digests");
+    }
     if (expectedLayoutDigest !== undefined && !/^[0-9a-f]{64}$/.test(expectedLayoutDigest)) {
       throw new TypeError("expectedLayoutDigest must be a SHA-256 digest");
     }
@@ -1510,6 +1514,67 @@ export class QuestBoardService {
         const result = this.applyFlowLayoutChanges(projectId, plan.changes, actor, scene.digest);
         return { ...result, changeCount: plan.changes.length, warnings: plan.warnings };
       });
+  }
+
+  /** Browser measurement is performed outside the database transaction.
+   *  Pin both the canonical scene and the measured plan before writing. */
+  async previewMeasuredFlowArrangement(
+    projectId: string, arrangement: FlowArrangeOptions, viewportWidth: number,
+    measure: () => Promise<FlowDomGeometry>, expectedLayoutDigest?: string,
+  ) {
+    const scene = flowLayoutScene(projectId, this.getInvestigationGraph(projectId), viewportWidth);
+    if (expectedLayoutDigest !== undefined && scene.digest !== expectedLayoutDigest) {
+      throw new TypeError("Flow layout changed since preview; reload the visual layout before applying");
+    }
+    const dom = await measure();
+    if (dom.viewport.width !== viewportWidth) throw new TypeError("Flow measurement viewport changed");
+    const current = flowLayoutScene(projectId, this.getInvestigationGraph(projectId), viewportWidth);
+    if (current.digest !== scene.digest) throw new TypeError("Flow changed during DOM measurement; reload the layout");
+    return { layoutDigest: scene.digest, ...measuredFlowArrangement(current, dom, arrangement),
+      ...(dom.cleanupWarning ? { cleanupWarning: dom.cleanupWarning } : {}) };
+  }
+
+  async applyMeasuredFlowArrangement(
+    projectId: string, arrangement: FlowArrangeOptions, viewportWidth: number,
+    measure: () => Promise<FlowDomGeometry>, actor: ActorRef, options: MutationOptions,
+    expectedLayoutDigest: string, expectedArrangementDigest: string,
+  ): Promise<{ applied: number; changeCount: number; layoutDigest: string; warnings: string[] }> {
+    if (!/^[0-9a-f]{64}$/.test(expectedLayoutDigest) || !/^[0-9a-f]{64}$/.test(expectedArrangementDigest)) {
+      throw new TypeError("Measured arrangement requires preview layoutDigest and arrangementDigest");
+    }
+    const operation = "flow.layout.arrange-project";
+    const input = { projectId, arrangement, expectedLayoutDigest, geometryMode: "browser_dom",
+      viewportWidth, expectedArrangementDigest };
+    type Result = { applied: number; changeCount: number; layoutDigest: string; warnings: string[] };
+    const request = this.mutationRequest(operation, actor, options, input);
+    const replay = (): Result | undefined => {
+      if (!request) return undefined;
+      const prior = this.repository.readMutationReplay<Result>(request);
+      if (prior) this.log({ event: "mutation.replayed", operation, actorId: actor.id,
+        actorProvider: actor.provider, requestId: request.requestId });
+      return prior?.value;
+    };
+    const prior = replay();
+    if (prior) return prior;
+    let plan;
+    try {
+      plan = await this.previewMeasuredFlowArrangement(projectId, arrangement, viewportWidth, measure, expectedLayoutDigest);
+    } catch (error) {
+      // A concurrent identical request may have committed while Chrome ran.
+      const completed = replay();
+      if (completed) return completed;
+      throw error;
+    }
+    return this.runMutation(operation, actor, options, input, undefined, () => {
+      if (plan.arrangementDigest !== expectedArrangementDigest) {
+        throw new TypeError("Flow browser geometry or arrangement options changed since preview; preview again");
+      }
+      if (flowLayoutDigest(this.getInvestigationGraph(projectId)) !== expectedLayoutDigest) {
+        throw new TypeError("Flow layout changed since preview; reload the visual layout before applying");
+      }
+      const result = this.applyFlowLayoutChanges(projectId, plan.changes, actor, expectedLayoutDigest);
+      return { ...result, changeCount: plan.changes.length, warnings: plan.warnings };
+    });
   }
 
   /** Shared transaction body. The public explicit-coordinate API retains its
@@ -1611,6 +1676,16 @@ export class QuestBoardService {
     return activeCandidates.length === 1 && activeCandidate ? activeCandidate.id : undefined;
   }
 
+  private mutationRequest(operation: string, actor: ActorRef, options: MutationOptions,
+    fingerprintInput: unknown): MutationRequest | undefined {
+    const requestId = normalizeRequestId(options.requestId);
+    return requestId ? {
+      requestId, operation, actorId: actor.id,
+      fingerprint: mutationFingerprint({ operation, actor: { id: actor.id, provider: actor.provider }, input: fingerprintInput }),
+      createdAt: this.now(),
+    } : undefined;
+  }
+
   private runMutation<T>(
     operation: string,
     actor: ActorRef,
@@ -1619,16 +1694,8 @@ export class QuestBoardService {
     taskId: string | undefined,
     execute: () => T,
   ): T {
-    const requestId = normalizeRequestId(options.requestId);
-    const request: MutationRequest | undefined = requestId
-      ? {
-          requestId,
-          operation,
-          actorId: actor.id,
-          fingerprint: mutationFingerprint({ operation, actor: { id: actor.id, provider: actor.provider }, input: fingerprintInput }),
-          createdAt: this.now(),
-        }
-      : undefined;
+    const request = this.mutationRequest(operation, actor, options, fingerprintInput);
+    const requestId = request?.requestId;
     try {
       const execution = this.repository.runIdempotentMutation(request, execute);
       if (requestId) {

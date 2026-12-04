@@ -668,15 +668,18 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_arrange_flow_visual_layout",
-    description: "Preview a deterministic browser-free Flow arrangement without modifying data. Use mode=flow for directed arrows; grid ignores direction. Changes are paginated, up to 100 per response; use changeOffset/changeLimit. Apply the entire project or selected group atomically with questboard_apply_project_flow_arrangement, passing the same groupId/options and expectedLayoutDigest. Explicit coordinate batches remain limited to 100.",
+    description: "Preview a Flow arrangement without modifying data. grid/flow default to estimated geometry; browser_dom measures Chrome/Edge rectangles (viewportWidth 400..1920, default 1440). resolve_overlaps defaults to browser_dom and moves only colliding elements or their group subtrees, preserves aligned order and arrow direction, never resizes groups; unresolved issues are reported. Estimated overlap repair is preview-only. Changes are paginated up to 100; measured continuation requires expectedArrangementDigest. Apply with identical options and both preview digests. Measurement failure never falls back to estimates.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
-        mode: { type: "string", enum: ["grid", "flow"] },
+        mode: { type: "string", enum: ["grid", "flow", "resolve_overlaps"] },
         groupId: { type: "string", minLength: 1 },
         columns: { type: "integer", minimum: 1, maximum: 8 },
         resizeGroup: { type: "boolean" },
+        geometryMode: { type: "string", enum: ["estimated", "browser_dom"] },
+        viewportWidth: { type: "integer", minimum: 400, maximum: 1920 },
+        expectedArrangementDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
         changeLimit: { type: "integer", minimum: 1, maximum: 100 },
         changeOffset: { type: "integer", minimum: 0 },
       },
@@ -715,15 +718,18 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_apply_project_flow_arrangement",
-    description: "Atomically calculate and apply a project-wide or group-scoped grid/flow arrangement, including more than 100 elements. Pass the same groupId/options and expectedLayoutDigest from the preview. No coordinate-array upload or partial chunk writes; never changes semantic relations. Use mode=flow for directed arrows. Manual coordinates remain limited to 100.",
+    description: "Atomically apply project-wide or group-scoped grid/flow/resolve_overlaps arrangement, including more than 100 elements. resolve_overlaps requires browser_dom (default for that mode); grid/flow default to estimated. Pass identical options and viewportWidth plus both expectedLayoutDigest and expectedArrangementDigest for measured previews; remeasurement or scene mismatch rejects the write. No silent fallback, partial chunk writes or semantic relation changes.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         projectId: { type: "string", minLength: 1 },
-        mode: { type: "string", enum: ["grid", "flow"] },
+        mode: { type: "string", enum: ["grid", "flow", "resolve_overlaps"] },
         groupId: { type: "string", minLength: 1 },
         columns: { type: "integer", minimum: 1, maximum: 8 },
         resizeGroup: { type: "boolean" },
+        geometryMode: { type: "string", enum: ["estimated", "browser_dom"] },
+        viewportWidth: { type: "integer", minimum: 400, maximum: 1920 },
+        expectedArrangementDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
         expectedLayoutDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
         actor: actorSchema,
         requestId: { type: "string", minLength: 8, maxLength: 128 },
@@ -1791,28 +1797,55 @@ export function executeQuestBoardAgentTool(
     }
     case "questboard_arrange_flow_visual_layout": {
       const projectId = requireString(args, "projectId");
-      const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId));
-      const mode = requireEnum(args, "mode", ["grid", "flow"] as const);
+      const mode = requireEnum(args, "mode", ["grid", "flow", "resolve_overlaps"] as const);
       const options = {
         mode,
         ...optionalStringProperty(args, "groupId"),
         ...optionalPositiveIntegerProperty(args, "columns"),
         ...optionalBooleanProperty(args, "resizeGroup"),
       };
-      const plan = planFlowArrangement(scene, options);
       const changeLimit = args.changeLimit === undefined ? 100 : requirePositiveInteger(args, "changeLimit");
       const changeOffset = args.changeOffset === undefined ? 0 : requireFiniteNumber(args, "changeOffset");
       if (!Number.isInteger(changeOffset) || changeOffset < 0) {
         throw new TypeError("changeOffset must be a non-negative integer");
       }
       if (changeLimit > 100) throw new TypeError("changeLimit must be at most 100");
-      const nextOffset = changeOffset + changeLimit < plan.changes.length ? changeOffset + changeLimit : null;
-      return {
-        preview: true, mode, layoutDigest: scene.digest, warnings: plan.warnings,
-        changeCount: plan.changes.length,
-        changePage: { offset: changeOffset, limit: changeLimit, total: plan.changes.length, nextOffset },
-        changes: plan.changes.slice(changeOffset, changeOffset + changeLimit),
+      const geometryMode = args.geometryMode === undefined ? (mode === "resolve_overlaps" ? "browser_dom" : "estimated")
+        : requireEnum(args, "geometryMode", ["estimated", "browser_dom"] as const);
+      const expectedArrangementDigest = optionalString(args, "expectedArrangementDigest");
+      const page = (plan: { layoutDigest: string; warnings: string[]; changes: FlowLayoutChange[];
+        arrangementDigest?: string; cleanupWarning?: string }) => {
+        if (expectedArrangementDigest !== undefined && expectedArrangementDigest !== plan.arrangementDigest) {
+          throw new TypeError("Flow browser geometry or arrangement options changed since preview; preview again");
+        }
+        const nextOffset = changeOffset + changeLimit < plan.changes.length ? changeOffset + changeLimit : null;
+        return {
+          preview: true, mode, layoutDigest: plan.layoutDigest, warnings: plan.warnings,
+          changeCount: plan.changes.length,
+          changePage: { offset: changeOffset, limit: changeLimit, total: plan.changes.length, nextOffset },
+          changes: plan.changes.slice(changeOffset, changeOffset + changeLimit),
+          ...(plan.arrangementDigest ? { geometryMode, viewportWidth: args.viewportWidth ?? 1440,
+            arrangementDigest: plan.arrangementDigest } : {}),
+          ...(plan.cleanupWarning ? { cleanupWarning: plan.cleanupWarning } : {}),
+        };
       };
+      if (geometryMode === "browser_dom") {
+        const width = args.viewportWidth === undefined ? 1440 : requirePositiveInteger(args, "viewportWidth");
+        if (width < 400 || width > 1920) throw new TypeError("viewportWidth must be within 400..1920");
+        if (changeOffset > 0 && !expectedArrangementDigest) {
+          throw new TypeError("Measured arrangement continuation requires expectedArrangementDigest");
+        }
+        return service.previewMeasuredFlowArrangement(projectId, options, width,
+          () => measureFlowView(projectId, { viewportWidth: width })).then(page);
+      }
+      if (args.viewportWidth !== undefined || expectedArrangementDigest !== undefined) {
+        throw new TypeError("viewportWidth and expectedArrangementDigest require geometryMode=browser_dom");
+      }
+      const scene = flowLayoutScene(projectId, service.getInvestigationGraph(projectId));
+      const plan = planFlowArrangement(scene, options);
+      if (mode === "resolve_overlaps") plan.warnings.unshift(
+        "Estimated overlap repair is unverified and preview-only. Use geometryMode=browser_dom before applying.");
+      return page({ layoutDigest: scene.digest, ...plan });
     }
     case "questboard_apply_flow_visual_layout": {
       const projectId = requireString(args, "projectId");
@@ -1835,11 +1868,25 @@ export function executeQuestBoardAgentTool(
     }
     case "questboard_apply_project_flow_arrangement": {
       const projectId = requireString(args, "projectId");
-      const mode = requireEnum(args, "mode", ["grid", "flow"] as const);
-      return service.arrangeProjectFlowLayout(projectId, {
+      const mode = requireEnum(args, "mode", ["grid", "flow", "resolve_overlaps"] as const);
+      const arrangement = {
         mode, ...optionalStringProperty(args, "groupId"), ...optionalPositiveIntegerProperty(args, "columns"),
         ...optionalBooleanProperty(args, "resizeGroup"),
-      }, requireActor(args), mutationOptions(args), optionalString(args, "expectedLayoutDigest"));
+      };
+      const geometryMode = args.geometryMode === undefined ? (mode === "resolve_overlaps" ? "browser_dom" : "estimated")
+        : requireEnum(args, "geometryMode", ["estimated", "browser_dom"] as const);
+      if (geometryMode === "browser_dom") {
+        const width = args.viewportWidth === undefined ? 1440 : requirePositiveInteger(args, "viewportWidth");
+        if (width < 400 || width > 1920) throw new TypeError("viewportWidth must be within 400..1920");
+        return service.applyMeasuredFlowArrangement(projectId, arrangement, width,
+          () => measureFlowView(projectId, { viewportWidth: width }), requireActor(args), mutationOptions(args),
+          requireString(args, "expectedLayoutDigest"), requireString(args, "expectedArrangementDigest"));
+      }
+      if (args.viewportWidth !== undefined || args.expectedArrangementDigest !== undefined) {
+        throw new TypeError("viewportWidth and expectedArrangementDigest require geometryMode=browser_dom");
+      }
+      return service.arrangeProjectFlowLayout(projectId, arrangement, requireActor(args), mutationOptions(args),
+        optionalString(args, "expectedLayoutDigest"));
     }
     case "questboard_create_flow_work_group": {
       const inputValue = {
