@@ -162,20 +162,28 @@ export function findVacantFlowGroupPosition(
 }
 
 const label = (text: string, max = 160) => Array.from(text).slice(0, max).join("");
-// Browser-free approximation of CSS wrapping. Wide CJK glyphs occupy
-// more space than Latin characters; do not count hidden descriptions.
+// Approximate the bold title font and CSS normal whitespace / overflow-wrap.
+// Hangul and CJK allow breaks between characters; Latin words wrap together
+// unless too long for a line. Font fallback remains platform dependent.
 function lines(text: string, width: number, fontSize: number): number {
   let count = 1, used = 0;
   for (const word of text.trim().split(/\s+/u)) {
-    const widths = Array.from(word, c => /[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/u.test(c) ? fontSize
-      : /[MW@%]/u.test(c) ? fontSize * .85 : /[il1.,:;!|' ]/u.test(c) ? fontSize * .32 : fontSize * .54);
-    const wordWidth = widths.reduce((sum, n) => sum + n, 0);
-    const gap = used ? fontSize * .32 : 0;
-    if (used && used + gap + wordWidth > width) { count++; used = 0; }
-    else used += gap;
-    for (const glyph of widths) {
-      if (used + glyph > width) { count++; used = 0; }
-      used += glyph;
+    const tokens = word.match(/[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]|[^\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+/gu) ?? [];
+    let gap = used ? fontSize * .27 : 0;
+    for (const token of tokens) {
+      const widths = Array.from(token, c => fontSize * (
+        /[\uac00-\ud7af]/u.test(c) ? .87 : /[\u3000-\u9fff\uff00-\uffef]/u.test(c) ? 1
+          : c === "W" ? 1.02 : /[Mm@%]/u.test(c) ? .95 : /[Iil.,:;!|']/u.test(c) ? .30
+          : /[0-9]/u.test(c) ? .66
+          : /[frt]/u.test(c) ? .43 : /[A-Z]/u.test(c) ? .72 : .62));
+      const wordWidth = widths.reduce((sum, n) => sum + n, 0);
+      if (used && used + gap + wordWidth > width) { count++; used = 0; }
+      else used += gap;
+      gap = 0;
+      for (const glyph of widths) {
+        if (used + glyph > width) { count++; used = 0; }
+        used += glyph;
+      }
     }
   }
   return count;
@@ -258,16 +266,20 @@ export function flowLayoutScene(
         const itemHeight = visible.reduce((sum, item) => {
           const outgoing = outgoingCounts.get(item.id) ?? 0;
           const linkedTasks = taskLinkCounts.get(item.id) ?? 0;
-          return sum + Math.max(30, Math.ceil(15 + lines(item.title, 231, 11) * 15.4))
-            + Math.min(2, outgoing) * 18 + (outgoing > 2 ? 28 : 0)
+          // 330px card - 2px border - 20px row padding - 8px head gap
+          // - approximately 74px for desktop action buttons = 226px.
+          // Match the desktop browser_dom capture; touch buttons are wider.
+          // The action buttons retain their space when hidden.
+          return sum + 13 + Math.max(20, lines(item.title, 226, 11) * 15.4)
+            + (outgoing ? 22 + (Math.min(2, outgoing) - 1) * 19 : 0) + (outgoing > 2 ? 28 : 0)
             + linkedTasks * 33;
         }, 0);
         return {
           entityType: "investigation_node" as const, entityId: n.id,
           title: label(n.title), descriptionPreview: label(n.description, 240), width: 330,
-          // Conservative browser-free footprint. The actual DOM may grow with
+          // Approximate desktop browser-free footprint. The actual DOM may grow with
           // linked Tasks/badges; image/DOM readings must report measured sizes.
-          height: Math.max(90, 91 + (lines(n.title, 265, 12) - 1) * 16 +
+          height: Math.ceil(83 + Math.max(0, lines(n.title, 275, 12) * 15 - 25) +
             itemHeight + (items.length > 4 ? 28 : 0)),
           itemCount: items.length,
           previewItems: visible.map(i => ({ id: i.id, title: label(i.title) })),

@@ -409,14 +409,13 @@ try {
     assert.equal(capture.cards.length,2);
     assert.equal(capture.groups.length,1);
     assert.equal(capture.cards.find(c=>c.entityId===rich.id).width,330);
-    // Position the two existing cards in the gap between the real rich
-    // card's bottom and its estimated bottom. Only the estimate intersects.
+    // Test a clear physical gap and then a real collision. An estimate
+    // may still disagree, but calibration must not require a false positive.
     const viewportWidth=1100;
     const actualHeight=capture.cards.find(c=>c.entityId===rich.id).height;
     const estimate=flowLayoutScene(project.id,service.getInvestigationGraph(project.id),viewportWidth)
       .elements.find(e=>e.entityId===rich.id).height;
-    assert.ok(estimate-actualHeight>=4,"fixture must have an actual overestimate");
-    const x=100,y=100,gap=Math.floor((estimate-actualHeight)/2);
+    const x=100,y=100,gap=30;
     service.setBoardPosition(project.id,{entityType:"investigation_node",entityId:rich.id,x,y},actor);
     const placeCompact=offset=>service.setBoardPosition(project.id,{
       entityType:"investigation_node",entityId:compact.id,x,y:y+actualHeight+offset
@@ -434,16 +433,18 @@ try {
     const measuredClear=await read("browser_dom",79);
     const cardPair=result=>result.overlaps.some(o=>o.kind==="card_card"
       && [o.firstId,o.secondId].includes(rich.id)&&[o.firstId,o.secondId].includes(compact.id));
-    assert.ok(cardPair(potential),"estimated dimensions must reproduce the false positive");
-    assert.equal(cardPair(measuredClear),false,"real browser geometry must disprove the estimated collision");
+    assert.equal(cardPair(potential),false,"calibrated estimate must preserve the 30px gap");
+    assert.equal(cardPair(measuredClear),false,"real browser geometry must confirm the clear gap");
     assert.deepEqual(service.getInvestigationGraph(project.id).positions,before,"layout reads must not move cards");
     placeCompact(-12);
     const measuredHit=await read("browser_dom",80);
+    const estimatedHit=await read("estimated",81);
     assert.ok(cardPair(measuredHit),"real browser must still report genuine collisions");
     console.log("FLOW_OVERLAP_COUNTEREXAMPLE="+JSON.stringify({actualHeight,estimate,gap,
       estimatedOverlap:cardPair(potential),actualOverlap:cardPair(measuredClear),actualCollision:cardPair(measuredHit)}));
-    assert.equal(potential.geometry.overlapVerification,"unverified");
-    assert.deepEqual(potential.overlapVerificationRequest,{tool:"questboard_get_flow_visual_layout",
+    assert.ok(cardPair(estimatedHit),"estimated layout must still detect the genuine collision fixture");
+    assert.equal(estimatedHit.geometry.overlapVerification,"unverified");
+    assert.deepEqual(estimatedHit.overlapVerificationRequest,{tool:"questboard_get_flow_visual_layout",
       arguments:{projectId:project.id,viewportWidth,geometryMode:"browser_dom"}});
     assert.equal(measuredClear.geometry.overlapVerification,"browser_dom_verified");
     assert.equal(measuredHit.geometry.overlapVerification,"browser_dom_verified");
@@ -453,6 +454,56 @@ try {
     if(oldCapturePort===undefined)delete process.env.QUESTBOARD_PORT;
     else process.env.QUESTBOARD_PORT=oldCapturePort;
   }
+  const calibration=service.createProject({name:"Flow height calibration"},actor);
+  const longKorean="서버프로그래밍팀에서발생하는네트워크연결복구문제를정확하게분석하고검증된결과를기록합니다";
+  const longEnglish="Compare the implementation and regression tests before changing the current behavior of the remote connection.";
+  const cases=[
+    ["empty",[]],["short",["Short item"]],["short-four",["One","Two","Three","Four"]],
+    ["english",[longEnglish]],["english-four",Array(4).fill(longEnglish)],
+    ["korean",[longKorean]],["korean-four",Array(4).fill(longKorean)],
+    ["mixed",Array(4).fill("연결 복구 타임라인 TCP relay frame pacing "+longKorean)],
+    ["identifier",["VeryLongIdentifierWithoutWhitespace".repeat(4)]],
+    ["overflow",Array(6).fill(longEnglish)],
+    ["wide-narrow",["WWW iii WWW iii WWW iii WWW iii WWW iii WWW iii WWW iii WWW iii"]],
+  ];
+  cases.push(
+    ["wide-boundary",Array(4).fill("W".repeat(21))],
+    ["wide-boundary-2",Array(4).fill("W".repeat(43))],
+    ["hangul-boundary",Array(4).fill("한".repeat(24))],
+    ["mixed-boundary",Array(4).fill("W".repeat(20)+"한")],
+    ["digits",Array(4).fill("8".repeat(33))],
+    ["narrow",Array(4).fill("i".repeat(68))],
+  );
+  const ids=new Map();
+  for(const [name,titles] of cases){
+    const n=service.createInvestigationNode({projectId:calibration.id,title:name},actor);
+    ids.set(n.id,name);
+    for(const title of titles)service.createInvestigationItem({nodeId:n.id,title},actor);
+  }
+  const expectedScene=flowLayoutScene(calibration.id,service.getInvestigationGraph(calibration.id),1440);
+  const actualScene=await measureFlowView(calibration.id,{viewportWidth:1440,viewportHeight:900,
+    baseUrl:"http://127.0.0.1:"+server.address().port});
+  assert.equal(actualScene.cards.length,cases.length);
+  const heights=actualScene.cards.map(c=>{
+    const estimate=expectedScene.elements.find(e=>e.entityId===c.entityId).height;
+    return {name:ids.get(c.entityId),actual:c.height,estimated:estimate,error:estimate-c.height};
+  });
+  console.log("FLOW_HEIGHT_MATRIX="+JSON.stringify(heights));
+  const arranged=service.arrangeProjectFlowLayout(calibration.id,{mode:"grid",columns:1},actor);
+  assert.ok(arranged.applied>0,"automatic arrangement must persist positions");
+  const arrangedScene=flowLayoutScene(calibration.id,service.getInvestigationGraph(calibration.id),1440);
+  const arrangedDom=await measureFlowView(calibration.id,{viewportWidth:1440,viewportHeight:900,
+    baseUrl:"http://127.0.0.1:"+server.address().port});
+  const actualArranged=withMeasuredFlowGeometry(arrangedScene,arrangedDom);
+  const actualOverlaps=actualArranged.overlaps.filter(o=>o.kind==="card_card");
+  const ordered=[...arrangedDom.cards].sort((a,b)=>a.y-b.y);
+  const gaps=ordered.slice(1).map((card,i)=>card.y-ordered[i].y-ordered[i].height);
+  console.log("FLOW_AUTO_LAYOUT_DOM="+JSON.stringify({applied:arranged.applied,
+    estimatedOverlaps:arrangedScene.overlaps.length,actualOverlaps:actualOverlaps.length,minGap:Math.min(...gaps)}));
+  assert.equal(actualOverlaps.length,0,"automatic layout must not produce real card collisions");
+  assert.ok(heights.reduce((sum,c)=>sum+Math.abs(c.error),0)/heights.length<=12,
+    "calibration must reduce mean absolute height error across varied titles");
+  assert.ok(heights.every(c=>Math.abs(c.error)<=30),"no fixture should exceed the requested 30px spacing");
   console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",initialFlowVisibleMs,firstVisibleWhileCodeMapLoading,refreshVisible,spinnerModes,result,locked,moved,
     resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
     capture:{source:capture.geometry.source,cards:capture.cards.length,groups:capture.groups.length},
