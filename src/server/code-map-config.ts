@@ -368,7 +368,9 @@ export function createConfiguredCodeMapService(
         || !Array.isArray(value.sourcePrefixes)
         || !value.sourcePrefixes.length || value.sourcePrefixes.length > 8
         || value.sourcePrefixes.some((prefix: unknown) => typeof prefix !== "string" || !prefix.length)
-        || typeof value.logsPath !== "string" || !value.logsPath.length)) {
+        || typeof value.logsPath !== "string" || !value.logsPath.length
+        || (value.indexStorePath !== undefined
+          && (typeof value.indexStorePath !== "string" || !value.indexStorePath.length)))) {
         throw new Error("Invalid QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS");
       }
       supplementalBuilds = parsed as NonNullable<SourceKitLspProviderOptions["supplementalBuilds"]>;

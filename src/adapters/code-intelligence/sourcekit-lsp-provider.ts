@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -565,6 +565,8 @@ export interface SourceKitLspProviderOptions {
     sourcePrefixes: readonly string[];
     /** An existing .xcactivitylog file or a directory containing such logs. */
     logsPath: string;
+    /** Absolute compiler index store for logs archived outside DerivedData/Logs/Build. */
+    indexStorePath?: string;
   }[];
   /** Trusted host executable, never a command read from the indexed repository. */
   buildServerExecutable?: string;
@@ -625,14 +627,20 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
       try {
         // The Xcode build server is scheme-scoped. Never replace the primary
         // project's buildServer.json or compiler-index cache.
-        const originalBsp = JSON.parse(await readFile(join(root, "buildServer.json"), "utf8")) as {
-          build_root?: string; indexStorePath?: string;
-        };
-        const indexStorePath = originalBsp.build_root
-          ? join(originalBsp.build_root, "Index.noindex", "DataStore")
-          : originalBsp.indexStorePath;
-        if (!indexStorePath || !isAbsolute(indexStorePath))
-          throw new Error("Supplemental Swift context requires an absolute Xcode index store");
+        const context = contexts[i]!;
+        const logRoot = await realpath(resolve(root, context.logsPath));
+        const logDirectory = (await stat(logRoot)).isDirectory();
+        const buildLogs = logDirectory ? logRoot : dirname(logRoot);
+        // Resolve legacy symlinks before choosing the scheme's own index.
+        const conventionalStore = basename(buildLogs) === "Build"
+          && basename(dirname(buildLogs)) === "Logs"
+          ? join(dirname(dirname(buildLogs)), "Index.noindex", "DataStore") : undefined;
+        const configuredStore = context.indexStorePath ?? conventionalStore;
+        if (!configuredStore || !isAbsolute(configuredStore))
+          throw new Error("Supplemental Swift context requires its own absolute Xcode index store (indexStorePath for archived logs)");
+        const indexStorePath = await realpath(configuredStore);
+        if (!(await stat(indexStorePath)).isDirectory())
+          throw new Error("Supplemental Swift index store is not a directory");
         await writeFile(join(workspace, "buildServer.json"), JSON.stringify({
           name: "xcode build server", version: "1.3.0", bspVersion: "2.2.0",
           languages: ["swift"], argv: [this.#options.buildServerExecutable ?? "xcode-build-server"],
@@ -645,9 +653,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         }
         // Parsing is read-only with respect to the source project. A disposable
         // compiler database is generated inside the isolated LSP workspace.
-        const logRoot = isAbsolute(contexts[i]!.logsPath)
-          ? resolve(contexts[i]!.logsPath) : resolve(root, contexts[i]!.logsPath);
-        const logFiles = (await stat(logRoot)).isDirectory()
+        const logFiles = logDirectory
           ? (await readdir(logRoot)).filter(name => name.endsWith(".xcactivitylog"))
             .map(name => join(logRoot, name))
           : [logRoot];

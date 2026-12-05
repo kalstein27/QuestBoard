@@ -677,8 +677,10 @@ test("Swift supplemental Xcode context preserves original paths and source-prove
     const executable = await swiftLspFixture(root);
     await writeFile(join(root, "buildServer.json"), JSON.stringify({ build_root: root }));
     await mkdir(join(root, "MacHost"));
-    await mkdir(join(root, "MacLogs"));
-    await writeFile(join(root, "MacLogs", "mac.xcactivitylog"), "mock log");
+    await mkdir(join(root, "MacDerived", "Logs", "Build"), { recursive: true });
+    await mkdir(join(root, "MacDerived", "Index.noindex", "DataStore"), { recursive: true });
+    await symlink(join(root, "MacDerived"), join(root, "MacAlias"));
+    await writeFile(join(root, "MacDerived", "Logs", "Build", "mac.xcactivitylog"), "mock log");
     await writeFile(join(root, "B.swift"), "func target() {}\n");
     await writeFile(join(root, "MacHost", "A.swift"),
       "struct Controller {\nfunc caller() { target(); target() }\n}\n");
@@ -687,6 +689,10 @@ test("Swift supplemental Xcode context preserves original paths and source-prove
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "parse") process.exit(3);
+const path = require("node:path");
+const bsp = JSON.parse(fs.readFileSync(path.join(path.dirname(args[args.indexOf("-o") + 1]), "buildServer.json"), "utf8"));
+const expected = path.join(path.dirname(path.dirname(path.dirname(args[args.indexOf("-l") + 1]))), "Index.noindex", "DataStore");
+if (bsp.indexStorePath !== expected) process.exit(4);
 fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify([{ module_name: "MacHost" }]));
 `, { mode: 0o700 });
     const observed: string[] = [];
@@ -695,7 +701,7 @@ fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify([{ module_name: "M
       inventory: { listFiles: async () => [
         { path: "B.swift" }, { path: "MacHost/A.swift" },
       ] },
-      supplementalBuilds: [{ sourcePrefixes: ["MacHost/"], logsPath: "MacLogs" }],
+      supplementalBuilds: [{ sourcePrefixes: ["MacHost/"], logsPath: "MacAlias/Logs/Build" }],
       onFileResult: result => observed.push(result.path),
     }).indexProject({ projectId: "multi-context", rootPath: root });
     assert.equal(graph.rootPath, root);
@@ -724,6 +730,7 @@ test("Swift supplemental build without compiler records fails closed", async () 
     await writeFile(join(root, "buildServer.json"), JSON.stringify({ build_root: root }));
     await mkdir(join(root, "MacHost"));
     await mkdir(join(root, "MacLogs"));
+    await mkdir(join(root, "MacIndex"), { recursive: true });
     await writeFile(join(root, "MacLogs", "empty.xcactivitylog"), "empty");
     await writeFile(join(root, "B.swift"), "func target() {}\n");
     await writeFile(join(root, "MacHost", "A.swift"), "struct Controller {\nfunc caller() {}\n}\n");
@@ -738,7 +745,7 @@ fs.writeFileSync(args[args.indexOf("-o") + 1], "[]");
       inventory: { listFiles: async () => [
         { path: "B.swift" }, { path: "MacHost/A.swift" },
       ] },
-      supplementalBuilds: [{ sourcePrefixes: ["MacHost/"], logsPath: "MacLogs" }],
+      supplementalBuilds: [{ sourcePrefixes: ["MacHost/"], logsPath: "MacLogs", indexStorePath: join(root, "MacIndex") }],
     }).indexProject({ projectId: "no-mac-flags", rootPath: root }), (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.equal((error as Error & { code?: string }).code, "code_map_semantic_index_failed");
