@@ -1,0 +1,36 @@
+# QuestBoard Performance Guidelines
+
+QuestBoard is a local-first human–AI work-continuity product. Performance is measured by how quickly a person can understand and manipulate Goal / Now / Next, and how cheaply a new agent can recover and continue the same task. The product direction in `docs/QUESTBOARD-PROJECT-PLAN.ko.md`, the data/adapter invariants in `docs/architecture/FOUNDATION.md`, and `AGENTS.md` remain authoritative.
+
+## Performance precedence and non-negotiable contracts
+
+- Preserve correctness, canonical Task state, atomic Task + Activity mutations, durable idempotency receipts, CAS/retry behavior, project/database identity, authorization and private-network boundaries, cancellation, stale-generation rejection, and independent provider-neutral adapters. A Claim is **not** a lock or authorization.
+- Within those contracts, choose by **end-to-end user outcome**, not lines of code or the size of a change. Prefer higher responsiveness, lower tail latency, bounded CPU/memory/IO and interference even if an evidence-backed redesign adds code. When performance is equivalent, prefer fewer owners, layers, copies, states and maintenance obligations.
+- First **avoid unnecessary work**, then **reuse necessary work and existing owners**, then consider a structural change. Do not create caches, workers, polling loops, event buses, queues, timers, or abstractions merely because their names suggest performance.
+- A source-proven unnecessary synchronous write, repeated traversal, allocation, redundant publication, or wrong-owner operation can be removed without waiting for a hardware profile. Hypotheses need a concrete cost path, counterexample and smallest distinguishing regression/benchmark. Do not invent improvement numbers.
+
+## Review the full operation and every competing owner
+
+For each hot operation, trace input → state/owner → compute/DB/IO → serialization or IPC → DOM/consumer → completion/retry/cancel. Account for frequency; synchronous waits; allocations, retained objects and copies; traversal/formatting; layout reads/writes; queue occupancy; locks/transactions; task/process spawning; wakeups; diagnostics and logging; stale results; and what other work shares the same event loop, CPU, memory and disk. Inspect cold start, steady pan/zoom, idle, large graph, refresh/indexing, overload, cancel, reconnect and agent handoff.
+
+- **Browser/UI:** Pointer pan, pinch, drag and selection must not synchronously persist, rebuild the entire board, rescan the graph, recreate unrelated DOM or run diagnostic formatting for each input sample. Keep canonical graph/positions separate from transient viewport presentation. Coalesce only replaceable visual updates at the appropriate frame boundary; preserve discrete actions, final viewport persistence, keyboard/accessibility behavior, selected/focused identity and existing Flow routing/LOD contracts. Avoid repeated forced layout: batch reads before writes and retain valid geometric work when inputs are unchanged. Unchanged state should cause no UI work.
+- **Flow graph:** Reuse group ancestry/descendant, membership, Task status, code-lens and edge geometry results within one consistent snapshot where justified. Guard stale data and invalidate only on the responsible mutation. Bound work by visible/selected context when semantics allow it. Do not discard valid edges or silently change saved geometry, graph identities, undo/redo, collapse or drill-down behavior to make a benchmark pass.
+- **MCP/API/SQLite:** Goal/Now/Next/Blocker/Guardrail Resume Capsule is the default minimum read; load Activity, Investigation, Flow or Code Map only when required. Avoid broad payloads and repeated conversion when a bounded request suffices. Keep synchronous SQLite transactions short, atomic and single-owner. Never move SQL into HTTP, CLI, Web or MCP. Preserve exact retry receipts and independent caller progress under refresh/indexing. A split API, worker or cache is worthwhile only if the measured whole request/interaction improves without adding stale-state or sequencing failures.
+- **Code Map:** Use existing background index and isolated-read boundaries; no extra full indexes, daemon event-loop blocking or unbounded graph/SCIP decoding in ordinary work-resume paths. Reject obsolete generation/invalid project/provider/snapshot inputs before expensive work, preserving last-good, provenance and exact identity. Limit outputs, concurrent reads, retained snapshots, IPC size, heap peaks and lifetimes. Optimize copies, deserialization and allocations only after identifying whether the current isolation/reuse path already solves the problem.
+- **Diagnostics and memory:** Normal operation must not do diagnostic-only scans, strings, synchronous disk logging or unnecessary clocks. Inspection modes remain bounded and opt-in. Review who retains large DOM trees, arrays, objects, buffers and snapshot copies, and when destruction runs; a seemingly O(1) clear may release expensive resources. Reuse storage only when it lowers total allocations/peak RSS without stale references or new retention.
+
+## Evidence and completion
+
+- Compare the full user interaction: input-to-paint and frame gaps, first usable board/Resume read, p50/p95/p99 and worst stalls, request payload/CPU time, daemon event-loop delay, SQLite contention, cache/worker memory peaks and impact on simultaneous unrelated operations. Use representative small and large graphs, idle and active conditions; do not optimize only a local average.
+- Start with existing browser tests and the 360-node Flow performance fixture in `scripts/flow-ui-chrome-e2e.mjs`. Isolate a relevant test instead of routinely rerunning the full suite. Record workload, counts, device/runtime, measurement boundary and limitations; one synthetic DOM test does not prove real mobile touch responsiveness.
+- Separate (1) source-confirmed eliminated work/invariant, (2) regression test, (3) build/static checks, (4) comparable microbenchmark, and (5) actual end-to-end/browser/device evidence. A passing build is not a performance sign-off. Inspect adverse cancellation, concurrent mutation, stale completions, focus/keyboard, geometry, memory release and database identity where the change touches them.
+- Deep-review one bounded stage from producer to consumer, fix its proven costs, verify the closest relevant boundary and stop when the original goal is met. No speculative second systems, endless instrumentation or unrelated refactors. Preserve pre-existing dirty files. Document remaining risks and the next stage in minimal Goal / Now / Next form. Commit, push, operational activation and deployment require separate explicit authorization.
+
+## Current review order (not a mandate to build speculative features)
+
+1. Flow pan/pinch/zoom response and persistence/layout work.
+2. Flow group/edge large-graph traversal and repaint cost.
+3. MCP/SQLite Task Resume and graph retrieval/payload under concurrency.
+4. Code Map isolated indexing, snapshot/IPC memory and fallback behavior.
+
+Order may change if concrete evidence shows a higher-impact blocker. TouchPilot-specific BLE/video/FPS/radio and MainActor rules do not transfer literally; the equivalent QuestBoard owner is the browser main thread, Node daemon event loop, database transaction or isolated Code Map worker.

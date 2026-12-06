@@ -1,0 +1,5 @@
+{
+  "excludePrefixes": [
+    "scripts/questboard-php-scip-lexical-scopes.php"
+  ]
+}

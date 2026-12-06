@@ -1,0 +1,435 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
+import type {
+  CodeGraphSnapshot,
+  CodeIndexRequest,
+  CodeIntelligenceCapabilities,
+  CodeIntelligenceProvider,
+  PhpNativeSelectionMode,
+} from "../../application/code-intelligence.js";
+import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
+import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
+import { extractPhpLexicalScopes, phpFileStaticReturnContext, type PhpParseFailure } from "./php-lexical-scopes.js";
+import { FileSystemCodeFileInventory } from "./file-inventory.js";
+import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "./scip-normalizer.js";
+
+export interface ScipProcessRunOptions {
+  cwd: string;
+}
+
+export interface ScipProcessRunResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+export interface ScipProcessRunner {
+  run(executable: string, args: readonly string[], options: ScipProcessRunOptions): Promise<ScipProcessRunResult>;
+}
+
+export interface ExecFileScipProcessRunnerOptions {
+  maxBufferBytes?: number;
+}
+
+export class ExecFileScipProcessRunner implements ScipProcessRunner {
+  readonly #maxBufferBytes: number;
+
+  constructor(options: ExecFileScipProcessRunnerOptions = {}) {
+    // Only diagnostic stdout/stderr is buffered. The actual SCIP index is a
+    // file, so allowing 128MiB of log output needlessly amplifies memory peaks.
+    this.#maxBufferBytes = options.maxBufferBytes ?? 8 * 1024 * 1024;
+  }
+
+  async run(executable: string, args: readonly string[], options: ScipProcessRunOptions): Promise<ScipProcessRunResult> {
+    return await new Promise<ScipProcessRunResult>((resolve, reject) => {
+      execFile(
+        executable,
+        [...args],
+        {
+          cwd: options.cwd,
+          env: process.env,
+          maxBuffer: this.#maxBufferBytes,
+          windowsHide: true,
+        },
+        (error, stdout, stderr) => {
+          const result: ScipProcessRunResult = {
+            stdout: String(stdout),
+            stderr: String(stderr),
+            exitCode: typeof error?.code === "number" ? error.code : error ? 1 : 0,
+          };
+          if (error) {
+            reject(new ScipProcessError(executable, args, result, error));
+            return;
+          }
+          resolve(result);
+        },
+      );
+    });
+  }
+}
+
+export class ScipProcessError extends Error {
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly result: ScipProcessRunResult;
+
+  constructor(executable: string, args: readonly string[], result: ScipProcessRunResult, cause?: unknown) {
+    super(`SCIP command failed (${result.exitCode}): ${executable} ${args.join(" ")}`, { cause });
+    this.name = "ScipProcessError";
+    this.executable = executable;
+    this.args = [...args];
+    this.result = result;
+  }
+}
+
+export interface ScipTypeScriptProviderOptions {
+  storageRoot: string;
+  indexerExecutable?: string;
+  indexReader?: ScipIndexReader;
+  graphLoader?: ScipGraphLoader;
+  now?: () => string;
+}
+
+export interface ScipIndexReader {
+  read(indexPath: string): Promise<ScipJsonIndex>;
+}
+
+export interface ScipGraphLoadInput {
+  indexPath: string;
+  request: CodeIndexRequest;
+  indexedAt: string;
+  providerId: string;
+  indexArtifactSha256?: string | undefined;
+  /** For scip-php: first-party PHP paths within Composer semantic scope. */
+  eligiblePhpPaths?: readonly string[];
+  /** All first-party PHP-shaped files, including out-of-scope templates and scripts. */
+  discoveredPhpPaths?: readonly string[];
+  /** How the native PHP executable was actually invoked. */
+  phpNativeSelectionMode?: PhpNativeSelectionMode;
+}
+
+export interface ScipGraphLoader {
+  load(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot>;
+}
+
+interface BundledScipDecoder {
+  Index: {
+    deserializeBinary(bytes: Uint8Array): { toObject(): unknown };
+  };
+}
+
+const require = createRequire(import.meta.url);
+
+interface GoogleProtobufBinaryReader {
+  readPackedInt32?: () => number[];
+  readPackedEnum?: () => number[];
+  readPackableInt32Into?: (values: number[]) => void;
+  readPackableEnumInto?: (values: number[]) => void;
+}
+
+interface GoogleProtobufRuntime {
+  BinaryReader?: { prototype?: GoogleProtobufBinaryReader };
+}
+
+function installGoogleProtobufV4Compatibility(): void {
+  const runtime = require("google-protobuf") as GoogleProtobufRuntime;
+  const prototype = runtime.BinaryReader?.prototype;
+  if (!prototype) throw new Error("google-protobuf BinaryReader is unavailable");
+
+  if (typeof prototype.readPackedInt32 !== "function") {
+    if (typeof prototype.readPackableInt32Into !== "function") {
+      throw new Error("google-protobuf runtime does not support packed int32 decoding");
+    }
+    prototype.readPackedInt32 = function readPackedInt32Compat(this: GoogleProtobufBinaryReader): number[] {
+      const values: number[] = [];
+      this.readPackableInt32Into!(values);
+      return values;
+    };
+  }
+
+  if (typeof prototype.readPackedEnum !== "function") {
+    if (typeof prototype.readPackableEnumInto !== "function") {
+      throw new Error("google-protobuf runtime does not support packed enum decoding");
+    }
+    prototype.readPackedEnum = function readPackedEnumCompat(this: GoogleProtobufBinaryReader): number[] {
+      const values: number[] = [];
+      this.readPackableEnumInto!(values);
+      return values;
+    };
+  }
+}
+
+let bundledScipDecoderPromise: Promise<BundledScipDecoder> | undefined;
+
+async function bundledScipDecoder(): Promise<BundledScipDecoder> {
+  bundledScipDecoderPromise ??= (async () => {
+    installGoogleProtobufV4Compatibility();
+    const decoderPath = require.resolve("@sourcegraph/scip-typescript/dist/src/scip.js");
+    const module = await import(pathToFileURL(decoderPath).href) as {
+      scip?: BundledScipDecoder;
+      default?: { scip?: BundledScipDecoder };
+    };
+    const decoder = module.scip ?? module.default?.scip;
+    if (!decoder?.Index?.deserializeBinary) {
+      throw new Error("Bundled scip-typescript decoder is unavailable");
+    }
+    return decoder;
+  })();
+  return await bundledScipDecoderPromise;
+}
+
+export class BundledScipIndexReader implements ScipIndexReader {
+  async read(indexPath: string): Promise<ScipJsonIndex> {
+    const decoder = await bundledScipDecoder();
+    const raw = decoder.Index.deserializeBinary(readFileSync(indexPath)).toObject();
+    return parseScipJsonIndex(raw);
+  }
+}
+
+/** scip-php can emit Windows absolute/backslash paths despite SCIP's relative-path contract. */
+export function normalizePhpScipDocumentPaths(
+  index: ScipJsonIndex, rootPath: string, discoveredPaths: readonly string[] = [],
+): ScipJsonIndex {
+  const windowsRoot = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(rootPath);
+  if (!windowsRoot) return index;
+  const inventory = new Map<string, string | null>();
+  for (const path of discoveredPaths) {
+    const key = path.toLowerCase();
+    inventory.set(key, inventory.has(key) && inventory.get(key) !== path ? null : path);
+  }
+  const documents = index.documents.map(document => {
+    const raw = document.relativePath;
+    const relativePath = (win32.isAbsolute(raw) ? win32.relative(rootPath, raw) : raw)
+      .replaceAll("\\", "/").replace(/^\.\//, "");
+    if (!relativePath || /^[A-Za-z]:/.test(relativePath) || relativePath.startsWith("/")
+      || relativePath.split("/").some(part => !part || part === "." || part === "..")
+      || /[\u0000-\u001f]/.test(relativePath)) {
+      throw new Error("SCIP PHP document path is not safely relative to the project root");
+    }
+    const path = inventory.get(relativePath.toLowerCase()) ?? relativePath;
+    return path === raw ? document : { ...document, relativePath: path };
+  });
+  return { ...index, documents };
+}
+
+export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot> {
+  const nativeIndex = await new BundledScipIndexReader().read(input.indexPath);
+  let index = input.providerId === "scip-php"
+    ? normalizePhpScipDocumentPaths(nativeIndex, input.request.rootPath, input.discoveredPhpPaths)
+    : nativeIndex;
+  const nativePaths = index.documents.map((document) => document.relativePath);
+  const failures: PhpParseFailure[] = [];
+  const strictSetting = process.env.QUESTBOARD_CODE_MAP_PHP_STRICT?.trim();
+  if (input.providerId === "scip-php" && strictSetting && strictSetting !== "0" && strictSetting !== "1")
+    throw new Error("QUESTBOARD_CODE_MAP_PHP_STRICT must be 0 or 1");
+  const lexicalOptions = { strict: strictSetting === "1",
+    onFailures: (items: readonly PhpParseFailure[]) => { for (const item of items) failures.push(item); } };
+  const phpLexicalScopes = input.providerId === "scip-php"
+    ? await extractPhpLexicalScopes(input.request.rootPath, nativePaths, lexicalOptions)
+    : undefined;
+  const nativeSet = new Set(nativePaths);
+  const syntaxOnlyPaths = input.providerId === "scip-php"
+    ? (input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? []).filter((path) =>
+        path.toLowerCase().endsWith(".php") && !path.toLowerCase().endsWith(".blade.php")
+        && !nativeSet.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths))
+    : [];
+  // Reuse native factory signatures, never reparse the entire native set.
+  const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.length
+    ? phpFileStaticReturnContext(phpLexicalScopes) : undefined;
+  const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
+    ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, {
+        ...lexicalOptions, ...(fileStaticReturns ? { fileStaticReturns } : {}),
+      })
+    : undefined;
+  if (failures.length) {
+    const failed = new Set(failures.map(item => item.path));
+    // Do not publish definitions or call evidence originating in failed documents.
+    index = { ...index, documents: index.documents.filter(document => !failed.has(document.relativePath)) };
+    const firstParty = new Set(input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? [...nativePaths, ...syntaxOnlyPaths]);
+    const included = (path: string) => firstParty.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths);
+    const attempted = [...nativePaths, ...syntaxOnlyPaths].filter(included);
+    const nativeFirstParty = nativePaths.filter(included);
+    // A partial pass must retain some first-party evidence. Dependency
+    // documents cannot disguise a complete loss of project PHP evidence.
+    if ((attempted.length && attempted.every(path => failed.has(path)))
+      || (nativeFirstParty.length && nativeFirstParty.every(path => failed.has(path)))) {
+      const first = failures.find(item => included(item.path))!;
+      throw new Error("All first-party PHP documents in the affected pass failed: "
+        + first.path + ":" + first.line + ": " + first.message);
+    }
+  }
+  return normalizeScipGraph({
+    projectId: input.request.projectId,
+    rootPath: input.request.rootPath,
+    indexedAt: input.indexedAt,
+    index,
+    sourceTextByPath: readIndexedSourceText(input.request.rootPath, index),
+    ...(input.request.excludedPaths ? { excludedPaths: input.request.excludedPaths } : {}),
+    ...(input.eligiblePhpPaths ? { phpEligibleFilePaths: input.eligiblePhpPaths } : {}),
+    ...(input.discoveredPhpPaths ? { phpDiscoveredFilePaths: input.discoveredPhpPaths } : {}),
+    ...(input.phpNativeSelectionMode ? { phpNativeSelectionMode: input.phpNativeSelectionMode } : {}),
+    ...(phpLexicalScopes ? { phpLexicalScopes } : {}),
+    ...(phpSyntaxOnlyScopes ? { phpSyntaxOnlyScopes } : {}),
+    ...(failures.length ? { phpParseFailures: failures } : {}),
+    providerId: input.providerId,
+    indexArtifactSha256: input.indexArtifactSha256,
+  });
+}
+
+/** Only the actual provider output bytes qualify as a native artifact digest. */
+export function scipArtifactSha256(indexPath: string): string | undefined {
+  if (!existsSync(indexPath)) return undefined;
+  // Streaming the hash in fixed chunks avoids a second entire SCIP binary
+  // buffer at the exact moment the indexer/decoder may already use peak RSS.
+  const digest = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(128 * 1024);
+  const descriptor = openSync(indexPath, "r");
+  try {
+    let bytesRead: number;
+    do {
+      bytesRead = readSync(descriptor, buffer, 0, buffer.length, null);
+      if (bytesRead > 0) digest.update(buffer.subarray(0, bytesRead));
+    } while (bytesRead > 0);
+    return digest.digest("hex");
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+export class WorkerScipGraphLoader implements ScipGraphLoader {
+  async load(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot> {
+    return await new Promise<CodeGraphSnapshot>((resolvePromise, reject) => {
+      const worker = new Worker(new URL("./scip-normalizer-worker.js", import.meta.url), {
+        workerData: input,
+      });
+      let settled = false;
+      worker.once("message", (message: { ok: true; graph: CodeGraphSnapshot } | { ok: false; error: string }) => {
+        settled = true;
+        if (message.ok) resolvePromise(message.graph);
+        else reject(new Error(message.error));
+      });
+      worker.once("error", (error) => {
+        settled = true;
+        reject(error);
+      });
+      worker.once("exit", (code) => {
+        if (!settled) reject(new Error(`SCIP normalization worker exited before returning a result (code ${code})`));
+      });
+    });
+  }
+}
+
+export function indexDirectory(storageRoot: string, request: CodeIndexRequest): string {
+  const digest = createHash("sha256")
+    .update(`${request.projectId}\0${request.rootPath}`)
+    .digest("hex")
+    .slice(0, 20);
+  return join(storageRoot, `${request.projectId.replace(/[^A-Za-z0-9._-]/g, "_")}-${digest}`);
+}
+
+async function writeJavaScriptOverlayProject(
+  outputDirectory: string,
+  request: CodeIndexRequest,
+): Promise<string | undefined> {
+  if (!existsSync(request.rootPath)) return undefined;
+  const inventory = await new FileSystemCodeFileInventory().listFiles(request.rootPath);
+  const files = inventory
+    .filter((entry) => inferCodeLanguageFromPath(entry.path) === "javascript")
+    .map((entry) => resolve(request.rootPath, entry.path));
+  if (files.length === 0) return undefined;
+
+  const configPath = join(outputDirectory, "javascript-overlay.tsconfig.json");
+  writeFileSync(
+    configPath,
+    `${JSON.stringify({
+      compilerOptions: {
+        allowJs: true,
+        checkJs: false,
+        noEmit: true,
+        skipLibCheck: true,
+      },
+      files,
+    }, null, 2)}\n`,
+    "utf8",
+  );
+  return configPath;
+}
+
+
+export function readIndexedSourceText(rootPath: string, index: ScipJsonIndex): ReadonlyMap<string, string> {
+  const root = resolve(rootPath);
+  const sources = new Map<string, string>();
+  for (const document of index.documents) {
+    const sourcePath = resolve(root, document.relativePath);
+    const relativeToRoot = relative(root, sourcePath);
+    if (relativeToRoot === ".." || relativeToRoot.startsWith(`..${sep}`) || isAbsolute(relativeToRoot)) continue;
+    try {
+      sources.set(document.relativePath, readFileSync(sourcePath, "utf8"));
+    } catch {
+      // Source enrichment is supplemental. SCIP graph normalization remains usable when a file disappears mid-index.
+    }
+  }
+  return sources;
+}
+
+export class ScipTypeScriptCodeIntelligenceProvider implements CodeIntelligenceProvider {
+  readonly providerId = "scip-typescript";
+  readonly capabilities: CodeIntelligenceCapabilities = {
+    incrementalIndexing: false,
+    impactAnalysis: false,
+    callTrace: true,
+  };
+
+  readonly #runner: ScipProcessRunner;
+  readonly #storageRoot: string;
+  readonly #indexerExecutable: string;
+  readonly #indexReader: ScipIndexReader;
+  readonly #graphLoader: ScipGraphLoader | undefined;
+  readonly #now: () => string;
+
+  constructor(runner: ScipProcessRunner, options: ScipTypeScriptProviderOptions) {
+    if (!options.storageRoot.trim()) throw new Error("SCIP storageRoot must not be empty");
+    this.#runner = runner;
+    this.#storageRoot = options.storageRoot;
+    this.#indexerExecutable = options.indexerExecutable?.trim() || "scip-typescript";
+    this.#indexReader = options.indexReader ?? new BundledScipIndexReader();
+    this.#graphLoader = options.graphLoader ?? (options.indexReader ? undefined : new WorkerScipGraphLoader());
+    this.#now = options.now ?? (() => new Date().toISOString());
+  }
+
+  async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
+    if (!request.rootPath.trim()) throw new Error("SCIP rootPath must not be empty");
+    const outputDirectory = indexDirectory(this.#storageRoot, request);
+    const indexPath = join(outputDirectory, "index.scip");
+    mkdirSync(dirname(indexPath), { recursive: true });
+    const javascriptOverlayProject = await writeJavaScriptOverlayProject(outputDirectory, request);
+    const projectArgs = javascriptOverlayProject ? [".", javascriptOverlayProject] : [];
+
+    await this.#runner.run(
+      this.#indexerExecutable,
+      ["index", "--output", indexPath, ...projectArgs],
+      { cwd: request.rootPath },
+    );
+    const indexedAt = this.#now();
+    const indexArtifactSha256 = scipArtifactSha256(indexPath);
+    if (this.#graphLoader) {
+      return await this.#graphLoader.load({ indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256 });
+    }
+    const index = await this.#indexReader.read(indexPath);
+    return normalizeScipGraph({
+      projectId: request.projectId,
+      rootPath: request.rootPath,
+      indexedAt,
+      index,
+      sourceTextByPath: readIndexedSourceText(request.rootPath, index),
+      ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
+      providerId: this.providerId,
+      indexArtifactSha256,
+    });
+  }
+}

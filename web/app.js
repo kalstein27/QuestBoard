@@ -1,0 +1,7443 @@
+const STATUSES = [
+  ["inbox", "Inbox"],
+  ["planned", "Planned"],
+  ["ready", "Ready"],
+  ["in_progress", "In Progress"],
+  ["blocked", "Blocked"],
+  ["review", "Review"],
+  ["done", "Done"],
+];
+
+const PRIORITIES = ["low", "normal", "high", "urgent"];
+const ARTIFACT_TYPES = ["file", "url", "commit", "screenshot", "operation", "log", "other"];
+const CODE_MAP_TREE_PAGE_SIZE = 80;
+const FLOW_CODE_LENS_SCOPE_LIMIT = 40;
+const FLOW_CODE_LENS_INLINE_LIMIT = 6;
+
+const state = {
+  projects: [],
+  projectId: null,
+  viewMode: loadViewMode(),
+  hideCompleted: loadHideCompleted(),
+  seenDoneTaskIds: new Set(),
+  seenDoneProjectId: null,
+  taskHierarchy: null,
+  tasks: [],
+  claims: new Map(),
+  selectedTaskId: null,
+  activities: [],
+  artifacts: [],
+  relations: [],
+  projectArtifacts: [],
+  projectRelations: [],
+  investigationGraphNodes: [],
+  investigationGraphItems: [],
+  investigationItemLinks: [],
+  investigationItemTaskLinks: [],
+  flowWorkGroups: [],
+  flowWorkGroupMemberships: [],
+  flowPresentation: null,
+  flowMapLod: null,
+  flowLodAnimations: new Map(),
+  flowMapLabelCandidates: null,
+  flowMapLabelNodes: new Map(),
+  flowMapLabelFrame: 0,
+  flowMapLabelContext: null,
+  flowFoldDepth: "saved",
+  flowMiniMap: null,
+  flowTraceDepth: 1,
+  flowTraceCardKey: null,
+  flowTraceCache: null,
+  flowDrillStack: [],
+  flowIsolated: false,
+  flowZoomPreset: loadFlowZoomPreset(),
+  flowDetailOverride: typeof location !== "undefined" ? (["overview", "cards", "full", "map"].includes(new URLSearchParams(location.search).get("flowDetail")) ? new URLSearchParams(location.search).get("flowDetail") : null) : null,
+  boardPositions: new Map(),
+  displayPositions: new Map(),
+  investigationZoom: loadInvestigationZoom(),
+  investigationPan: loadInvestigationPan(),
+  investigationViewportMeta: loadInvestigationViewportMeta(),
+  investigationPointers: new Map(),
+  investigationGesture: null,
+  investigationUndo: [],
+  investigationRedo: [],
+  investigationHistoryBusy: false,
+  flowEditMode: false,
+  selectedInvestigationNodeId: null,
+  selectedFlowGroupId: null,
+  flowCodeLensEnabled: false,
+  flowCodeFocus: { groupId: null, taskId: null, codeNodeId: null },
+  agentFocus: null,
+  agentFocusMode: "paused",
+  agentFocusLastAppliedAt: null,
+  agentFocusPollTimer: null,
+  agentFocusApplying: false,
+  taskDrawerOwner: null,
+  codeMap: { enabled: false, available: false, indexed: false, graph: null, projection: null, mode: null },
+  codeMapSubsystems: null,
+  codeMapSubsystemPaging: { subsystems: false, relations: false },
+  codeMapSubsystemSelected: null,
+  codeMapSubsystemEvidence: null,
+  codeMapSubsystemError: null,
+  codeMapLoading: false,
+  codeMapRequestVersion: 0,
+  codeMapIndexError: null,
+  selectedCodeMapDetail: null,
+  codeMapInspectorData: null,
+  codeMapInspectorLoading: false,
+  codeMapNavigationHistory: [],
+  codeMapExpandedTreeKeys: new Set(),
+  codeMapTreeVisibleCounts: new Map(),
+  codeMapLazyTreePages: new Map(),
+  codeMapLazyTreeLoading: new Set(),
+  codeMapLazyTreeChildren: new Map(),
+  codeMapLazyTreeError: null,
+  codeMapSearchResults: null,
+  codeMapSearchLoading: false,
+  codeMapSearchTimer: null,
+  codeMapSearchAbort: null,
+  codeMapSyncPreview: null,
+  codeMapSyncResult: null,
+  codeMapSyncLoading: false,
+  codeMapSyncFocusNodeIds: [],
+  codeMapSyncFocusDeadline: 0,
+  codeMapSyncFocusCentered: false,
+  sourceStructure: { projectId: null, page: null, offset: 0, pathPrefix: "", selected: new Set(),
+    preview: null, loading: false, error: null, requestVersion: 0, readAbort: null },
+  actor: loadActor(),
+  busy: false,
+  boardError: null,
+  boardLoadedProjectId: null,
+  boardLoadVersion: 0,
+};
+
+const el = {};
+
+window.addEventListener("DOMContentLoaded", () => {
+  collectElements();
+  populateStaticOptions();
+  bindEvents();
+  renderActor();
+  void boot();
+});
+
+function collectElements() {
+  [
+    "project-select", "new-project-button", "new-task-button", "refresh-button", "hide-completed-control", "hide-completed-toggle", "unseen-done-count",
+    "actor-id", "actor-provider", "save-actor-button", "board-loading", "board-empty", "board-error", "board-error-message", "board-error-retry",
+    "project-empty", "quest-board", "kanban-board", "empty-new-task-button", "empty-new-project-button",
+    "investigation-board", "investigation-canvas", "investigation-groups", "investigation-edges", "investigation-nodes",
+    "investigation-controls", "investigation-edit-mode", "investigation-undo", "investigation-redo", "investigation-zoom-out", "investigation-code-lens",
+    "investigation-zoom-reset", "investigation-zoom-in", "investigation-fit", "investigation-add-node", "investigation-add-group",
+    "investigation-inspector", "investigation-inspector-title", "investigation-inspector-body", "investigation-inspector-close",
+    "code-map-board", "code-map-status", "code-map-refresh", "code-map-scope", "code-map-scope-dialog", "code-map-scope-form", "code-map-excluded-paths", "code-map-sync", "source-structure-open", "code-map-content",
+    "code-map-search", "code-map-kind-filter", "code-map-language-filter", "code-map-back",
+    "code-map-inspector", "code-map-inspector-kicker", "code-map-inspector-title", "code-map-inspector-body", "code-map-inspector-close",
+    "code-map-sync-dialog", "code-map-sync-close", "code-map-sync-body", "code-map-sync-recreate-row",
+    "code-map-sync-recreate-detached", "code-map-sync-open-investigation", "code-map-sync-apply",
+    "source-structure-dialog", "source-structure-close", "source-structure-path", "source-structure-search",
+    "source-structure-status", "source-structure-candidates", "source-structure-prev",
+    "source-structure-page", "source-structure-next", "source-structure-preview",
+    "source-structure-result", "source-structure-apply",
+    "workspace-title", "workspace-context", "workspace-nav", "agent-focus-control", "agent-focus-status",
+    "agent-focus-follow", "agent-focus-free", "agent-focus-return",
+    "task-drawer", "drawer-status", "drawer-title", "drawer-body", "close-drawer-button",
+    "drawer-scrim", "task-dialog", "task-form", "task-dialog-title", "task-id", "task-title",
+    "task-description", "task-goal", "task-status", "task-priority", "task-tags", "task-more", "project-dialog",
+    "project-form", "project-name", "project-description", "toast", "connection-label",
+  ].forEach((id) => { el[id] = document.getElementById(id); });
+}
+
+function populateStaticOptions() {
+  el["task-status"].replaceChildren(...STATUSES.map(([value, label]) => option(value, label)));
+  el["task-priority"].replaceChildren(...PRIORITIES.map((value) => option(value, capitalize(value))));
+}
+
+function bindEvents() {
+  window.addEventListener("resize", () => {
+    const old=state.flowMiniMap?.viewportCenter;
+    if(state.viewMode==="investigation"&&currentFlowDetail()==="map"&&old){
+      const next=flowViewportCenter();
+      state.investigationPan.x+=next.x-old.x;
+      state.investigationPan.y+=next.y-old.y;
+      applyInvestigationViewport();
+      keepFlowSelectionVisible();
+    }else updateFlowMiniMapViewport();
+    scheduleFlowMapLabels(true);
+  });
+  el["project-select"].addEventListener("change", () => {
+    pauseAgentFollow("project-change");
+    state.projectId = el["project-select"].value || null;
+    state.flowEditMode = false;
+    localStorage.setItem("questboard.projectId", state.projectId ?? "");
+    closeDrawer();
+    resetCodeMapExplorerState();
+    resetSourceStructure();
+    void loadBoard();
+  });
+  el["new-project-button"].addEventListener("click", openProjectDialog);
+  el["empty-new-project-button"].addEventListener("click", openProjectDialog);
+  el["new-task-button"].addEventListener("click", () => openTaskDialog());
+  el["empty-new-task-button"].addEventListener("click", () => openTaskDialog());
+  el["refresh-button"].addEventListener("click", () => void refreshAll());
+  el["agent-focus-follow"].addEventListener("click", resumeAgentFollow);
+  el["agent-focus-free"].addEventListener("click", () => pauseAgentFollow("explicit-pause"));
+  el["agent-focus-return"].addEventListener("click", () => void applyLatestAgentFocus(true));
+  el["hide-completed-toggle"].addEventListener("change", () => {
+    pauseAgentFollow("quest-filter");
+    state.hideCompleted = el["hide-completed-toggle"].checked;
+    localStorage.setItem("questboard.hideCompleted", String(state.hideCompleted));
+    renderBoard();
+  });
+  el["board-error-retry"].addEventListener("click", () => void refreshAll());
+  el["code-map-refresh"].addEventListener("click", () => void refreshCodeMap());
+  el["code-map-scope"].addEventListener("click", openCodeMapScope);
+  el["code-map-scope-form"].addEventListener("submit", (event) => void saveCodeMapScope(event));
+  el["code-map-sync"].addEventListener("click", () => { pauseAgentFollow("code-sync"); void openCodeMapSyncPreview(); });
+  el["source-structure-open"].addEventListener("click", () => { pauseAgentFollow("source-structure"); void openSourceStructure(); });
+  el["source-structure-close"].addEventListener("click", () => el["source-structure-dialog"].close());
+  el["source-structure-dialog"].addEventListener("close", () => {
+    state.sourceStructure.readAbort?.abort();
+    state.sourceStructure.readAbort = null;
+    state.sourceStructure.requestVersion += 1;
+    state.sourceStructure.loading = false;
+  });
+  el["source-structure-search"].addEventListener("click", () => void loadSourceStructurePage(0,
+    el["source-structure-path"].value.trim()));
+  el["source-structure-path"].addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); void loadSourceStructurePage(0,
+      el["source-structure-path"].value.trim()); }
+  });
+  el["source-structure-prev"].addEventListener("click", () => void loadSourceStructurePage(
+    Math.max(0, state.sourceStructure.offset - 12), state.sourceStructure.pathPrefix));
+  el["source-structure-next"].addEventListener("click", () => {
+    const page = state.sourceStructure.page;
+    if (page?.hasMore) void loadSourceStructurePage(page.nextOffset, state.sourceStructure.pathPrefix);
+  });
+  el["source-structure-preview"].addEventListener("click", () => void previewSourceStructure());
+  // No Apply event handler by design: actor headers and UI confirmation cannot grant server permission.
+  el["code-map-search"].addEventListener("input", () => { pauseAgentFollow("code-search"); scheduleCodeMapSearch(); });
+  el["code-map-kind-filter"].addEventListener("change", () => { pauseAgentFollow("code-filter"); void runCodeMapSearch(); });
+  el["code-map-language-filter"].addEventListener("change", () => { pauseAgentFollow("code-filter"); void runCodeMapSearch(); });
+  el["code-map-back"].addEventListener("click", () => { pauseAgentFollow("code-history"); navigateCodeMapBack(); });
+  el["code-map-inspector-close"].addEventListener("click", () => { pauseAgentFollow("code-selection"); clearCodeMapSelection(); });
+  el["code-map-sync-close"].addEventListener("click", () => el["code-map-sync-dialog"].close());
+  el["code-map-sync-recreate-detached"].addEventListener("change", renderCodeMapSyncDialog);
+  el["code-map-sync-apply"].addEventListener("click", () => void applyCodeMapSync());
+  el["code-map-sync-open-investigation"].addEventListener("click", () => void openInvestigationFromCodeMapSync());
+  el["workspace-nav"].querySelectorAll("[data-board-view]").forEach((button) => {
+    button.addEventListener("click", () => {
+      pauseAgentFollow("surface-navigation");
+      setViewMode(button.dataset.boardView);
+    });
+  });
+  el["investigation-edit-mode"].addEventListener("click", () => {
+    if (state.investigationHistoryBusy || state.flowDrillStack.length) return;
+    state.flowEditMode = !state.flowEditMode;
+    document.getElementById("flow-display-settings").open = false;
+    if (state.flowPresentation) redrawFlowDrill();
+    else renderInvestigationControls();
+  });
+  el["investigation-undo"].addEventListener("click", () => void undoInvestigationMove());
+  el["investigation-redo"].addEventListener("click", () => void redoInvestigationMove());
+  el["investigation-zoom-out"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom / 1.2));
+  el["investigation-zoom-reset"].addEventListener("click", resetInvestigationViewport);
+  el["investigation-zoom-in"].addEventListener("click", () => setInvestigationZoom(state.investigationZoom * 1.2));
+  el["investigation-fit"].addEventListener("click", fitInvestigationContent);
+  document.getElementById("flow-fit-roots").addEventListener("click", fitFlowRoots);
+  document.getElementById("flow-fold-depth").addEventListener("change", event => {
+    state.flowFoldDepth = event.target.value;
+    redrawFlowDrill();
+  });
+  bindFlowMiniMap();
+  document.getElementById("flow-zoom-detail").addEventListener("change", event => {
+    state.flowZoomPreset = event.target.value;
+    localStorage.setItem("questboard.flowZoomPreset", state.flowZoomPreset);
+    refreshFlowDetail();
+    renderInvestigationControls();
+  });
+  el["investigation-code-lens"].addEventListener("click", toggleFlowCodeLens);
+  const displaySettings=document.getElementById("flow-display-settings");
+  document.addEventListener("pointerdown",event=>{
+    if(displaySettings.open&&!displaySettings.contains(event.target))displaySettings.open=false;
+  });
+  displaySettings.addEventListener("keydown",event=>{
+    if(event.key==="Escape"&&displaySettings.open){
+      event.preventDefault();event.stopPropagation();displaySettings.open=false;
+      displaySettings.querySelector("summary").focus();
+    }
+  });
+  displaySettings.addEventListener("toggle",()=>scheduleFlowMapLabels());
+  el["investigation-inspector-close"].addEventListener("click", clearInvestigationSelection);
+  document.getElementById("investigation-inspector-toggle").addEventListener("click", () => {
+    setFlowInspectorCollapsed(!el["investigation-inspector"].classList.contains("inspector-collapsed"));
+    keepFlowSelectionVisible();
+  });
+  el["investigation-add-node"].addEventListener("click", () => void createInvestigationNodeFromPrompt());
+  el["investigation-add-group"].addEventListener("click", () => void createFlowWorkGroupFromPrompt());
+  bindInvestigationViewportGestures();
+  installAgentFollowManualOverride();
+  el["save-actor-button"].addEventListener("click", saveActor);
+  el["task-form"].addEventListener("submit", (event) => void saveTask(event));
+  el["project-form"].addEventListener("submit", (event) => void saveProject(event));
+  el["close-drawer-button"].addEventListener("click", closeDrawer);
+  el["drawer-scrim"].addEventListener("click", closeDrawer);
+  document.querySelectorAll("[data-close-dialog]").forEach((button) => {
+    button.addEventListener("click", () => document.getElementById(button.dataset.closeDialog)?.close());
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.viewMode === "investigation" &&
+        state.flowDrillStack.length && !isEditingTarget(event.target) &&
+        !document.querySelector("dialog[open]") && !state.selectedTaskId) {
+      event.preventDefault();
+      leaveFlowGroup(state.flowDrillStack.length - 1);
+      return;
+    }
+    if (event.key === "Escape") closeDrawer();
+    if (state.viewMode !== "investigation" || isEditingTarget(event.target)) return;
+    const modifier = event.metaKey || event.ctrlKey;
+    if (!state.flowEditMode) return;
+    if (modifier && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (event.shiftKey) void redoInvestigationMove();
+      else void undoInvestigationMove();
+    } else if (modifier && event.key.toLowerCase() === "y") {
+      event.preventDefault();
+      void redoInvestigationMove();
+    }
+  });
+}
+
+function isEditingTarget(target) {
+  return target instanceof HTMLElement
+    && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+}
+
+async function boot() {
+  try {
+    await loadProjects();
+    await loadBoard();
+    startAgentFocusPolling();
+    setConnection("Local board · connected");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function startAgentFocusPolling() {
+  if (state.agentFocusPollTimer) return;
+  void refreshAgentFocus();
+  state.agentFocusPollTimer = window.setInterval(() => void refreshAgentFocus(), 1500);
+}
+
+async function refreshAgentFocus() {
+  if (!state.projectId) {
+    state.agentFocus = null;
+    renderAgentFocusControls();
+    return;
+  }
+  try {
+    const { focus } = await api(`/projects/${encodeURIComponent(state.projectId)}/agent-focus`);
+    if (focus?.navigationIntent === "inspect") {
+      renderAgentFocusControls();
+      return;
+    }
+    const changed = Boolean(focus && (
+      focus.sessionId !== state.agentFocus?.sessionId
+      || focus.sequence !== state.agentFocus?.sequence
+      || focus.updatedAt !== state.agentFocus?.updatedAt
+    ));
+    state.agentFocus = focus || null;
+    renderAgentFocusControls();
+    if (changed && state.agentFocusMode === "follow" && focus?.navigationIntent === "navigate") {
+      await applyLatestAgentFocus();
+    }
+  } catch {
+    state.agentFocus = null;
+    renderAgentFocusControls();
+  }
+}
+
+function renderAgentFocusControls() {
+  const control = el["agent-focus-control"];
+  if (!control) return;
+  const focus = state.agentFocus;
+  const visible = Boolean(focus && focus.navigationIntent !== "inspect" && focus.navigationIntent !== "idle");
+  control.classList.toggle("hidden", !visible);
+  renderAgentFocusMarkers();
+  if (!visible) return;
+  const surface = focus.activeSurface || "work";
+  const paused = state.agentFocusMode === "paused";
+  el["agent-focus-status"].textContent = `Agent viewing · ${surface} · ${focus.sessionId}${paused ? " · Paused" : ""}`;
+  el["agent-focus-follow"].classList.toggle("active", state.agentFocusMode === "follow");
+  el["agent-focus-free"].classList.toggle("active", paused);
+  el["agent-focus-free"].textContent = paused ? "Paused" : "Pause";
+  el["agent-focus-return"].classList.toggle("hidden", state.agentFocusMode === "follow");
+  el["agent-focus-return"].textContent = "Return to agent";
+}
+
+function pauseAgentFollow(reason = "manual") {
+  if (state.agentFocusMode !== "follow") return false;
+  state.agentFocusMode = "paused";
+  if (reason === "drawer-interaction") state.taskDrawerOwner = "user";
+  renderAgentFocusControls();
+  return true;
+}
+
+function resumeAgentFollow() {
+  state.agentFocusMode = "follow";
+  renderAgentFocusControls();
+  void applyLatestAgentFocus(true);
+}
+
+function hasActiveUserNavigationContext() {
+  if (el["task-dialog"]?.open || el["project-dialog"]?.open || el["code-map-scope-dialog"]?.open || el["code-map-sync-dialog"]?.open || el["source-structure-dialog"]?.open) return true;
+  return Boolean(el["task-drawer"]?.classList.contains("open") && state.taskDrawerOwner === "user");
+}
+
+function installAgentFollowManualOverride() {
+  const manualRootSelector = "#board-shell, #task-drawer, #task-dialog, #project-dialog, #code-map-scope-dialog, #code-map-sync-dialog, #source-structure-dialog";
+  const manualTarget = (target) => target instanceof Element && Boolean(target.closest(manualRootSelector)) && !target.closest("#agent-focus-control");
+  const markDrawerUserOwned = (target) => {
+    if (target instanceof Element && target.closest("#task-drawer")) state.taskDrawerOwner = "user";
+  };
+  document.addEventListener("pointerdown", (event) => {
+    if (!manualTarget(event.target)) return;
+    markDrawerUserOwned(event.target);
+    pauseAgentFollow(event.target instanceof Element && event.target.closest("#task-drawer") ? "drawer-interaction" : "pointer-navigation");
+  }, true);
+  document.addEventListener("wheel", (event) => {
+    if (!manualTarget(event.target)) return;
+    markDrawerUserOwned(event.target);
+    pauseAgentFollow(event.target instanceof Element && event.target.closest("#task-drawer") ? "drawer-interaction" : "scroll-navigation");
+  }, { capture: true, passive: true });
+  document.addEventListener("beforeinput", (event) => {
+    if (!manualTarget(event.target)) return;
+    markDrawerUserOwned(event.target);
+    pauseAgentFollow(event.target instanceof Element && event.target.closest("#task-drawer") ? "drawer-interaction" : "edit-navigation");
+  }, true);
+  document.addEventListener("keydown", (event) => {
+    if (!manualTarget(event.target)) return;
+    if (!["Enter", " ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"].includes(event.key)) return;
+    markDrawerUserOwned(event.target);
+    pauseAgentFollow(event.target instanceof Element && event.target.closest("#task-drawer") ? "drawer-interaction" : "keyboard-navigation");
+  }, true);
+}
+
+function renderAgentFocusMarkers() {
+  document.querySelectorAll(".agent-focus-target").forEach((target) => {
+    target.classList.remove("agent-focus-target");
+    delete target.dataset.agentFocusSession;
+  });
+  const focus = state.agentFocus;
+  if (!focus || focus.projectId !== state.projectId || !["focus", "navigate"].includes(focus.navigationIntent)) return;
+  const mark = (target) => {
+    if (!(target instanceof HTMLElement)) return;
+    target.classList.add("agent-focus-target");
+    target.dataset.agentFocusSession = focus.sessionId;
+  };
+
+  if (focus.activeSurface === "quest" && focus.taskId) {
+    mark(el["kanban-board"]?.querySelector(`[data-task-id="${CSS.escape(focus.taskId)}"]`));
+    return;
+  }
+  if (focus.activeSurface === "flow") {
+    if (focus.focusedEntityType === "flow_node" && focus.flowNodeId) {
+      mark([...el["investigation-nodes"].children].find((target) => target.dataset.entityType === "investigation_node" && target.dataset.entityId === focus.flowNodeId));
+      return;
+    }
+    if (focus.focusedEntityType === "work_group" && focus.workGroupId) {
+      mark(flowWorkGroupShell(focus.workGroupId));
+      return;
+    }
+    if (focus.taskId) {
+      mark([...el["investigation-nodes"].children].find((target) => target.dataset.entityType === "task" && target.dataset.entityId === focus.taskId));
+      el["investigation-groups"].querySelectorAll(`[data-flow-task-id="${CSS.escape(focus.taskId)}"]`).forEach(mark);
+    }
+    return;
+  }
+  if (focus.activeSurface === "code" && focus.codeScopeId) {
+    el["code-map-content"].querySelectorAll(`[data-code-map-node-id="${CSS.escape(focus.codeScopeId)}"]`).forEach(mark);
+    if (state.selectedCodeMapDetail?.type === "node" && state.selectedCodeMapDetail.id === focus.codeScopeId) mark(el["code-map-inspector"]);
+  }
+}
+
+async function applyLatestAgentFocus(force = false) {
+  const focus = state.agentFocus;
+  if (!focus || focus.projectId !== state.projectId) return;
+  if (!force && focus.navigationIntent !== "navigate") return;
+  if (!force && hasActiveUserNavigationContext()) {
+    pauseAgentFollow("active-user-context");
+    return;
+  }
+  state.agentFocusLastAppliedAt = `${focus.sessionId}:${focus.sequence ?? focus.updatedAt}`;
+  state.agentFocusApplying = true;
+  try {
+    if (focus.codeScopeId) {
+      await jumpToCodeScope(focus.codeScopeId);
+      return;
+    }
+    if (focus.workGroupId || focus.flowNodeId) {
+      setViewMode("investigation");
+      await loadBoard();
+      if (focus.workGroupId) {
+        state.flowCodeLensEnabled = true;
+        state.flowCodeFocus = { groupId: focus.workGroupId, taskId: focus.taskId || null, codeNodeId: null };
+        renderInvestigationBoard();
+        requestAnimationFrame(() => flowWorkGroupShell(focus.workGroupId)?.scrollIntoView({ block: "center", inline: "center" }));
+      }
+      if (focus.flowNodeId && state.investigationGraphNodes.some((entry) => entry.id === focus.flowNodeId)) {
+        selectInvestigationNode(focus.flowNodeId);
+      }
+      return;
+    }
+    if (focus.taskId) {
+      setViewMode("quest");
+      await openTask(focus.taskId);
+    }
+  } finally {
+    state.agentFocusApplying = false;
+    renderAgentFocusMarkers();
+  }
+}
+
+async function refreshAll() {
+  if (state.busy) return;
+  try {
+    setBusy(true);
+    await loadProjects();
+    await loadBoard();
+    if (state.selectedTaskId) await openTask(state.selectedTaskId);
+    toast("Board refreshed");
+  } catch (error) {
+    fail(error);
+    await loadCodeMap().catch(() => {});
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function loadProjects() {
+  const { projects } = await api("/projects");
+  state.projects = projects;
+  const remembered = localStorage.getItem("questboard.projectId");
+  const currentStillExists = projects.some((project) => project.id === state.projectId);
+  const rememberedExists = projects.some((project) => project.id === remembered);
+  if (!currentStillExists) {
+    state.projectId = rememberedExists ? remembered : projects[0]?.id ?? null;
+  }
+  renderProjectSelect();
+}
+
+function renderProjectSelect() {
+  el["project-select"].replaceChildren(
+    ...state.projects.map((project) => option(project.id, project.name)),
+  );
+  el["project-select"].disabled = state.projects.length === 0;
+  el["new-task-button"].disabled = !state.projectId;
+  if (state.projectId) el["project-select"].value = state.projectId;
+}
+
+async function loadBoard() {
+  const projectId = state.projectId;
+  if (state.boardLoadedProjectId !== projectId) {
+    resetFlowDrill();
+    state.flowMapLod = null;
+    state.flowFoldDepth = "saved";
+    state.flowTraceCardKey = null;
+    state.selectedInvestigationNodeId = null;
+    state.selectedFlowGroupId = null;
+  }
+  const loadVersion = ++state.boardLoadVersion;
+  if (!state.projectId) {
+    state.boardLoadedProjectId = null;
+    state.boardError = null;
+    state.taskHierarchy = null;
+    state.tasks = [];
+    state.claims.clear();
+    state.projectArtifacts = [];
+    state.projectRelations = [];
+    state.investigationGraphNodes = [];
+    state.investigationGraphItems = [];
+    state.investigationItemLinks = [];
+    state.investigationItemTaskLinks = [];
+    state.flowWorkGroups = [];
+    state.flowWorkGroupMemberships = [];
+    state.agentFocus = null;
+    state.boardPositions.clear();
+    state.displayPositions.clear();
+    state.codeMap = { enabled: false, available: false, indexed: false, graph: null, projection: null, mode: null };
+    state.codeMapSubsystems = null;
+    state.codeMapIndexError = null;
+    resetCodeMapExplorerState();
+    state.codeMapSyncPreview = null;
+    state.codeMapSyncResult = null;
+    state.codeMapSyncFocusNodeIds = [];
+    resetInvestigationHistory();
+    renderBoard();
+    return;
+  }
+  if (state.boardLoadedProjectId !== projectId || state.boardError) {
+    showBoardLoading(true);
+    state.codeMapSyncPreview = null;
+  }
+  try {
+    const [graph, hierarchyResponse] = await Promise.all([
+      api(`/projects/${encodeURIComponent(projectId)}/investigation/graph`),
+      api(`/projects/${encodeURIComponent(projectId)}/task-hierarchy`),
+    ]);
+    if (state.projectId !== projectId || state.boardLoadVersion !== loadVersion) return;
+    const { tasks, claims, artifacts, relations, positions, nodes, items, itemLinks, itemTaskLinks, flowWorkGroups, flowWorkGroupMemberships } = graph;
+    state.tasks = tasks;
+    state.taskHierarchy = hierarchyResponse.hierarchy;
+    syncSeenDoneTasks();
+    state.projectArtifacts = artifacts;
+    state.projectRelations = relations;
+    state.investigationGraphNodes = nodes;
+    state.investigationGraphItems = items;
+    state.investigationItemLinks = itemLinks;
+    state.investigationItemTaskLinks = itemTaskLinks;
+    state.flowWorkGroups = flowWorkGroups || [];
+    state.flowWorkGroupMemberships = flowWorkGroupMemberships || [];
+    reconcileFlowDrill();
+    state.boardPositions = new Map(positions.map((position) => [boardNodeKey(position.entityType, position.entityId), position]));
+    resetInvestigationHistory();
+    state.claims = new Map(claims.map((claim) => [claim.taskId, claim]));
+    state.boardError = null;
+    state.boardLoadedProjectId = projectId;
+    void refreshAgentFocus();
+    renderBoard();
+    if (state.viewMode === "code-map" || state.viewMode === "investigation") {
+      void loadCodeMapContext().catch(fail);
+    }
+  } catch (error) {
+    if (state.projectId !== projectId || state.boardLoadVersion !== loadVersion) return;
+    state.boardError = error instanceof Error ? error.message : String(error);
+    renderBoard();
+    throw error;
+  }
+}
+
+function renderBoard() {
+  showBoardLoading(false);
+  const noProject = !state.projectId;
+  const hasQuestContent = state.tasks.length > 0;
+  const hasCurrentContent = state.viewMode === "quest" ? hasQuestContent : Boolean(state.projectId);
+  const hasError = Boolean(state.boardError);
+  el["board-error"].classList.toggle("hidden", !hasError);
+  el["board-error-message"].textContent = state.boardError || "QuestBoard could not load this project.";
+  el["project-empty"].classList.toggle("hidden", hasError || !noProject);
+  el["board-empty"].classList.toggle("hidden", hasError || noProject || hasCurrentContent);
+  el["quest-board"].classList.toggle("hidden", hasError || noProject || !hasQuestContent || state.viewMode !== "quest");
+  el["investigation-board"].classList.toggle("hidden", hasError || noProject || state.viewMode !== "investigation");
+  el["code-map-board"].classList.toggle("hidden", hasError || noProject || state.viewMode !== "code-map");
+  renderViewSwitch();
+  if (hasError) return;
+  if (noProject || !hasCurrentContent) {
+    if (state.viewMode === "quest") {
+      el["kanban-board"].replaceChildren();
+    }
+    else if (state.viewMode === "investigation") clearInvestigationBoard();
+    else el["code-map-content"].replaceChildren();
+    return;
+  }
+
+  if (state.viewMode === "investigation") {
+    renderInvestigationBoard();
+    return;
+  }
+
+  if (state.viewMode === "code-map") {
+    renderCodeMapBoard();
+    return;
+  }
+
+  const columns = STATUSES.flatMap(([status, label]) => {
+    const column = node("section", "kanban-column");
+    column.dataset.status = status;
+    const statusTasks = state.tasks.filter((task) => task.status === status);
+    const tasks = statusTasks.filter(shouldShowQuestTask);
+    if (status === "done" && state.hideCompleted && tasks.length === 0) return [];
+    const heading = node("header", "column-header");
+    const title = node("div", "column-title");
+    title.append(node("span", `status-dot status-${status}`), text(label));
+    const count = node("span", "column-count", String(tasks.length));
+    heading.append(title, count);
+    const list = node("div", "card-list");
+    list.dataset.status = status;
+    list.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      list.classList.add("drop-target");
+    });
+    list.addEventListener("dragleave", () => list.classList.remove("drop-target"));
+    list.addEventListener("drop", (event) => {
+      event.preventDefault();
+      list.classList.remove("drop-target");
+      const taskId = event.dataTransfer?.getData("text/questboard-task");
+      if (taskId) void moveTask(taskId, status);
+    });
+    tasks.forEach((task) => list.append(renderTaskCard(task)));
+    column.append(heading, list);
+    return [column];
+  });
+  el["kanban-board"].replaceChildren(...columns);
+}
+
+function setViewMode(mode) {
+  if (!["quest", "investigation", "code-map"].includes(mode)) return;
+  if (mode !== "investigation") state.flowEditMode = false;
+  state.viewMode = mode;
+  localStorage.setItem("questboard.viewMode", mode);
+  closeDrawer();
+  if ((mode === "code-map" || mode === "investigation") && state.projectId) {
+    void loadCodeMapContext().catch(fail);
+  }
+  renderBoard();
+}
+
+function loadViewMode() {
+  const requested = new URLSearchParams(globalThis.location?.search ?? "").get("view");
+  if (["quest", "investigation", "code-map"].includes(requested)) return requested;
+  const stored = localStorage.getItem("questboard.viewMode");
+  return ["quest", "investigation", "code-map"].includes(stored) ? stored : "quest";
+}
+
+function loadHideCompleted() {
+  const stored = localStorage.getItem("questboard.hideCompleted");
+  return stored === null ? true : stored === "true";
+}
+
+function seenDoneStorageKey(projectId) {
+  return `questboard.seenDoneTasks.${projectId}`;
+}
+
+function seenDoneInitKey(projectId) {
+  return `questboard.seenDoneTasksInitialized.${projectId}`;
+}
+
+function persistSeenDoneTasks() {
+  if (!state.projectId) return;
+  localStorage.setItem(seenDoneStorageKey(state.projectId), JSON.stringify([...state.seenDoneTaskIds]));
+}
+
+function syncSeenDoneTasks() {
+  if (!state.projectId) {
+    state.seenDoneTaskIds = new Set();
+    state.seenDoneProjectId = null;
+    return;
+  }
+  if (state.seenDoneProjectId !== state.projectId) {
+    try {
+      const stored = JSON.parse(localStorage.getItem(seenDoneStorageKey(state.projectId)) || "[]");
+      state.seenDoneTaskIds = new Set(Array.isArray(stored) ? stored.filter((id) => typeof id === "string") : []);
+    } catch {
+      state.seenDoneTaskIds = new Set();
+    }
+    state.seenDoneProjectId = state.projectId;
+  }
+  const initKey = seenDoneInitKey(state.projectId);
+  if (localStorage.getItem(initKey) !== "1") {
+    state.seenDoneTaskIds = new Set(state.tasks.filter((task) => task.status === "done").map((task) => task.id));
+    localStorage.setItem(initKey, "1");
+    persistSeenDoneTasks();
+    return;
+  }
+  let changed = false;
+  state.tasks.forEach((task) => {
+    if (task.status !== "done" && state.seenDoneTaskIds.delete(task.id)) changed = true;
+  });
+  if (changed) persistSeenDoneTasks();
+}
+
+function markDoneTaskSeen(taskId) {
+  if (!state.projectId || state.seenDoneTaskIds.has(taskId)) return;
+  state.seenDoneTaskIds.add(taskId);
+  persistSeenDoneTasks();
+}
+
+function taskById(taskId) {
+  return taskId ? state.tasks.find((task) => task.id === taskId) ?? null : null;
+}
+
+function hierarchyChildren(taskId) {
+  return state.taskHierarchy?.childrenByParent?.[taskId] ?? [];
+}
+
+function isGroupTask(taskId) {
+  return hierarchyChildren(taskId).length > 0;
+}
+
+function descendantTaskIds(taskId) {
+  const descendants = [];
+  const pending = [...hierarchyChildren(taskId)];
+  const visited = new Set();
+  while (pending.length > 0) {
+    const current = pending.shift();
+    if (!current || visited.has(current)) continue;
+    visited.add(current);
+    descendants.push(current);
+    pending.push(...hierarchyChildren(current));
+  }
+  return descendants;
+}
+
+function nearestWorkGroup(taskId) {
+  if (isGroupTask(taskId)) return taskById(taskId);
+  const visited = new Set();
+  let current = state.taskHierarchy?.parentByChild?.[taskId];
+  while (current && !visited.has(current)) {
+    visited.add(current);
+    if (isGroupTask(current)) return taskById(current);
+    current = state.taskHierarchy?.parentByChild?.[current];
+  }
+  return null;
+}
+
+function shouldShowQuestTask(task) {
+  if (!state.hideCompleted || task.id === state.selectedTaskId) return true;
+  if (task.status !== "done") return true;
+  return !state.seenDoneTaskIds.has(task.id);
+}
+
+function renderDoneFilterControl() {
+  if (!el["hide-completed-toggle"]) return;
+  el["hide-completed-toggle"].checked = state.hideCompleted;
+  const unseen = state.tasks.filter((task) => task.status === "done" && !state.seenDoneTaskIds.has(task.id)).length;
+  el["unseen-done-count"].textContent = unseen > 0 ? `${unseen} new` : "";
+  el["unseen-done-count"].classList.toggle("hidden", unseen === 0);
+}
+
+function loadFlowZoomPreset() {
+  const stored = localStorage.getItem("questboard.flowZoomPreset");
+  return stored === "full" ? "full" : "map";
+}
+
+function currentFlowDetail() {
+  if (state.flowDetailOverride) return state.flowDetailOverride;
+  if (state.flowEditMode || state.flowZoomPreset === "full") return "full";
+  if (state.flowZoomPreset === "map") return "map";
+  if (state.flowDrillStack.length) return "full";
+  const [overview, full] = state.flowZoomPreset.split(",").map(Number);
+  const zoom = state.investigationZoom * 100;
+  return zoom < overview ? "overview" : zoom < full ? "cards" : "full";
+}
+
+// Hysteresis is expressed in screen pixels, independently for every group
+// and card. Cache the next crossing interval so ordinary pan/zoom need not
+// traverse the graph, measure DOM rectangles, or replace its presentation.
+function computeFlowMapLod(previous = state.flowMapLod) {
+  const zoom = state.investigationZoom;
+  const summarized = new Set(), compactCards = new Set();
+  let low = 0, high = Infinity;
+  const compact = (width, wasCompact, closeAt, openAt) => {
+    const closeZoom = closeAt / Math.max(1, width), openZoom = openAt / Math.max(1, width);
+    const small = wasCompact === undefined ? zoom < (closeZoom + openZoom) / 2 : wasCompact ? zoom < openZoom : zoom < closeZoom;
+    if (small) high = Math.min(high, openZoom);
+    else low = Math.max(low, closeZoom);
+    return small;
+  };
+  // A child must have a distinct reveal threshold after its parent, even
+  // when its saved width is identical or greater. Opened drill ancestors
+  // are already revealed and do not constrain their direct descendants.
+  const groups = new Map(state.flowWorkGroups.map(group => [group.id, group]));
+  const opened = new Set(state.flowDrillStack.map(entry => entry.groupId));
+  const revealWidths = new Map();
+  const revealWidth = group => {
+    if (revealWidths.has(group.id)) return revealWidths.get(group.id);
+    const parent = groups.get(group.parentGroupId);
+    const width = Math.min(Math.max(1, group.width), parent && !opened.has(parent.id) ? revealWidth(parent) / 1.25 : Infinity);
+    revealWidths.set(group.id,width);
+    return width;
+  };
+  for (const group of state.flowWorkGroups) {
+    const wasCompact = previous?.groupIds.has(group.id) ? previous.summarized.has(group.id) : undefined;
+    if (compact(revealWidth(group), wasCompact, 216, 264)) summarized.add(group.id);
+  }
+  const cardKeys = new Set();
+  for (const card of el["investigation-nodes"].children) {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    cardKeys.add(key);
+    const wasCompact = previous?.cardKeys.has(key) ? previous.compactCards.has(key) : undefined;
+    if (compact(card.offsetWidth || 330, wasCompact, 280, 320)) compactCards.add(key);
+  }
+  return { summarized, compactCards, groupIds: new Set(state.flowWorkGroups.map(g => g.id)), cardKeys, low, high };
+}
+
+function refreshFlowDetail() {
+  if (!state.flowPresentation || state.viewMode !== "investigation") return;
+  const detail = currentFlowDetail();
+  let lod = null;
+  if (detail === state.flowPresentation.detail) {
+    if (detail !== "map") return;
+    const previous = state.flowMapLod;
+    if (previous && state.investigationZoom >= previous.low && state.investigationZoom < previous.high) return;
+    lod = computeFlowMapLod();
+    // A hidden descendant can cross its own threshold without changing
+    // the current projection. Keep its decision for later revelation.
+    const presentation = state.flowPresentation;
+    const sameVisibleGroups = state.flowWorkGroups.every(group =>
+      presentation.hiddenGroups.has(group.id) || presentation.folded.has(group.id) || presentation.opened.has(group.id) ||
+      presentation.summarized.has(group.id) === lod.summarized.has(group.id));
+    const sameVisibleCards = [...presentation.representatives].every(([key, representative]) =>
+      representative !== key || presentation.outsideCards.has(key) ||
+      presentation.compactCards.has(key) === lod.compactCards.has(key));
+    if (sameVisibleGroups && sameVisibleCards) {
+      state.flowMapLod = lod;
+      return;
+    }
+  }
+  renderInvestigationGroups(lod);
+  syncInvestigationCanvasBounds();
+  drawInvestigationEdges(Boolean(lod));
+}
+
+function loadInvestigationZoom() {
+  const stored = Number(localStorage.getItem("questboard.investigationZoom"));
+  return Number.isFinite(stored) && stored > 0 ? clamp(stored, 0.001, 2.5) : 1;
+}
+
+function loadInvestigationPan() {
+  try {
+    const stored = JSON.parse(localStorage.getItem("questboard.investigationPan") || "null");
+    return Number.isFinite(stored?.x) && Number.isFinite(stored?.y) ? stored : { x: 0, y: 0 };
+  } catch {
+    return { x: 0, y: 0 };
+  }
+}
+
+function loadInvestigationViewportMeta() {
+  try {
+    const stored = JSON.parse(localStorage.getItem("questboard.investigationViewportMeta") || "null");
+    if (!stored || typeof stored.projectId !== "string") return null;
+    if (!Number.isFinite(stored.width) || !Number.isFinite(stored.height)) return null;
+    return stored;
+  } catch {
+    return null;
+  }
+}
+
+function renderViewSwitch() {
+  el["workspace-nav"].querySelectorAll("[data-board-view]").forEach((button) => {
+    const active = button.dataset.boardView === state.viewMode;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  const quest = state.viewMode === "quest";
+  const investigation = state.viewMode === "investigation";
+  const codeMap = state.viewMode === "code-map";
+  el["investigation-controls"].classList.toggle("hidden", !investigation);
+  if(!investigation)document.getElementById("flow-display-settings").open=false;
+  el["new-task-button"].classList.toggle("hidden", !quest);
+  el["hide-completed-control"].classList.toggle("hidden", !quest);
+  el["investigation-add-node"].classList.toggle("hidden", !investigation);
+  el["investigation-add-group"].classList.toggle("hidden", !investigation);
+  el["code-map-refresh"].classList.toggle("hidden", !codeMap);
+  el["code-map-scope"].classList.toggle("hidden", !codeMap || !state.projectId);
+  if (!codeMap) el["code-map-sync"].classList.add("hidden");
+  if (!codeMap) el["source-structure-open"].classList.add("hidden");
+  const title = codeMap ? "Code" : investigation ? "Flow" : "Quest";
+  const role = codeMap ? "Code context" : investigation ? "Work map" : "Work queue";
+  const projectName = state.projects.find((project) => project.id === state.projectId)?.name;
+  el["workspace-title"].textContent = title;
+  el["workspace-context"].textContent = projectName ? `${projectName} · ${role}` : role;
+  renderDoneFilterControl();
+  renderInvestigationControls();
+}
+
+async function loadCodeMap() {
+  if (!state.projectId) return;
+  const projectId = state.projectId;
+  const requestVersion = ++state.codeMapRequestVersion;
+  const isCurrent = () => state.projectId === projectId && state.codeMapRequestVersion === requestVersion;
+  state.codeMapLoading = true;
+  resetSourceStructure();
+  renderCodeMapBoard();
+  const subsystemRead = loadCodeMapSubsystems();
+  try {
+    const map = await api(`/projects/${encodeURIComponent(projectId)}/code-map`);
+    // Concurrent navigation or a post-mutation reload may already have
+    // installed newer CodeScope bindings. Never publish an older response.
+    if (!isCurrent()) return;
+    state.codeMap = map;
+    if (state.codeMap.boundedSourceTree) await loadCodeMapSourceTreePage("", 0);
+    await subsystemRead;
+    if (isCurrent()) state.codeMapIndexError = null;
+  } catch (error) {
+    if (isCurrent()) throw error;
+  } finally {
+    if (isCurrent()) {
+      state.codeMapLoading = false;
+      renderCodeMapBoard();
+    }
+  }
+}
+
+async function loadCodeMapSubsystems() {
+  state.codeMapSubsystemPaging = { subsystems: false, relations: false };
+  state.codeMapSubsystemSelected = null;
+  state.codeMapSubsystemEvidence = null;
+  state.codeMapSubsystemError = null;
+  if (!state.projectId) {
+    state.codeMapSubsystems = null;
+    return null;
+  }
+  const projectId = state.projectId;
+  try {
+    const result = await api(`/projects/${encodeURIComponent(projectId)}/code-map/subsystems`);
+    if (state.projectId === projectId) state.codeMapSubsystems = result.subsystems || null;
+  } catch {
+    if (state.projectId === projectId) state.codeMapSubsystems = null;
+  }
+  return state.codeMapSubsystems;
+}
+
+async function loadMoreCodeMapSubsystems(operation) {
+  const kind = operation === "list_subsystems" ? "subsystems" : "relations";
+  const current = state.codeMapSubsystems;
+  const projectId = state.projectId;
+  const snapshotId = state.codeMap.snapshotId;
+  if (!current || !projectId || !snapshotId || state.codeMapSubsystemPaging[kind]) return;
+  const previous = kind === "subsystems" ? current.nodes : current.relations;
+  const candidateCount = current.truncation[kind].candidateCount;
+  if (previous.length >= candidateCount) return;
+  state.codeMapSubsystemPaging[kind] = true;
+  state.codeMapSubsystemError = null;
+  renderCodeMapBoard();
+  try {
+    const { query } = await api(`/projects/${encodeURIComponent(projectId)}/code-map/subsystems/query`, {
+      method: "POST",
+      body: {
+        operation,
+        offset: previous.length,
+        limit: kind === "subsystems" ? 12 : 24,
+        expectedSnapshotId: snapshotId,
+        expectedSourceIndexedAt: current.sourceIndexedAt,
+        expectedQueryId: current.queryIds?.[kind],
+      },
+    });
+    if (state.projectId !== projectId || state.codeMap.snapshotId !== snapshotId
+        || state.codeMapSubsystems !== current) return;
+    if (query.snapshotId !== snapshotId || query.sourceIndexedAt !== current.sourceIndexedAt) {
+      throw new Error("Source subsystem snapshot changed during pagination");
+    }
+    if (query.queryId !== current.queryIds?.[kind]) throw new Error("Source subsystem query changed during pagination");
+    const next = kind === "subsystems" ? query.nodes : query.relations;
+    if (!Array.isArray(next) || query.offset !== previous.length) throw new Error("Unexpected subsystem page");
+    const seen = new Set(previous.map((item) => item.id));
+    current[kind === "subsystems" ? "nodes" : "relations"] = [
+      ...previous, ...next.filter((item) => !seen.has(item.id)),
+    ];
+  } catch (error) {
+    if (state.projectId === projectId && state.codeMapSubsystems === current) {
+      state.codeMapSubsystemError = `Source subsystem page unavailable: ${error.message || error}. Reload Code if the snapshot changed.`;
+    }
+  } finally {
+    state.codeMapSubsystemPaging[kind] = false;
+    renderCodeMapBoard();
+  }
+}
+
+async function loadCodeMapContext() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const requestVersion = state.codeMapRequestVersion + 1;
+  const previousPreview = state.codeMapSyncPreview;
+  await loadCodeMap();
+  if (state.projectId !== projectId || state.codeMapRequestVersion !== requestVersion) return;
+  if (!state.codeMap.indexed || !state.codeMap.projection) {
+    state.codeMapSyncPreview = null;
+  } else {
+    try {
+      await loadCodeMapSyncPreview();
+    } catch {
+      if (state.projectId === projectId && state.codeMapRequestVersion === requestVersion) {
+        state.codeMapSyncPreview = null;
+      }
+    }
+  }
+  if (state.projectId !== projectId || state.codeMapRequestVersion !== requestVersion) return;
+  if (state.viewMode === "investigation" && state.codeMapSyncPreview !== previousPreview) {
+    renderInvestigationBoard();
+  } else if (state.viewMode === "code-map") {
+    renderCodeMapBoard();
+  }
+}
+
+async function loadCodeMapSyncPreview(selection = {}) {
+  if (!state.projectId || !state.codeMap.indexed) return null;
+  const projectId = state.projectId;
+  const requestVersion = state.codeMapRequestVersion;
+  const { preview } = await api(
+    `/projects/${encodeURIComponent(projectId)}/code-map/investigation-sync/preview`,
+    { method: "POST", body: selection },
+  );
+  if (state.projectId === projectId && state.codeMapRequestVersion === requestVersion) {
+    state.codeMapSyncPreview = preview;
+  }
+  return preview;
+}
+
+async function refreshCodeMap() {
+  if (!state.projectId || state.codeMapLoading) return;
+  resetSourceStructure();
+  try {
+    state.codeMapLoading = true;
+    setBusy(true);
+    renderCodeMapBoard();
+    const refreshPath = `/projects/${encodeURIComponent(state.projectId)}/code-map/refresh`;
+    const started = await api(refreshPath, { method: "POST" });
+    let receipt = started.refresh;
+    while (receipt?.state === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      receipt = (await api(refreshPath)).refresh;
+    }
+    if (!receipt || receipt.state !== "succeeded") {
+      throw new Error(receipt?.error?.message || "Code indexing failed");
+    }
+    state.codeMap = await api(`/projects/${encodeURIComponent(state.projectId)}/code-map`);
+    if (state.codeMap.boundedSourceTree) {
+      state.codeMapLazyTreePages = new Map();
+      await loadCodeMapSourceTreePage("", 0);
+    }
+    await loadCodeMapSubsystems();
+    state.codeMapIndexError = null;
+    toast(receipt.mode === "cache-hit" ? "Code is current" : "Code indexed");
+  } catch (error) {
+    state.codeMapIndexError = error.message || "Code indexing failed";
+    try {
+      state.codeMap = await api(`/projects/${encodeURIComponent(state.projectId)}/code-map`);
+      if (state.codeMap.boundedSourceTree) {
+        state.codeMapLazyTreePages = new Map();
+        await loadCodeMapSourceTreePage("", 0);
+      }
+      await loadCodeMapSubsystems();
+    } catch {}
+    fail(error);
+  } finally {
+    state.codeMapLoading = false;
+    setBusy(false);
+    renderCodeMapBoard();
+  }
+}
+
+function renderCodeMapBoard() {
+  if (!el["code-map-content"] || state.viewMode !== "code-map") return;
+  const map = state.codeMap;
+  const action = el["code-map-refresh"];
+  const syncAction = el["code-map-sync"];
+  const sourceAction = el["source-structure-open"];
+  action.classList.toggle("hidden", state.viewMode !== "code-map");
+  action.disabled = state.codeMapLoading || !map.available;
+  action.textContent = state.codeMapLoading ? "Indexing…" : map.indexed ? "Re-index" : "Index code";
+  action.classList.toggle("primary", !map.indexed);
+  action.classList.toggle("secondary", Boolean(map.indexed));
+  syncAction.classList.toggle("hidden", state.viewMode !== "code-map" || !map.indexed || !map.projection);
+  syncAction.disabled = state.codeMapLoading || state.codeMapSyncLoading;
+  syncAction.classList.toggle("primary", Boolean(map.indexed && map.projection));
+  syncAction.classList.toggle("secondary", !map.indexed || !map.projection);
+  sourceAction.classList.toggle("hidden", state.viewMode !== "code-map" || !map.indexed);
+  sourceAction.disabled = state.codeMapLoading;
+
+  if (state.codeMapLoading && !map.graph && !map.boundedSourceTree) {
+    el["code-map-status"].textContent = "Indexing source graph…";
+    el["code-map-content"].replaceChildren(node("div", "code-map-state", "Building the raw Code Map…"));
+    return;
+  }
+  if (!map.available) {
+    state.selectedCodeMapDetail = null;
+    state.codeMapInspectorData = null;
+    renderCodeMapInspector();
+    if (map.enabled) {
+      const provider = map.provider && map.provider !== "unknown" ? map.provider : "Code";
+      el["code-map-status"].textContent = `${provider} unavailable`;
+      el["code-map-content"].replaceChildren(node("div", "code-map-state", map.message || "The configured Code provider is unavailable."));
+    } else {
+      el["code-map-status"].textContent = "Disabled";
+      el["code-map-content"].replaceChildren(node("div", "code-map-state", "Code is not enabled for this QuestBoard runtime."));
+    }
+    return;
+  }
+  if (!map.indexed || (!map.graph && !map.boundedSourceTree)) {
+    state.selectedCodeMapDetail = null;
+    state.codeMapInspectorData = null;
+    renderCodeMapInspector();
+    el["code-map-status"].textContent = "Not indexed";
+    el["code-map-content"].replaceChildren(node("div", "code-map-state", "Index this project to build its source map."));
+    return;
+  }
+
+  syncCodeMapSearchControls(map);
+  const indexedAt = map.graph?.indexedAt ?? map.indexedAt;
+  const timestamp = indexedAt ? new Date(indexedAt).toLocaleString() : "Indexed";
+  const provider = map.provider && map.provider !== "unknown" ? `${map.provider} · ` : "";
+  const indexFailed = Boolean(state.codeMapIndexError);
+  const sourceStale = map.freshness === "stale";
+  const snapshotSource = map.snapshotSource === "persisted" ? "persisted snapshot" : (map.mode || "cached");
+  el["code-map-status"].textContent = indexFailed
+    ? `${provider}last-good snapshot · ${timestamp} · indexing failed`
+    : sourceStale
+      ? `${provider}${snapshotSource} · stale · ${timestamp}`
+      : `${provider}${snapshotSource} · ${timestamp}`;
+  el["code-map-back"].disabled = state.codeMapNavigationHistory.length === 0;
+  const shell = node("div", "code-map-explorer-shell");
+  if (indexFailed) {
+    shell.append(node("div", "code-map-banner warning", `Showing the last good snapshot. ${state.codeMapIndexError}`));
+  } else if (sourceStale) {
+    shell.append(node("div", "code-map-banner warning", "Source files changed after this Code Map snapshot. Existing results remain available; use Refresh / Re-index when you want a fresh index."));
+  }
+  const providerPanel = codeMapProviderPanel(map);
+  if (providerPanel) shell.append(providerPanel);
+  const manualRelationsPanel = codeMapManualRelationsPanel(map);
+  if (manualRelationsPanel) shell.append(manualRelationsPanel);
+  const searchPanel = codeMapSearchPanel();
+  if (searchPanel) shell.append(searchPanel);
+  const architectureLens = codeMapArchitectureLens(map);
+  if (architectureLens) shell.append(architectureLens);
+  if (map.boundedSourceTree) shell.append(renderCodeMapLazySourceTree(map));
+  else shell.append(renderCodeMapSourceTree(map));
+  el["code-map-content"].replaceChildren(shell);
+  renderCodeMapInspector();
+}
+
+function resetCodeMapExplorerState() {
+  if (state.codeMapSearchTimer) clearTimeout(state.codeMapSearchTimer);
+  state.codeMapSearchAbort?.abort();
+  state.codeMapSearchAbort = null;
+  state.codeMapSearchTimer = null;
+  state.selectedCodeMapDetail = null;
+  state.codeMapInspectorData = null;
+  state.codeMapInspectorLoading = false;
+  state.codeMapNavigationHistory = [];
+  state.codeMapExpandedTreeKeys = new Set();
+  state.codeMapTreeVisibleCounts = new Map();
+  state.codeMapLazyTreePages = new Map();
+  state.codeMapLazyTreeLoading = new Set();
+  state.codeMapLazyTreeChildren = new Map();
+  state.codeMapLazyTreeError = null;
+  state.codeMapSearchResults = null;
+  state.codeMapSearchLoading = false;
+  if (el["code-map-search"]) el["code-map-search"].value = "";
+  if (el["code-map-kind-filter"]) el["code-map-kind-filter"].value = "";
+  if (el["code-map-language-filter"]) el["code-map-language-filter"].value = "";
+}
+
+function scheduleCodeMapSearch() {
+  if (state.codeMapSearchTimer) clearTimeout(state.codeMapSearchTimer);
+  state.codeMapSearchAbort?.abort();
+  state.codeMapSearchTimer = setTimeout(() => void runCodeMapSearch(), 180);
+}
+
+async function codeMapQuery(input, signal) {
+  if (!state.projectId) throw new Error("Select a project before querying Code Map");
+  const result = await api(`/projects/${encodeURIComponent(state.projectId)}/code-map/query`, {
+    method: "POST",
+    body: input,
+    signal,
+  });
+  return result.query;
+}
+
+async function runCodeMapSearch() {
+  if (!state.projectId || !state.codeMap.indexed) return;
+  state.codeMapSearchAbort?.abort();
+  const cancellation = new AbortController();
+  state.codeMapSearchAbort = cancellation;
+  const query = el["code-map-search"].value.trim();
+  const kind = el["code-map-kind-filter"].value;
+  const language = el["code-map-language-filter"].value;
+  if (!query && !kind && !language) {
+    state.codeMapSearchAbort = null;
+    state.codeMapSearchResults = null;
+    state.codeMapSearchLoading = false;
+    renderCodeMapBoard();
+    return;
+  }
+
+  const signature = `${query}\u0000${kind}\u0000${language}`;
+  const base = {
+    operation: "find_nodes",
+    limit: 50,
+    ...(kind ? { kinds: [kind] } : {}),
+    ...(language ? { language } : {}),
+  };
+  state.codeMapSearchLoading = true;
+  renderCodeMapBoard();
+  try {
+    const responses = query
+      ? await Promise.all([
+          codeMapQuery({ ...base, query }, cancellation.signal),
+          codeMapQuery({ ...base, path: query }, cancellation.signal),
+        ])
+      : [await codeMapQuery(base, cancellation.signal)];
+    if (cancellation.signal.aborted) return;
+    if (`${el["code-map-search"].value.trim()}\u0000${el["code-map-kind-filter"].value}\u0000${el["code-map-language-filter"].value}` !== signature) return;
+    const merged = new Map();
+    responses.flatMap((response) => response.nodes || []).forEach((item) => merged.set(item.id, item));
+    state.codeMapSearchResults = [...merged.values()].sort((left, right) =>
+      (left.location?.path || "").localeCompare(right.location?.path || "")
+      || (left.location?.startLine || 0) - (right.location?.startLine || 0)
+      || left.name.localeCompare(right.name));
+  } catch (error) {
+    if (error.name !== "AbortError") fail(error);
+  } finally {
+    if (state.codeMapSearchAbort === cancellation) {
+      state.codeMapSearchAbort = null;
+      state.codeMapSearchLoading = false;
+      renderCodeMapBoard();
+    }
+  }
+}
+
+function syncCodeMapSearchControls(map) {
+  const graph = map.graph;
+  const currentKind = el["code-map-kind-filter"].value;
+  const currentLanguage = el["code-map-language-filter"].value;
+  const kinds = [...new Set(graph ? graph.nodes.map((item) => item.kind) : (map.nodeKinds || []))].sort();
+  const languages = [...new Set(graph
+    ? graph.nodes.map((item) => item.language).filter(Boolean)
+    : (map.providerCapabilities?.languages || []).map((item) => item.language).filter(Boolean))].sort();
+  el["code-map-kind-filter"].replaceChildren(option("", "All kinds"), ...kinds.map((item) => option(item, item)));
+  el["code-map-language-filter"].replaceChildren(option("", "All languages"), ...languages.map((item) => option(item, item)));
+  if (kinds.includes(currentKind)) el["code-map-kind-filter"].value = currentKind;
+  if (languages.includes(currentLanguage)) el["code-map-language-filter"].value = currentLanguage;
+}
+
+function codeMapSearchPanel() {
+  if (!state.codeMapSearchLoading && state.codeMapSearchResults === null) return null;
+  const panel = node("section", "code-map-search-results");
+  if (state.codeMapSearchLoading) {
+    panel.append(node("span", "code-map-search-state", "Searching raw Code Map…"));
+    return panel;
+  }
+  const results = state.codeMapSearchResults || [];
+  panel.append(node("strong", "code-map-search-title", `${results.length} search result${results.length === 1 ? "" : "s"}`));
+  if (results.length === 0) {
+    panel.append(node("span", "code-map-search-state", "No symbol or path matched these filters."));
+    return panel;
+  }
+  const list = node("div", "code-map-search-list");
+  results.forEach((item) => {
+    const button = node("button", "code-map-search-result");
+    button.type = "button";
+    button.dataset.codeMapNodeId = item.id;
+    button.append(
+      node("strong", "code-map-search-result-title", item.name),
+      node("span", "code-map-search-result-meta", `${item.kind}${item.language ? ` · ${item.language}` : ""}${item.location?.path ? ` · ${item.location.path}` : ""}`),
+    );
+    button.addEventListener("click", () => selectCodeMapDetail("node", item.id));
+    list.append(button);
+  });
+  panel.append(list);
+  return panel;
+}
+
+// Server-side source pages keep all raw graph nodes/relations out of the
+// daemon and the browser. Folder expansion requests the next pinned page.
+async function loadCodeMapSourceTreePage(pathPrefix, offset = 0) {
+  if (!state.projectId || !state.codeMap.boundedSourceTree) return;
+  const projectId = state.projectId;
+  const pin = state.codeMap.snapshotId;
+  const key = `folder:${pathPrefix}`;
+  if (state.codeMapLazyTreeLoading.has(key)) return;
+  state.codeMapLazyTreeLoading.add(key);
+  state.codeMapLazyTreeError = null;
+  renderCodeMapBoard();
+  try {
+    const search = new URLSearchParams({ offset: String(offset), limit: "40" });
+    if (pathPrefix) search.set("pathPrefix", pathPrefix);
+    if (pin) search.set("expectedSnapshotId", pin);
+    const { page } = await api(`/projects/${encodeURIComponent(projectId)}/code-map/source-tree?${search}`);
+    if (state.projectId !== projectId || state.codeMap.snapshotId !== pin) return;
+    if (page?.pathPrefix !== pathPrefix || page?.offset !== offset || (pin && page.snapshotId !== pin)) {
+      throw new Error("Source tree page changed during navigation; refresh Code Map");
+    }
+    const previous = offset ? state.codeMapLazyTreePages.get(pathPrefix) : null;
+    if (offset && (!previous || previous.entries.length !== offset)) {
+      throw new Error("Source tree pagination changed; restart from the first page");
+    }
+    state.codeMapLazyTreePages.set(pathPrefix, {
+      ...page, entries: [...(previous?.entries || []), ...page.entries],
+    });
+  } catch (error) {
+    if (state.projectId === projectId) state.codeMapLazyTreeError = error.message || "Source tree unavailable";
+  } finally {
+    state.codeMapLazyTreeLoading.delete(key);
+    if (state.projectId === projectId) renderCodeMapBoard();
+  }
+}
+
+async function loadCodeMapLazySymbolChildren(nodeId) {
+  const key = `file:${nodeId}`;
+  if (state.codeMapLazyTreeLoading.has(key) || state.codeMapLazyTreeChildren.has(nodeId)) return;
+  const projectId = state.projectId;
+  state.codeMapLazyTreeLoading.add(key);
+  renderCodeMapBoard();
+  try {
+    const result = await codeMapQuery({
+      operation: "hierarchy", nodeId, direction: "children", depth: 1, limit: 80,
+      ...(state.codeMap.snapshotId ? { expectedSnapshotId: state.codeMap.snapshotId } : {}),
+    });
+    if (state.projectId === projectId) {
+      state.codeMapLazyTreeChildren.set(nodeId, {
+        entries: result.entries || [], truncated: result.truncated,
+      });
+    }
+  } catch (error) {
+    if (state.projectId === projectId) state.codeMapLazyTreeError = error.message || "Symbol lookup unavailable";
+  } finally {
+    state.codeMapLazyTreeLoading.delete(key);
+    if (state.projectId === projectId) renderCodeMapBoard();
+  }
+}
+
+function renderCodeMapLazySourceTree(map) {
+  const panel = node("section", "code-map-source-panel");
+  const heading = node("div", "code-map-source-heading");
+  heading.append(
+    node("strong", "code-map-source-title", "Repository source · loaded on demand"),
+    node("span", "code-map-source-count", `${(map.nodeCount ?? 0).toLocaleString()} nodes · ${(map.relationCount ?? 0).toLocaleString()} relations`),
+  );
+  panel.append(heading);
+  if (state.codeMapLazyTreeError) panel.append(node("span", "code-map-tree-empty", state.codeMapLazyTreeError));
+  const tree = node("div", "code-map-tree");
+  appendLazyCodeMapFolder(tree, "", 0);
+  panel.append(tree);
+  return panel;
+}
+
+function appendLazyCodeMapFolder(shell, pathPrefix, depth) {
+  const page = state.codeMapLazyTreePages.get(pathPrefix);
+  if (!page) {
+    shell.append(node("span", "code-map-tree-empty",
+      state.codeMapLazyTreeLoading.has(`folder:${pathPrefix}`) ? "Reading source directory…" : "Source directory not loaded"));
+    return;
+  }
+  for (const entry of page.entries) {
+    if (entry.type === "directory") {
+      const expandedKey = `dir:${entry.path}`;
+      const expanded = state.codeMapExpandedTreeKeys.has(expandedKey);
+      const branch = node("div", "code-map-tree-branch");
+      const row = node("div", "code-map-tree-row code-map-tree-directory");
+      row.style.setProperty("--code-tree-depth", String(depth));
+      const toggle = node("button", "code-map-tree-toggle", expanded ? "▾" : "▸");
+      toggle.type = "button";
+      const label = node("button", "code-map-tree-label");
+      label.type = "button";
+      label.append(node("span", "code-map-tree-icon", "▸"), node("strong", "code-map-tree-name", entry.name));
+      const expand = () => {
+        toggleCodeMapTreeKey(expandedKey);
+        if (state.codeMapExpandedTreeKeys.has(expandedKey)
+          && !state.codeMapLazyTreePages.has(entry.path)) void loadCodeMapSourceTreePage(entry.path);
+        renderCodeMapBoard();
+      };
+      toggle.addEventListener("click", expand);
+      label.addEventListener("click", expand);
+      row.append(toggle, label);
+      branch.append(row);
+      if (expanded) appendLazyCodeMapFolder(branch, entry.path, depth + 1);
+      shell.append(branch);
+    } else if (entry.node) {
+      const item = entry.node;
+      const key = `node:${item.id}`;
+      const expanded = state.codeMapExpandedTreeKeys.has(key);
+      const row = node("div", "code-map-tree-row code-map-node code-map-node-file");
+      row.style.setProperty("--code-tree-depth", String(depth));
+      row.dataset.codeMapNodeId = item.id;
+      const toggle = node("button", "code-map-tree-toggle", expanded ? "▾" : "▸");
+      toggle.type = "button";
+      toggle.addEventListener("click", () => {
+        toggleCodeMapTreeKey(key);
+        if (state.codeMapExpandedTreeKeys.has(key)) void loadCodeMapLazySymbolChildren(item.id);
+        renderCodeMapBoard();
+      });
+      const label = node("button", "code-map-tree-label");
+      label.type = "button";
+      label.append(node("span", "code-map-tree-icon", "▤"), node("strong", "code-map-tree-name", item.name),
+        node("span", "code-map-tree-meta", item.language || "file"));
+      label.addEventListener("click", () => selectCodeMapDetail("node", item.id));
+      row.append(toggle, label);
+      shell.append(row);
+      if (expanded) {
+        const children = state.codeMapLazyTreeChildren.get(item.id);
+        if (!children) {
+          shell.append(node("span", "code-map-tree-empty", "Reading file symbols…"));
+        } else {
+          for (const child of children.entries) {
+            const sub = child.node;
+            const button = node("button", "code-map-tree-row code-map-tree-label");
+            button.type = "button";
+            button.style.setProperty("--code-tree-depth", String(depth + 1));
+            button.dataset.codeMapNodeId = sub.id;
+            button.append(node("span", "code-map-tree-icon", "•"),
+              node("strong", "code-map-tree-name", sub.name),
+              node("span", "code-map-tree-meta", sub.kind));
+            button.addEventListener("click", () => selectCodeMapDetail("node", sub.id));
+            shell.append(button);
+          }
+          if (children.truncated) shell.append(node("span", "code-map-tree-empty",
+            "More symbols exist. Use bounded search or the selected node inspector."));
+        }
+      }
+    }
+  }
+  if (page.hasMore) {
+    const more = node("button", "code-map-tree-load-more-button",
+      `Load 40 more · ${page.candidateCount - page.entries.length} remaining`);
+    more.type = "button";
+    more.disabled = state.codeMapLazyTreeLoading.has(`folder:${pathPrefix}`);
+    more.addEventListener("click", () => void loadCodeMapSourceTreePage(pathPrefix, page.entries.length));
+    shell.append(more);
+  }
+}
+
+function renderCodeMapSourceTree(map) {
+  const graph = map.graph;
+  const panel = node("section", "code-map-source-panel");
+  const fileNodes = graph.nodes.filter((item) => item.kind === "file");
+  const heading = node("div", "code-map-source-heading");
+  heading.append(
+    node("strong", "code-map-source-title", "Repository source"),
+    node("span", "code-map-source-count", `${fileNodes.length} files · ${graph.nodes.length} nodes · ${graph.relations.length} relations`),
+  );
+  panel.append(heading);
+
+  const childrenByNode = codeMapContainsChildren(graph);
+  const containedIds = new Set(graph.relations.filter((relation) => relation.kind === "contains").map((relation) => relation.to));
+  const tree = buildCodeMapDirectoryTree(fileNodes);
+  const unparented = graph.nodes
+    .filter((item) => item.kind !== "file" && !containedIds.has(item.id))
+    .sort(codeMapTreeNodeSort);
+  const rootEntries = codeMapDirectoryEntries(tree);
+  if (unparented.length) {
+    const orphanDirectory = {
+      name: "Unparented symbols",
+      path: "@unparented",
+      directories: new Map(),
+      files: unparented,
+      synthetic: true,
+    };
+    rootEntries.push({ type: "directory", value: orphanDirectory });
+  }
+  const body = node("div", "code-map-tree");
+  appendCodeMapTreeChildren(body, "dir:@root", rootEntries, 0, childrenByNode);
+  if (!body.childElementCount) body.append(node("span", "code-map-tree-empty", "No source nodes are available in this snapshot."));
+  panel.append(body);
+  return panel;
+}
+
+function buildCodeMapDirectoryTree(fileNodes) {
+  const root = { name: "", path: "", directories: new Map(), files: [] };
+  fileNodes.forEach((fileNode) => {
+    const path = codeMapNodePath(fileNode).replace(/^\.\//, "");
+    const segments = path.split("/").filter(Boolean);
+    segments.pop();
+    let current = root;
+    let currentPath = "";
+    segments.forEach((segment) => {
+      currentPath = currentPath ? `${currentPath}/${segment}` : segment;
+      if (!current.directories.has(segment)) {
+        current.directories.set(segment, { name: segment, path: currentPath, directories: new Map(), files: [] });
+      }
+      current = current.directories.get(segment);
+    });
+    current.files.push(fileNode);
+  });
+  return root;
+}
+
+function codeMapContainsChildren(graph) {
+  const nodeById = new Map(graph.nodes.map((item) => [item.id, item]));
+  const result = new Map();
+  graph.relations.filter((relation) => relation.kind === "contains").forEach((relation) => {
+    const child = nodeById.get(relation.to);
+    if (!child) return;
+    const children = result.get(relation.from) || [];
+    children.push(child);
+    result.set(relation.from, children);
+  });
+  result.forEach((items) => items.sort(codeMapTreeNodeSort));
+  return result;
+}
+
+function codeMapTreeNodeSort(left, right) {
+  return (left.location?.path || "").localeCompare(right.location?.path || "")
+    || (left.location?.startLine || 0) - (right.location?.startLine || 0)
+    || left.kind.localeCompare(right.kind)
+    || left.name.localeCompare(right.name);
+}
+
+function codeMapNodePath(item) {
+  if (item.location?.path) return item.location.path;
+  return item.canonicalIdentity.replace(/^file:/, "");
+}
+
+function codeMapDirectoryEntries(directory) {
+  return [
+    ...[...directory.directories.values()]
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .map((value) => ({ type: "directory", value })),
+    ...[...directory.files]
+      .sort(codeMapTreeNodeSort)
+      .map((value) => ({ type: "node", value })),
+  ];
+}
+
+function codeMapTreePage(entries, visibleCount = CODE_MAP_TREE_PAGE_SIZE) {
+  const normalized = Number.isInteger(visibleCount) && visibleCount > 0 ? visibleCount : CODE_MAP_TREE_PAGE_SIZE;
+  const limit = Math.min(normalized, entries.length);
+  return {
+    visible: entries.slice(0, limit),
+    remaining: Math.max(0, entries.length - limit),
+  };
+}
+
+function appendCodeMapTreeChildren(shell, key, entries, depth, childrenByNode) {
+  const visibleCount = state.codeMapTreeVisibleCounts.get(key) || CODE_MAP_TREE_PAGE_SIZE;
+  const page = codeMapTreePage(entries, visibleCount);
+  page.visible.forEach((entry) => {
+    shell.append(entry.type === "directory"
+      ? renderCodeMapDirectoryBranch(entry.value, depth, childrenByNode)
+      : renderCodeMapNodeBranch(entry.value, depth, childrenByNode));
+  });
+  if (page.remaining === 0) return;
+  const row = node("div", "code-map-tree-load-more");
+  row.style.setProperty("--code-tree-depth", String(depth));
+  const nextCount = Math.min(CODE_MAP_TREE_PAGE_SIZE, page.remaining);
+  const more = node("button", "code-map-tree-load-more-button", `Load ${nextCount} more · ${page.remaining} remaining`);
+  more.type = "button";
+  more.addEventListener("click", () => {
+    state.codeMapTreeVisibleCounts.set(key, Math.min(entries.length, visibleCount + CODE_MAP_TREE_PAGE_SIZE));
+    renderCodeMapBoard();
+  });
+  row.append(more);
+  shell.append(row);
+}
+
+function renderCodeMapDirectoryBranch(directory, depth, childrenByNode) {
+  const shell = node("div", "code-map-tree-branch");
+  const key = `dir:${directory.path}`;
+  const expanded = state.codeMapExpandedTreeKeys.has(key);
+  const row = node("div", "code-map-tree-row code-map-tree-directory");
+  row.style.setProperty("--code-tree-depth", String(depth));
+  const toggle = node("button", "code-map-tree-toggle", expanded ? "▾" : "▸");
+  toggle.type = "button";
+  toggle.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} ${directory.name}`);
+  const label = node("button", "code-map-tree-label");
+  label.type = "button";
+  label.append(node("span", "code-map-tree-icon", directory.synthetic ? "◇" : "▸"), node("strong", "code-map-tree-name", directory.name));
+  const expand = () => {
+    toggleCodeMapTreeKey(key);
+    renderCodeMapBoard();
+  };
+  toggle.addEventListener("click", expand);
+  label.addEventListener("click", expand);
+  row.append(toggle, label);
+  shell.append(row);
+  if (!expanded) return shell;
+  appendCodeMapTreeChildren(shell, key, codeMapDirectoryEntries(directory), depth + 1, childrenByNode);
+  return shell;
+}
+
+function renderCodeMapNodeBranch(item, depth, childrenByNode) {
+  const shell = node("div", "code-map-tree-branch");
+  const children = childrenByNode.get(item.id) || [];
+  const key = `node:${item.id}`;
+  const expanded = state.codeMapExpandedTreeKeys.has(key);
+  const row = node("div", `code-map-tree-row code-map-node code-map-node-${item.kind}`);
+  row.dataset.codeMapNodeId = item.id;
+  row.style.setProperty("--code-tree-depth", String(depth));
+  row.classList.toggle("selected", state.selectedCodeMapDetail?.type === "node" && state.selectedCodeMapDetail.id === item.id);
+  const toggle = node("button", `code-map-tree-toggle${children.length ? "" : " empty"}`, children.length ? (expanded ? "▾" : "▸") : "·");
+  toggle.type = "button";
+  toggle.disabled = children.length === 0;
+  if (children.length) {
+    toggle.addEventListener("click", () => {
+      toggleCodeMapTreeKey(key);
+      renderCodeMapBoard();
+    });
+  }
+  const label = node("button", "code-map-tree-label");
+  label.type = "button";
+  label.append(
+    node("span", "code-map-tree-icon", item.kind === "file" ? "▤" : "•"),
+    node("strong", "code-map-tree-name", item.name),
+    node("span", "code-map-tree-meta", `${item.kind}${item.language ? ` · ${item.language}` : ""}`),
+  );
+  label.addEventListener("click", () => selectCodeMapDetail("node", item.id));
+  row.append(toggle, label);
+  const providers = (item.provenance || []).map((entry) => entry.providerId);
+  if (providers.length) row.append(node("span", "code-map-tree-provider", providers.join(" + ")));
+  shell.append(row);
+  if (expanded) {
+    appendCodeMapTreeChildren(
+      shell,
+      key,
+      children.map((value) => ({ type: "node", value })),
+      depth + 1,
+      childrenByNode,
+    );
+  }
+  return shell;
+}
+
+function toggleCodeMapTreeKey(key) {
+  if (state.codeMapExpandedTreeKeys.has(key)) {
+    state.codeMapExpandedTreeKeys.delete(key);
+    state.codeMapTreeVisibleCounts.delete(key);
+  } else {
+    state.codeMapExpandedTreeKeys.add(key);
+  }
+}
+
+function revealCodeMapNode(nodeId) {
+  const graph = state.codeMap.graph;
+  if (!graph) return;
+  const nodeById = new Map(graph.nodes.map((item) => [item.id, item]));
+  let currentId = nodeId;
+  const visited = new Set();
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId);
+    const parentRelation = graph.relations.find((relation) => relation.kind === "contains" && relation.to === currentId);
+    if (!parentRelation) break;
+    state.codeMapExpandedTreeKeys.add(`node:${parentRelation.from}`);
+    currentId = parentRelation.from;
+  }
+  const item = nodeById.get(nodeId);
+  const path = item ? codeMapNodePath(item) : "";
+  const segments = path.split("/").filter(Boolean);
+  segments.pop();
+  let directory = "";
+  segments.forEach((segment) => {
+    directory = directory ? `${directory}/${segment}` : segment;
+    state.codeMapExpandedTreeKeys.add(`dir:${directory}`);
+  });
+}
+
+function codeMapRawEntrypoints(graph, limit = 8) {
+  const eligibleKinds = new Set(["function", "method", "class", "constructor"]);
+  const nodes = graph?.nodes || [];
+  const nodeById = new Map(nodes.map((item) => [item.id, item]));
+  const incomingCalls = new Map();
+  const crossFileOutgoing = new Map();
+  const stableSymbol = (item) => Boolean(
+    item
+    && eligibleKinds.has(item.kind)
+    && !String(item.canonicalIdentity || "").includes(":local "),
+  );
+
+  (graph?.relations || []).forEach((relation) => {
+    if (relation.kind !== "calls") return;
+    incomingCalls.set(relation.to, (incomingCalls.get(relation.to) || 0) + 1);
+    const from = nodeById.get(relation.from);
+    const to = nodeById.get(relation.to);
+    if (!stableSymbol(from) || !stableSymbol(to)) return;
+    const fromPath = from.location?.path || "";
+    const toPath = to.location?.path || "";
+    if (!fromPath || !toPath || fromPath === toPath) return;
+    crossFileOutgoing.set(from.id, (crossFileOutgoing.get(from.id) || 0) + 1);
+  });
+
+  return nodes
+    .filter((item) => stableSymbol(item)
+      && (incomingCalls.get(item.id) || 0) === 0
+      && (crossFileOutgoing.get(item.id) || 0) > 0)
+    .sort((left, right) =>
+      (crossFileOutgoing.get(right.id) || 0) - (crossFileOutgoing.get(left.id) || 0)
+      || (left.location?.path || "").localeCompare(right.location?.path || "")
+      || left.name.localeCompare(right.name))
+    .slice(0, Math.max(1, limit));
+}
+
+function codeMapSparseArchitectureFallback(map) {
+  if (map.projection?.quality?.status !== "sparse") return null;
+  const panel = node("section", "code-map-architecture-fallback");
+  panel.append(
+    node("strong", "code-map-architecture-fallback-title", "Raw entrypoints"),
+    node("span", "code-map-architecture-fallback-copy", "Architecture projection is sparse. Start from raw call-root candidates instead of treating the Code Map as empty."),
+  );
+  const candidates = codeMapRawEntrypoints(map.graph, 8);
+  if (candidates.length) {
+    const list = node("div", "code-map-entrypoint-list");
+    candidates.forEach((item) => {
+      const button = node("button", "code-map-entrypoint");
+      button.type = "button";
+      button.dataset.codeMapNodeId = item.id;
+      button.append(
+        node("strong", "code-map-entrypoint-title", item.name),
+        node("span", "code-map-entrypoint-meta", `${item.kind}${item.location?.path ? ` · ${item.location.path}` : ""}`),
+      );
+      button.addEventListener("click", () => selectCodeMapDetail("node", item.id));
+      list.append(button);
+    });
+    panel.append(list);
+  } else {
+    panel.append(node("span", "code-map-architecture-fallback-empty", "No cross-file call-root candidate was found. Use raw Source explorer search and follow callers / callees from a matching symbol."));
+  }
+  panel.append(node("span", "code-map-architecture-id-note", "Raw source nodes use code:node:* IDs. Investigation sync uses code-map:node:* architecture IDs; they are not interchangeable."));
+  return panel;
+}
+
+function codeMapArchitectureLens(map) {
+  const projection = map.projection;
+  if (!projection) return null;
+  const subsystemRead = state.codeMapSubsystems;
+  const subsystemCount = subsystemRead?.truncation?.subsystems?.candidateCount || subsystemRead?.nodes?.length || 0;
+  const relationCount = subsystemRead?.truncation?.relations?.candidateCount || subsystemRead?.relations?.length || 0;
+  const sparse = projection.quality?.status === "sparse";
+  const details = document.createElement("details");
+  details.className = `code-map-architecture-lens${sparse ? " sparse" : ""}`;
+  details.open = true;
+  details.append(node(
+    "summary",
+    "code-map-architecture-summary",
+    `Source architecture · ${subsystemCount} subsystems / ${relationCount} aggregate relations · ${projection.nodes.length} compatibility roles${sparse ? " (overcompressed)" : ""}`,
+  ));
+
+  const quality = projection.quality;
+  if (quality?.reason === "overcompressed" && quality.diagnostics) {
+    const metrics = quality.diagnostics;
+    details.append(node(
+      "p",
+      "code-map-architecture-quality",
+      `Compatibility roles are overcompressed: ${metrics.sourceSymbolCount.toLocaleString()} local symbols → ${projection.nodes.length} role groups (${Math.round(metrics.symbolsPerGroup)} symbols/group). This compatibility lens is not the complete source structure; use Source subsystems / Calls or raw nodes for technical navigation.`,
+    ));
+  }
+
+  if (sparse) {
+    const fallback = node("section", "code-map-architecture-fallback");
+    fallback.append(
+      node("strong", "code-map-architecture-fallback-title", "Raw entrypoints"),
+      node("span", "code-map-architecture-fallback-copy", "Compatibility roles are sparse. Start from raw call-root candidates instead of treating the Code Map as empty."),
+    );
+    const candidates = codeMapRawEntrypoints(map.graph, 8);
+    if (candidates.length) {
+      const list = node("div", "code-map-entrypoint-list");
+      candidates.forEach((item) => {
+        const button = node("button", "code-map-entrypoint");
+        button.type = "button";
+        button.dataset.codeMapNodeId = item.id;
+        button.append(
+          node("strong", "code-map-entrypoint-title", item.name),
+          node("span", "code-map-entrypoint-meta", `${item.kind}${item.location?.path ? ` · ${item.location.path}` : ""}`),
+        );
+        button.addEventListener("click", () => selectCodeMapDetail("node", item.id));
+        list.append(button);
+      });
+      fallback.append(list);
+    } else {
+      fallback.append(node("span", "code-map-architecture-fallback-empty", "No cross-file call-root candidate was found. Use raw Source explorer search and follow callers / callees from a matching symbol."));
+    }
+    fallback.append(node("span", "code-map-architecture-id-note", "Raw source nodes use code:node:* IDs. Investigation sync uses code-map:node:* architecture IDs; they are not interchangeable."));
+    details.append(fallback);
+  }
+
+  if (subsystemRead?.nodes?.length) {
+    const section = node("section", "code-map-subsystems");
+    section.append(
+      node("strong", "code-map-subsystems-title", "Source subsystems / Calls · primary architecture explorer"),
+      node("span", "code-map-subsystem-note", "Calls are primary. Only actual raw instantiates / implements are auxiliary. Broad depends_on, external SCIP targets, name similarity, and path-only inference are excluded from structural edges."),
+      node("span", "code-map-subsystem-note", "Subsystem IDs use code-subsystem:*; notable drill-down targets use raw code:node:*. Registration context never reassigns the raw relation owner."),
+      node("span", "code-map-subsystem-quality",
+        `Browsing ${subsystemRead.nodes.length}/${subsystemCount} subsystems · ${subsystemRead.relations.length}/${relationCount} aggregate relations. Each aggregate retains actual raw evidence; counts are not inferred call edges.`),
+    );
+    const metrics = subsystemRead.quality;
+    if (metrics) {
+      section.append(node(
+        "span",
+        "code-map-subsystem-quality",
+        `Bounded Source subsystem sample · ${metrics.subsystemCallEvidenceCount}/${metrics.rawCallCount} raw calls (initial overview only). Separate compatibility lens: ${metrics.compatibilityRepresentedSymbols}/${metrics.eligibleProjectLocalSymbols} local symbols, ${metrics.compatibilityCallEvidenceCount}/${metrics.rawCallCount} raw calls · ${Math.round(metrics.compatibilitySymbolsPerGroup)} symbols/group.`,
+      ));
+      if (metrics.languageGaps?.length) {
+        section.append(node(
+          "span",
+          "code-map-subsystem-note",
+          `Semantic language gaps · ${metrics.languageGaps.map((gap) => `${gap.language}: ${gap.gapReason.replaceAll("_", " ")}`).join(" · ")}`,
+        ));
+      }
+    }
+
+    const list = node("div", "code-map-subsystems-list");
+    subsystemRead.nodes.forEach((item) => {
+      const card = node("article", "code-map-subsystem");
+      if (state.codeMapSubsystemSelected === item.id) card.classList.add("selected");
+      const focus = node("button", "code-map-subsystem-focus", item.pathPrefix);
+      focus.type = "button";
+      focus.setAttribute("aria-pressed", String(state.codeMapSubsystemSelected === item.id));
+      focus.addEventListener("click", () => {
+        state.codeMapSubsystemSelected = state.codeMapSubsystemSelected === item.id ? null : item.id;
+        state.codeMapSubsystemEvidence = null;
+        renderCodeMapBoard();
+      });
+      card.append(
+        focus,
+        node("span", "code-map-subsystem-meta", `${item.fileCount} files · ${item.symbolCount} symbols · ${item.outgoingCrossBoundaryCallCount} outgoing calls · ${item.incomingCrossBoundaryCallCount} incoming calls`),
+        node("span", "code-map-subsystem-id", item.id),
+      );
+      if (item.notableNodes?.length) {
+        const notableList = node("div", "code-map-subsystem-notables");
+        item.notableNodes.forEach((notable) => {
+          const button = node("button", "code-map-subsystem-notable");
+          button.type = "button";
+          button.dataset.codeMapNodeId = notable.rawNodeId;
+          button.append(
+            node("strong", "code-map-subsystem-notable-name", notable.name),
+            node("span", "code-map-subsystem-notable-meta", `${notable.roles.join(" / ") || "boundary node"} · ${notable.selectionReasons.join(", ")}`),
+            notable.registrationContext
+              ? node("span", "code-map-subsystem-owner-note", "Registration context · raw relation owner preserved")
+              : node("span", "code-map-subsystem-owner-note", `Raw node · ${notable.rawNodeId}`),
+          );
+          button.addEventListener("click", () => selectCodeMapDetail("node", notable.rawNodeId));
+          notableList.append(button);
+        });
+        card.append(notableList);
+      }
+      if (item.notableNodesTruncated) {
+        card.append(node("span", "code-map-subsystem-note", `Notable nodes bounded to ${subsystemRead.caps.notableNodesPerSubsystem}.`));
+      }
+      list.append(card);
+    });
+    section.append(list);
+    if (subsystemRead.nodes.length < subsystemCount) {
+      const more = node("button", "code-map-subsystem-more", state.codeMapSubsystemPaging.subsystems
+        ? "Loading subsystems…" : `Load more subsystems (${subsystemCount - subsystemRead.nodes.length} remaining)`);
+      more.type = "button";
+      more.disabled = state.codeMapSubsystemPaging.subsystems;
+      more.addEventListener("click", () => void loadMoreCodeMapSubsystems("list_subsystems"));
+      section.append(more);
+    }
+
+    if (subsystemRead.relations?.length) {
+      const relations = node("div", "code-map-subsystem-relations");
+      if (state.codeMapSubsystemSelected) {
+        const selected = subsystemRead.nodes.find((item) => item.id === state.codeMapSubsystemSelected);
+        const clear = node("button", "code-map-subsystem-more",
+          `Connections for ${selected?.pathPrefix || "subsystem"} · Show all`);
+        clear.type = "button";
+        clear.addEventListener("click", () => {
+          state.codeMapSubsystemSelected = null;
+          state.codeMapSubsystemEvidence = null;
+          renderCodeMapBoard();
+        });
+        relations.append(clear);
+      }
+      const visibleRelations = subsystemRead.relations.filter((item) =>
+        !state.codeMapSubsystemSelected
+        || item.fromSubsystemId === state.codeMapSubsystemSelected
+        || item.toSubsystemId === state.codeMapSubsystemSelected);
+      visibleRelations.forEach((item) => {
+        const evidenceCount = item.evidenceSample?.length || item.sourceRelationIds?.length || 0;
+        const entry = node("div", "code-map-subsystem-relation-entry");
+        const toggle = node("button", "code-map-subsystem-relation",
+          `${item.fromPathPrefix} → ${item.toPathPrefix} · ${item.kind} · ${item.sourceRelationCount} raw facts (sample ${evidenceCount})`);
+        toggle.type = "button";
+        toggle.setAttribute("aria-expanded", String(state.codeMapSubsystemEvidence === item.id));
+        toggle.addEventListener("click", () => {
+          state.codeMapSubsystemEvidence = state.codeMapSubsystemEvidence === item.id ? null : item.id;
+          renderCodeMapBoard();
+        });
+        entry.append(toggle);
+        if (state.codeMapSubsystemEvidence === item.id) {
+          const samples = node("div", "code-map-subsystem-evidence");
+          (item.evidenceSample || []).forEach((evidence) => {
+            const location = evidence.sourceLocation;
+            const source = location?.path ? `${location.path}:${location.startLine || "?"}` : "Source location unavailable";
+            const link = node("button", "code-map-subsystem-evidence-link",
+              `${source} · ${evidence.label || item.kind} · ${evidence.relationId}`);
+            link.type = "button";
+            link.dataset.codeMapNodeId = evidence.fromNodeId;
+            link.addEventListener("click", () => selectCodeMapDetail("node", evidence.fromNodeId));
+            samples.append(link);
+          });
+          if (item.evidenceTruncated) samples.append(node("span", "code-map-subsystem-note",
+            `Showing ${evidenceCount}/${item.sourceRelationCount} source facts · ${item.evidenceTruncationReason}. Inspect a raw owner for its original provenance and relationships.`));
+          entry.append(samples);
+        }
+        relations.append(entry);
+      });
+      if (!visibleRelations.length) relations.append(node("span", "code-map-subsystem-note",
+        "No connections in loaded pages for this subsystem. Load more relationships to inspect additional edges."));
+      section.append(relations);
+    }
+    if (subsystemRead.relations.length < relationCount) {
+      const more = node("button", "code-map-subsystem-more", state.codeMapSubsystemPaging.relations
+        ? "Loading relationships…" : `Load more relationships (${relationCount - subsystemRead.relations.length} remaining)`);
+      more.type = "button";
+      more.disabled = state.codeMapSubsystemPaging.relations;
+      more.addEventListener("click", () => void loadMoreCodeMapSubsystems("list_relations"));
+      section.append(more);
+    }
+    if (state.codeMapSubsystemError) section.append(node("span", "code-map-subsystem-error", state.codeMapSubsystemError));
+    details.append(section);
+  }
+
+  const compatibility = node("section", "code-map-compatibility-roles");
+  compatibility.append(
+    node("strong", "code-map-compatibility-title", "Compatibility roles · six-role Investigation sync lens"),
+    node("span", "code-map-compatibility-note", "This stable code-map:node:* projection is preserved for compatibility and Investigation sync. It is not a claim that these macro roles are the complete source architecture."),
+  );
+  const stage = node("div", "code-map-architecture-stage");
+  projection.nodes.forEach((item) => {
+    const card = node("article", "code-map-architecture-card");
+    card.append(
+      node("span", "code-map-node-kind", item.kind.replaceAll("_", " ")),
+      node("strong", "code-map-node-title", item.title),
+      node("span", "code-map-node-count", `${item.memberCount ?? item.memberNodeIds?.length ?? 0} symbols`),
+    );
+    stage.append(card);
+  });
+  const relations = node("div", "code-map-architecture-relations");
+  const nodeById = new Map(projection.nodes.map((item) => [item.id, item]));
+  projection.relations.forEach((relation) => {
+    relations.append(node("div", "code-map-architecture-relation", `${nodeById.get(relation.from)?.title || relation.from} · ${relation.kind.replaceAll("_", " ")} → ${nodeById.get(relation.to)?.title || relation.to}`));
+  });
+  if (projection.nodes.length) compatibility.append(stage);
+  if (projection.relations.length) compatibility.append(relations);
+  details.append(compatibility);
+  return details;
+}
+
+function codeMapProviderPanel(map) {
+  const report = map.providerCapabilities;
+  if (!report?.providers?.length) return null;
+  const gaps = report.languages?.filter((entry) => entry.gapReason) || [];
+  const scoped = report.languages?.filter((entry) => entry.excludedFileCount > 0 && !entry.gapReason) || [];
+  const notApplicable = report.languages?.filter((entry) => entry.semanticCoverage === "not_applicable" && entry.discoveredFileCount > 0) || [];
+  const missing = report.providers.filter((provider) => provider.configured && !provider.available);
+  const health = report.health || (report.degraded ? "degraded" : "healthy");
+  const semanticCoverage = report.semanticCoverage ?? (report.indexed ? "unknown" : "not indexed");
+  if (!gaps.length && !scoped.length && !notApplicable.length && !missing.length && health === "healthy" && semanticCoverage === "complete") return null;
+
+  const panel = node("section", "code-map-provider-panel");
+  panel.append(node("strong", "code-map-provider-title", "Language coverage"));
+  panel.append(node("span", "code-map-provider-health", `Health: ${health} · Semantic coverage: ${semanticCoverage.replaceAll("_", " ")}`));
+  if (gaps.length) {
+    const list = node("div", "code-map-provider-gaps");
+    gaps.forEach((entry) => {
+      const denominator = entry.eligibleFileCount ?? entry.discoveredFileCount;
+      list.append(node(
+        "span",
+        "code-map-provider-gap",
+        `${entry.language}: semantic ${entry.semanticCoverage || "unavailable"} · ${entry.indexedFileCount}/${denominator} files · ${entry.gapReason.replaceAll("_", " ")}`,
+      ));
+    });
+    panel.append(list);
+  }
+  if (scoped.length) {
+    const list = node("div", "code-map-provider-gaps");
+    scoped.forEach((entry) => {
+      list.append(node(
+        "span",
+        "code-map-provider-gap",
+        `${entry.language}: ${entry.indexedFileCount}/${entry.eligibleFileCount} eligible files indexed · ${entry.excludedFileCount} outside provider project scope`,
+      ));
+    });
+    panel.append(list);
+  }
+  if (notApplicable.length) {
+    const list = node("div", "code-map-provider-gaps");
+    notApplicable.forEach((entry) => {
+      list.append(node(
+        "span",
+        "code-map-provider-gap",
+        `${entry.language}: ${entry.discoveredFileCount} inventory files · semantic analysis not applicable`,
+      ));
+    });
+    panel.append(list);
+  }
+
+  missing.forEach((provider) => {
+    const row = node("div", "code-map-provider-row");
+    const copy = node("div", "code-map-provider-copy");
+    copy.append(
+      node("strong", "code-map-provider-name", provider.providerId),
+      node("span", "code-map-provider-health", provider.diagnostics?.[0] || provider.health),
+    );
+    row.append(copy);
+    if (provider.installOption) {
+      const install = node("button", "secondary small", "Install provider…");
+      install.type = "button";
+      install.addEventListener("click", () => void showCodeMapProviderInstallRequest(provider.providerId));
+      row.append(install);
+    }
+    panel.append(row);
+  });
+  return panel;
+}
+
+async function showCodeMapProviderInstallRequest(providerId) {
+  try {
+    const result = await api(
+      `/projects/${encodeURIComponent(state.projectId)}/code-map/providers/${encodeURIComponent(providerId)}/install-request`,
+      { method: "POST" },
+    );
+    const request = result.installRequest;
+    const install = request.install;
+    window.alert([
+      `Provider: ${providerId}`,
+      `Source: ${install.source}@${install.version}`,
+      `Permissions: ${(install.permissions || []).join(", ") || "none"}`,
+      `Re-index: ${install.reindexMode}`,
+      "",
+      "Installation has not run. It requires explicit approval in the trusted external host before any package or executable is changed.",
+    ].join("\n"));
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function codeMapManualRelationsPanel(map) {
+  const manualRelations = map.manualRelations || [];
+  if (!manualRelations.length) return null;
+  const graphNodes = new Map((map.graph?.nodes || []).map((candidate) => [candidate.id, candidate]));
+  const panel = node("section", "code-map-manual-panel");
+  const heading = node("div", "code-map-manual-heading");
+  heading.append(
+    node("strong", "code-map-manual-title", "Manual wiring"),
+    node("span", "code-map-manual-count", `${manualRelations.length} relation${manualRelations.length === 1 ? "" : "s"}`),
+  );
+  panel.append(heading);
+  manualRelations.forEach((relation) => {
+    const from = graphNodes.get(relation.fromCodeNodeId)?.name || relation.fromCanonicalIdentity;
+    const to = graphNodes.get(relation.toCodeNodeId)?.name || relation.toCanonicalIdentity;
+    const row = node("div", `code-map-manual-relation ${relation.state === "stale" ? "stale" : "active"}`);
+    const badges = node("div", "code-map-manual-badges");
+    badges.append(node("span", "code-map-manual-badge", "Manual"));
+    if (relation.state === "stale") badges.append(node("span", "code-map-manual-badge stale", "Stale"));
+    const copy = node("div", "code-map-manual-copy");
+    copy.append(
+      node("strong", "code-map-manual-edge", `${from} → ${to}`),
+      node("span", "code-map-manual-kind", relation.relationKind.replaceAll("_", " ")),
+    );
+    if (relation.label) copy.append(node("span", "code-map-manual-label", relation.label));
+    if (relation.rationale) copy.append(node("span", "code-map-manual-rationale", relation.rationale));
+    if (relation.staleReason) copy.append(node("span", "code-map-manual-stale-reason", relation.staleReason.replaceAll("_", " ")));
+    row.append(copy, badges);
+    panel.append(row);
+  });
+  return panel;
+}
+
+function selectCodeMapDetail(type, id) {
+  if (type !== "node") return;
+  void openCodeMapNode(id, { pushHistory: true });
+}
+
+async function openCodeMapNode(id, { pushHistory = false } = {}) {
+  const current = state.selectedCodeMapDetail?.type === "node" ? state.selectedCodeMapDetail.id : null;
+  if (pushHistory && current && current !== id) state.codeMapNavigationHistory.push(current);
+  state.selectedCodeMapDetail = { type: "node", id };
+  state.codeMapInspectorData = null;
+  state.codeMapInspectorLoading = true;
+  revealCodeMapNode(id);
+  renderCodeMapBoard();
+  try {
+    await loadCodeMapInspector(id);
+  } catch (error) {
+    if (state.selectedCodeMapDetail?.id === id) state.codeMapInspectorData = { error: error.message || String(error) };
+  } finally {
+    if (state.selectedCodeMapDetail?.id === id) {
+      state.codeMapInspectorLoading = false;
+      renderCodeMapBoard();
+    }
+  }
+}
+
+function navigateCodeMapBack() {
+  const previous = state.codeMapNavigationHistory.pop();
+  if (!previous) return;
+  void openCodeMapNode(previous);
+}
+
+function clearCodeMapSelection() {
+  state.selectedCodeMapDetail = null;
+  state.codeMapInspectorData = null;
+  state.codeMapInspectorLoading = false;
+  renderCodeMapBoard();
+}
+
+async function loadCodeMapInspector(nodeId) {
+  const [exact, parents, children, relations] = await Promise.all([
+    codeMapQuery({ operation: "get_node", nodeId }),
+    codeMapQuery({ operation: "hierarchy", nodeId, direction: "parents", depth: 4, limit: 20 }),
+    codeMapQuery({ operation: "hierarchy", nodeId, direction: "children", depth: 1, limit: 60 }),
+    codeMapQuery({ operation: "relations", nodeId, direction: "both", limit: 100 }),
+  ]);
+  if (state.selectedCodeMapDetail?.id !== nodeId) return;
+  state.codeMapInspectorData = {
+    node: exact.node,
+    parents: parents.entries || [],
+    children: children.entries || [],
+    relations: relations.entries || [],
+    truncated: Boolean(parents.truncated || children.truncated || relations.truncated),
+  };
+}
+
+function renderCodeMapInspector() {
+  const inspector = el["code-map-inspector"];
+  if (!inspector) return;
+  const selection = state.selectedCodeMapDetail;
+  if (!selection || selection.type !== "node") {
+    inspector.classList.add("hidden");
+    el["code-map-inspector-body"].replaceChildren();
+    return;
+  }
+  const fallback = state.codeMap.graph?.nodes?.find((candidate) => candidate.id === selection.id);
+  const data = state.codeMapInspectorData;
+  const selectedNode = data?.node || fallback || (state.codeMapInspectorLoading || data?.error
+    ? { id: selection.id, kind: "unknown", name: "Source node" } : null);
+  if (!selectedNode) return clearCodeMapSelection();
+  el["code-map-inspector-kicker"].textContent = `${selectedNode.kind}${selectedNode.language ? ` · ${selectedNode.language}` : ""}`;
+  el["code-map-inspector-title"].textContent = selectedNode.name;
+  if (state.codeMapInspectorLoading && !data) {
+    el["code-map-inspector-body"].replaceChildren(node("div", "code-map-inspector-empty", "Loading bounded source context…"));
+    inspector.classList.remove("hidden");
+    return;
+  }
+  if (data?.error) {
+    el["code-map-inspector-body"].replaceChildren(node("div", "code-map-inspector-empty", data.error));
+    inspector.classList.remove("hidden");
+    return;
+  }
+
+  const relations = data?.relations || [];
+  const directParents = (data?.parents || []).filter((entry) => entry.depth === 1);
+  const directChildren = (data?.children || []).filter((entry) => entry.depth === 1);
+  const body = document.createDocumentFragment();
+  body.append(codeMapBreadcrumb(data?.parents || [], selectedNode));
+  body.append(codeMapInspectorSummary([
+    [selectedNode.kind, "Kind"],
+    [selectedNode.language || "unknown", "Language"],
+    [String(relations.length), data?.truncated ? "Relations +" : "Relations"],
+  ]));
+  const definition = node("section", "code-map-inspector-section");
+  definition.append(node("span", "code-map-inspector-section-title", "Defined at"));
+  if (selectedNode.location) definition.append(codeMapLocationRow(selectedNode.location));
+  else definition.append(node("span", "code-map-inspector-empty", "No source range recorded."));
+  if (selectedNode.signature) definition.append(node("code", "code-map-inspector-signature", selectedNode.signature));
+  body.append(definition);
+  if (directParents.length) body.append(codeMapHierarchySection("Parent", directParents));
+  if (directChildren.length) body.append(codeMapHierarchySection("Children", directChildren));
+  codeMapRelationSections(selection.id, relations).forEach((section) => body.append(section));
+  body.append(codeMapRelatedTasksSection(selection.id));
+  body.append(codeMapRelatedFlowSection(selection.id));
+  body.append(codeMapManualInspectorSection(selection.id));
+  body.append(codeMapAdvancedSection(selectedNode));
+  el["code-map-inspector-body"].replaceChildren(body);
+  inspector.classList.remove("hidden");
+}
+
+function codeMapBreadcrumb(parentEntries, selectedNode) {
+  const breadcrumb = node("nav", "code-map-breadcrumb");
+  breadcrumb.setAttribute("aria-label", "Code hierarchy path");
+  const ordered = [...parentEntries]
+    .filter((entry) => entry.depth > 0)
+    .sort((left, right) => right.depth - left.depth);
+  ordered.forEach((entry) => {
+    const button = node("button", "code-map-breadcrumb-item", entry.node.name);
+    button.type = "button";
+    button.addEventListener("click", () => selectCodeMapDetail("node", entry.node.id));
+    breadcrumb.append(button, node("span", "code-map-breadcrumb-separator", "›"));
+  });
+  breadcrumb.append(node("span", "code-map-breadcrumb-current", selectedNode.name));
+  return breadcrumb;
+}
+
+function codeMapHierarchySection(title, entries) {
+  const section = node("section", "code-map-inspector-section");
+  section.append(node("span", "code-map-inspector-section-title", title));
+  const list = node("div", "code-map-inspector-list");
+  entries.forEach((entry) => list.append(codeMapNavigationRow(entry.node, entry.relation)));
+  section.append(list);
+  return section;
+}
+
+function codeMapRelationSections(nodeId, entries) {
+  const labels = {
+    calls: ["Calls", "Called by"],
+    depends_on: ["Depends on", "Depended on by"],
+    implements: ["Implements", "Implemented by"],
+    overrides: ["Overrides", "Overridden by"],
+    extends: ["Extends", "Extended by"],
+    references_type: ["References", "Referenced by"],
+    instantiates: ["Instantiates", "Instantiated by"],
+    imports: ["Imports", "Imported by"],
+    reads: ["Reads", "Read by"],
+    writes: ["Writes", "Written by"],
+    unknown: ["Outgoing", "Incoming"],
+  };
+  const grouped = new Map();
+  entries.filter((entry) => entry.relation.kind !== "contains").forEach((entry) => {
+    const outgoing = entry.relation.from === nodeId;
+    const pair = labels[entry.relation.kind] || [entry.relation.kind, entry.relation.kind];
+    const title = pair[outgoing ? 0 : 1];
+    const values = grouped.get(title) || [];
+    values.push(entry);
+    grouped.set(title, values);
+  });
+  return [...grouped.entries()].map(([title, values]) => {
+    const section = node("section", "code-map-inspector-section");
+    section.append(node("span", "code-map-inspector-section-title", title));
+    const list = node("div", "code-map-inspector-list");
+    values.forEach((entry) => list.append(codeMapNavigationRow(entry.node, entry.relation)));
+    section.append(list);
+    return section;
+  });
+}
+
+function codeMapNavigationRow(target, relation) {
+  const button = node("button", "code-map-relation code-map-inspector-navigation");
+  button.type = "button";
+  button.dataset.codeMapNodeId = target.id;
+  if (relation) button.dataset.codeMapRelationId = relation.id;
+  const main = node("span", "code-map-inspector-navigation-main");
+  main.append(
+    node("strong", "code-map-inspector-navigation-title", target.name),
+    node("span", "code-map-inspector-navigation-meta", `${target.kind}${target.location?.path ? ` · ${target.location.path}` : ""}`),
+  );
+  button.append(main);
+  if (relation) button.append(codeMapProvenanceBadges(relation.provenance || [], relation.confidence));
+  button.addEventListener("click", () => selectCodeMapDetail("node", target.id));
+  return button;
+}
+
+function codeMapProvenanceBadges(provenance, confidence) {
+  const badges = node("span", "code-map-provenance-badges");
+  provenance.forEach((entry) => {
+    const manual = entry.providerId === "manual";
+    badges.append(node("span", `code-map-provenance-badge${manual ? " manual" : ""}`, manual ? "Manual" : entry.providerId));
+  });
+  if (Number.isFinite(confidence)) badges.append(node("span", "code-map-provenance-badge confidence", `${Math.round(confidence * 100)}%`));
+  return badges;
+}
+
+function codeMapManualInspectorSection(nodeId) {
+  const section = node("section", "code-map-inspector-section code-map-manual-inspector");
+  const head = node("div", "code-map-inspector-section-head");
+  head.append(node("span", "code-map-inspector-section-title", "Manual wiring"));
+  const add = node("button", "secondary small", "+ Relation");
+  add.type = "button";
+  add.addEventListener("click", () => void createCodeMapManualRelationFromSelection());
+  head.append(add);
+  section.append(head);
+  const relations = (state.codeMap.manualRelations || []).filter((relation) => relation.fromCodeNodeId === nodeId || relation.toCodeNodeId === nodeId);
+  if (!relations.length) {
+    section.append(node("span", "code-map-inspector-empty", "No manual wiring touches this node."));
+    return section;
+  }
+  const graphNodes = new Map((state.codeMap.graph?.nodes || []).map((item) => [item.id, item]));
+  const list = node("div", "code-map-inspector-list");
+  relations.forEach((relation) => {
+    const otherId = relation.fromCodeNodeId === nodeId ? relation.toCodeNodeId : relation.fromCodeNodeId;
+    const row = node("div", `code-map-manual-inspector-row ${relation.state}`);
+    row.append(
+      node("strong", "code-map-manual-edge", `${relation.fromCodeNodeId === nodeId ? "→" : "←"} ${graphNodes.get(otherId)?.name || otherId}`),
+      node("span", "code-map-manual-kind", relation.relationKind.replaceAll("_", " ")),
+      node("span", "code-map-manual-badge", "Manual"),
+    );
+    if (relation.state === "stale") row.append(node("span", "code-map-manual-badge stale", "Stale"));
+    list.append(row);
+  });
+  section.append(list);
+  return section;
+}
+
+function codeMapRelatedTasksSection(nodeId) {
+  const section = node("section", "code-map-inspector-section code-scope-related-tasks");
+  const head = node("div", "code-map-inspector-section-head");
+  head.append(node("span", "code-map-inspector-section-title", "Related Tasks"));
+  const add = node("button", "secondary small", "+ Task");
+  add.type = "button";
+  add.addEventListener("click", () => void createTaskForCodeScope(nodeId));
+  head.append(add);
+  section.append(head);
+  const bindings = (state.codeMap.codeScopeBindings || []).filter((binding) => binding.codeNodeId === nodeId);
+  if (!bindings.length) {
+    section.append(node("span", "code-map-inspector-empty", "No Tasks are bound to this CodeScope yet."));
+    return section;
+  }
+  const list = node("div", "code-scope-task-list");
+  const grouped = new Map();
+  bindings.forEach((binding) => {
+    const group = nearestWorkGroup(binding.taskId);
+    const key = group?.id || "__ungrouped__";
+    const entry = grouped.get(key) || { group, bindings: [] };
+    entry.bindings.push(binding);
+    grouped.set(key, entry);
+  });
+  [...grouped.values()]
+    .sort((left, right) => (left.group?.title || "Ungrouped").localeCompare(right.group?.title || "Ungrouped"))
+    .forEach(({ group, bindings: groupBindings }) => {
+      const shell = node("div", "code-scope-task-group");
+      const groupHead = node("div", "code-scope-task-group-head");
+      const copy = node("div", "code-scope-task-group-copy");
+      copy.append(
+        node("span", "code-scope-task-group-kicker", group ? "Work Group" : "Ungrouped"),
+        node("strong", "code-scope-task-group-title", group?.title || "Independent Tasks"),
+        node("span", "code-scope-task-group-count", `${groupBindings.length} linked Task${groupBindings.length === 1 ? "" : "s"}`),
+      );
+      groupHead.append(copy);
+      if (group) {
+        const openGroup = node("button", "button ghost compact", "Open Group");
+        openGroup.type = "button";
+        openGroup.addEventListener("click", () => void openTask(group.id));
+        groupHead.append(openGroup);
+      }
+      shell.append(groupHead);
+      groupBindings
+        .sort((left, right) => left.task.title.localeCompare(right.task.title))
+        .forEach((binding) => {
+          const stateLabel = binding.state || "unverified";
+          const row = node("button", `code-scope-task-row ${stateLabel}`);
+          row.type = "button";
+          row.append(
+            node("strong", "code-scope-task-title", binding.task.title),
+            node("span", "code-scope-task-meta", `${binding.kind.replaceAll("_", " ")} · ${binding.task.status}`),
+            node("span", `code-scope-state ${stateLabel}`, stateLabel),
+          );
+          row.addEventListener("click", () => void openTask(binding.taskId));
+          shell.append(row);
+        });
+      list.append(shell);
+    });
+  section.append(list);
+  return section;
+}
+
+function codeMapRelatedFlowSection(nodeId) {
+  const section = node("section", "code-map-inspector-section code-map-related-flow");
+  const context = relatedFlowContextForCodeScope(nodeId);
+  const head = node("div", "code-map-inspector-section-head");
+  head.append(node("span", "code-map-inspector-section-title", "Related Flow"));
+  const show = node("button", "secondary small", "Show in Flow");
+  show.type = "button";
+  show.disabled = context.taskIds.size === 0 && context.itemIds.size === 0 && context.groupIds.size === 0;
+  show.addEventListener("click", () => void showCodeScopeInFlow(nodeId));
+  head.append(show);
+  section.append(head);
+  if (show.disabled) {
+    section.append(node("span", "code-map-inspector-empty", "No Flow work is linked through Tasks for this CodeScope."));
+    return section;
+  }
+  const summary = node("div", "code-map-flow-summary");
+  summary.append(
+    node("span", "code-map-flow-stat", `${context.groupIds.size} groups`),
+    node("span", "code-map-flow-stat", `${context.taskIds.size} tasks`),
+    node("span", "code-map-flow-stat", `${context.itemIds.size} items`),
+  );
+  section.append(summary);
+  const groupList = node("div", "code-map-flow-groups");
+  [...context.groupIds].slice(0, 8).forEach((groupId) => {
+    const group = flowWorkGroupById(groupId);
+    if (group) groupList.append(node("span", "code-map-flow-group", flowWorkGroupPathLabel(group)));
+  });
+  if (context.groupIds.size > 8) groupList.append(node("span", "code-map-flow-group more", `+${context.groupIds.size - 8} more`));
+  section.append(groupList);
+  return section;
+}
+
+async function createTaskForCodeScope(codeNodeId) {
+  if (!state.projectId) return;
+  const title = window.prompt("Task title for this CodeScope");
+  if (!title?.trim()) return;
+  const goal = window.prompt("Goal (optional)", "")?.trim();
+  try {
+    const created = await api(`/projects/${encodeURIComponent(state.projectId)}/code-scope-tasks`, {
+      method: "POST",
+      actor: true,
+      body: {
+        codeNodeId,
+        kind: "targets",
+        title: title.trim(),
+        ...(goal ? { goal } : {}),
+      },
+    });
+    await loadBoard();
+    if (state.viewMode === "code-map") await openCodeMapNode(codeNodeId);
+    toast(`Task created for ${created.binding?.codeNode?.name || "CodeScope"}`);
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function createCodeMapManualRelationFromSelection() {
+  const fromCodeNodeId = state.selectedCodeMapDetail?.type === "node" ? state.selectedCodeMapDetail.id : null;
+  if (!fromCodeNodeId || !state.projectId) return;
+  const toCodeNodeId = window.prompt("Target Code node ID");
+  if (!toCodeNodeId?.trim()) return;
+  const relationKind = window.prompt("Relation kind (for example calls, depends_on, references_type)", "depends_on");
+  if (!relationKind?.trim()) return;
+  const rationale = window.prompt("Why is this manual relation known to be real?", "Verified during implementation") || undefined;
+  try {
+    await api(`/projects/${encodeURIComponent(state.projectId)}/code-map/manual-relations`, {
+      method: "POST",
+      actor: true,
+      body: {
+        fromCodeNodeId,
+        toCodeNodeId: toCodeNodeId.trim(),
+        relationKind: relationKind.trim(),
+        ...(rationale ? { rationale } : {}),
+      },
+    });
+    state.codeMap = await api(`/projects/${encodeURIComponent(state.projectId)}/code-map`);
+    await loadCodeMapInspector(fromCodeNodeId);
+    toast("Manual Code relation added");
+  } catch (error) {
+    fail(error);
+  } finally {
+    renderCodeMapBoard();
+  }
+}
+
+function codeMapAdvancedSection(item) {
+  const details = document.createElement("details");
+  details.className = "code-map-advanced";
+  details.append(node("summary", "code-map-advanced-summary", "Advanced identity & provenance"));
+  const body = node("div", "code-map-advanced-body");
+  [
+    ["Node ID", item.id],
+    ["Canonical", item.canonicalIdentity],
+    ["Kind", item.kind],
+    ["Language", item.language || "unknown"],
+    ["Exported", item.exported === undefined ? "unknown" : String(item.exported)],
+  ].forEach(([label, value]) => {
+    const row = node("div", "code-map-advanced-row");
+    row.append(node("span", "code-map-advanced-label", label), node("code", "code-map-advanced-value", value));
+    body.append(row);
+  });
+  if (item.provenance?.length) body.append(codeMapProvenanceBadges(item.provenance));
+  details.append(body);
+  return details;
+}
+
+function codeMapInspectorSummary(metrics) {
+  const summary = node("div", "code-map-inspector-summary");
+  metrics.forEach(([value, label]) => {
+    const metric = node("span", "code-map-inspector-metric");
+    metric.append(node("strong", "", value), node("span", "", label));
+    summary.append(metric);
+  });
+  return summary;
+}
+
+function codeMapLocationRow(location, label = "") {
+  const row = node("div", "code-map-location");
+  const line = location.startLine ? `:${location.startLine}${location.startColumn ? `:${location.startColumn}` : ""}` : "";
+  row.append(node("code", "code-map-location-path", `${location.path}${line}`));
+  if (label) row.append(node("span", "code-map-location-label", label));
+  return row;
+}
+
+function resetSourceStructure() {
+  const current = state.sourceStructure;
+  current.readAbort?.abort();
+  current.readAbort = null;
+  current.requestVersion += 1;
+  current.projectId = null;
+  current.page = null;
+  current.offset = 0;
+  current.pathPrefix = "";
+  current.selected = new Set();
+  current.preview = null;
+  current.loading = false;
+  current.error = null;
+  if (el["source-structure-dialog"]?.open) el["source-structure-dialog"].close();
+}
+
+async function openSourceStructure() {
+  if (!state.projectId || !state.codeMap.indexed || state.codeMapLoading) return;
+  resetSourceStructure();
+  state.sourceStructure.projectId = state.projectId;
+  el["source-structure-path"].value = "";
+  el["source-structure-dialog"].showModal();
+  await loadSourceStructurePage(0, "");
+}
+
+function sourceStructureEndpoint(action) {
+  return `/projects/${encodeURIComponent(state.projectId)}/source-structure/flow-sync/${action}`;
+}
+
+async function loadSourceStructurePage(offset, pathPrefix) {
+  const current = state.sourceStructure;
+  if (!state.projectId || current.projectId !== state.projectId) return;
+  current.readAbort?.abort();
+  const cancellation = new AbortController();
+  current.readAbort = cancellation;
+  const sequence = ++current.requestVersion;
+  const priorPage = current.page;
+  const sameFilter = current.pathPrefix === pathPrefix;
+  current.preview = null;
+  current.selected = new Set();
+  current.page = null;
+  current.error = null;
+  current.loading = true;
+  renderSourceStructure();
+  try {
+    if (pathPrefix.startsWith("/") || pathPrefix.includes("\\") || pathPrefix.split("/").includes("..")) {
+      throw new Error("Choose a project-relative path without parent directory traversal.");
+    }
+    const search = new URLSearchParams({ offset: String(offset), limit: "12" });
+    if (pathPrefix) search.set("pathPrefix", pathPrefix);
+    if (offset > 0 && sameFilter && priorPage?.snapshotId && priorPage.sourceIndexedAt) {
+      search.set("expectedSnapshotId", priorPage.snapshotId);
+      search.set("expectedSourceIndexedAt", priorPage.sourceIndexedAt);
+      if (priorPage.queryId) search.set("expectedQueryId", priorPage.queryId);
+    }
+    const { candidates } = await api(`${sourceStructureEndpoint("candidates")}?${search}`, { signal: cancellation.signal });
+    if (sequence !== current.requestVersion || current.projectId !== state.projectId) return;
+    if (!candidates?.snapshotId) throw new Error("A pinned Code Map snapshot is required.");
+    current.page = candidates;
+    current.offset = offset;
+    current.pathPrefix = pathPrefix;
+  } catch (error) {
+    if (sequence !== current.requestVersion) return;
+    if (error.name !== "AbortError") current.error = error.message || "Source Structure candidates unavailable";
+  } finally {
+    if (current.readAbort === cancellation) current.readAbort = null;
+    if (sequence === current.requestVersion) {
+      current.loading = false;
+      renderSourceStructure();
+    }
+  }
+}
+
+async function previewSourceStructure() {
+  const current = state.sourceStructure;
+  const page = current.page;
+  if (!page || current.loading || !state.projectId || current.projectId !== state.projectId) return;
+  const selectedSubsystemIds = [...current.selected];
+  if (!selectedSubsystemIds.length || selectedSubsystemIds.length > 12) return;
+  current.readAbort?.abort();
+  const cancellation = new AbortController();
+  current.readAbort = cancellation;
+  current.preview = null;
+  current.error = null;
+  current.loading = true;
+  const sequence = ++current.requestVersion;
+  renderSourceStructure();
+  try {
+    const { preview } = await api(sourceStructureEndpoint("preview"), {
+      method: "POST",
+      signal: cancellation.signal,
+      body: {
+        selectionKey: "web-source-structure",
+        selectedSubsystemIds,
+        offset: page.offset, limit: page.limit,
+        ...(current.pathPrefix ? { pathPrefix: current.pathPrefix } : {}),
+        expectedSnapshotId: page.snapshotId,
+        expectedSourceIndexedAt: page.sourceIndexedAt,
+        expectedQueryId: page.queryId,
+      },
+    });
+    if (sequence !== current.requestVersion || current.projectId !== state.projectId) return;
+    current.preview = preview;
+  } catch (error) {
+    if (sequence !== current.requestVersion) return;
+    if (error.name !== "AbortError") current.error = error.message || "Source Structure preview unavailable";
+  } finally {
+    if (current.readAbort === cancellation) current.readAbort = null;
+    if (sequence === current.requestVersion) {
+      current.loading = false;
+      renderSourceStructure();
+    }
+  }
+}
+
+function renderSourceStructure() {
+  const current = state.sourceStructure;
+  const page = current.page;
+  const candidates = el["source-structure-candidates"];
+  if (!candidates) return;
+  const lockedApply = el["source-structure-apply"];
+  lockedApply.disabled = true;
+  lockedApply.setAttribute("aria-disabled", "true");
+  el["source-structure-prev"].disabled = current.loading || !page || current.offset === 0;
+  el["source-structure-next"].disabled = current.loading || !page?.hasMore;
+  el["source-structure-preview"].disabled = current.loading || current.selected.size === 0 || !page;
+  el["source-structure-search"].disabled = current.loading;
+  el["source-structure-page"].textContent = page
+    ? `${page.offset + 1}–${page.offset + page.returnedCount} / ${page.candidateCount} · 12 per page`
+    : "";
+  el["source-structure-status"].textContent = current.loading
+    ? "Reading a pinned source page…"
+    : current.error || (page ? `${current.selected.size} selected · up to 12 nodes / 24 relations / 16 evidence samples. Only this page is eligible.` : "");
+  candidates.replaceChildren();
+  if (page) {
+    for (const item of page.nodes) {
+      const label = node("label", "source-structure-choice");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = current.selected.has(item.id);
+      checkbox.disabled = current.loading;
+      checkbox.addEventListener("change", () => {
+        current.preview = null;
+        if (checkbox.checked) {
+          if (current.selected.size >= 12) { checkbox.checked = false; return; }
+          current.selected.add(item.id);
+        } else current.selected.delete(item.id);
+        renderSourceStructure();
+      });
+      const details = node("span", "source-structure-choice-text");
+      details.append(node("strong", "", item.pathPrefix),
+        node("small", "", `${item.fileCount ?? 0} files · ${item.symbolCount ?? 0} symbols`));
+      label.append(checkbox, details);
+      candidates.append(label);
+    }
+    if (!page.nodes.length) candidates.append(node("p", "source-structure-status", "No source directories in this page."));
+  }
+  const result = el["source-structure-result"];
+  result.replaceChildren();
+  const preview = current.preview;
+  if (!preview) {
+    result.append(node("p", "source-structure-status", "Select source directories and choose Preview selected. No Flow changes will be made."));
+    return;
+  }
+  const heading = node("h3", "", "Flow change preview");
+  const counts = codeMapSyncSummary([
+    ["Create", preview.counts.create], ["Unchanged", preview.counts.unchanged],
+    ["Evidence changed", preview.counts.evidence_changed], ["Stale", preview.counts.stale],
+    ["Detached", preview.counts.detached], ["Blocked", preview.counts.blocked],
+  ]);
+  result.append(heading, counts);
+  const diagnostics = preview.diagnostics || {};
+  const selection = preview.selection || {};
+  const notices = node("div", "source-structure-warnings");
+  const warnings = [...(preview.warnings || [])];
+  if (diagnostics.noSelectedRelationsReason) warnings.unshift(`No relations: ${diagnostics.noSelectedRelationsReason}`);
+  if (selection.omittedEligibleRelationCount) warnings.push(`${selection.omittedEligibleRelationCount} eligible relations omitted by selection`);
+  if (selection.subsystemPage?.truncated) warnings.push("Additional source directories are outside this pinned page.");
+  for (const warning of new Set(warnings)) notices.append(node("p", "source-structure-warning", warning));
+  result.append(notices);
+  const rows = node("div", "code-map-sync-list");
+  for (const item of preview.nodes || []) rows.append(codeMapSyncRow("Node", item.sourceId, item.state, item.reason || ""));
+  for (const item of preview.relations || []) {
+    const summary = `${item.fromBindingId} → ${item.toBindingId}`;
+    const row = codeMapSyncRow("Relation", summary, item.state,
+      `${item.relationKind || "relation"} · ${item.evidenceCount ?? 0} raw facts${item.evidenceTruncated ? " (samples truncated)" : ""}${item.reason ? " · " + item.reason : ""}`);
+    rows.append(row);
+    if (item.rawRelationIds?.length) {
+      const facts = node("small", "source-structure-evidence", `Evidence IDs: ${item.rawRelationIds.join(", ")}`);
+      rows.append(facts);
+    }
+  }
+  if (!preview.relations?.length) rows.append(node("p", "source-structure-status", "No evidence-backed relations within the selection. None will be invented."));
+  result.append(rows);
+}
+
+async function openCodeMapSyncPreview() {
+  if (!state.projectId || !state.codeMap.indexed || state.codeMapSyncLoading) return;
+  state.codeMapSyncResult = null;
+  el["code-map-sync-recreate-detached"].checked = false;
+  if (!el["code-map-sync-dialog"].open) el["code-map-sync-dialog"].showModal();
+  try {
+    state.codeMapSyncLoading = true;
+    renderCodeMapSyncDialog();
+    await loadCodeMapSyncPreview({ includeRelations: true, recreateDetached: false });
+  } catch (error) {
+    fail(error);
+  } finally {
+    state.codeMapSyncLoading = false;
+    renderCodeMapSyncDialog();
+    renderCodeMapBoard();
+  }
+}
+
+function renderCodeMapSyncDialog() {
+  if (!el["code-map-sync-body"]) return;
+  const preview = state.codeMapSyncPreview;
+  const result = state.codeMapSyncResult;
+  const apply = el["code-map-sync-apply"];
+  const openInvestigation = el["code-map-sync-open-investigation"];
+  const recreateRow = el["code-map-sync-recreate-row"];
+
+  if (state.codeMapSyncLoading) {
+    el["code-map-sync-body"].replaceChildren(node("div", "code-map-sync-loading", result ? "Applying sync…" : "Building sync preview…"));
+    apply.disabled = true;
+    recreateRow.classList.add("hidden");
+    openInvestigation.classList.add("hidden");
+    return;
+  }
+
+  if (result) {
+    const counts = result.counts;
+    const summary = codeMapSyncSummary([
+      ["Created nodes", counts.createdNodes],
+      ["Created relations", counts.createdRelationLinks],
+      ["Updated bindings", counts.updatedBindings],
+      ["Unchanged", counts.unchangedNodes + counts.unchangedRelations],
+      ["Stale", counts.staleBindings],
+      ["Detached", counts.detachedBindings],
+      ["Blocked", counts.blockedRelations],
+    ]);
+    const copy = node("p", "code-map-sync-result-copy", "Sync completed. Generated Flow content remains editable and future syncs preserve user fields.");
+    el["code-map-sync-body"].replaceChildren(summary, copy);
+    recreateRow.classList.add("hidden");
+    openInvestigation.classList.remove("hidden");
+    apply.textContent = "Preview again";
+    apply.disabled = false;
+    return;
+  }
+
+  apply.textContent = "Apply sync";
+  openInvestigation.classList.add("hidden");
+  if (!preview) {
+    el["code-map-sync-body"].replaceChildren(node("div", "code-map-sync-loading", "No sync preview available."));
+    apply.disabled = true;
+    recreateRow.classList.add("hidden");
+    return;
+  }
+
+  const changed = preview.counts.nodes.evidence_changed + preview.counts.relations.evidence_changed;
+  const stale = preview.counts.nodes.stale + preview.counts.relations.stale;
+  const detached = preview.counts.nodes.detached + preview.counts.relations.detached;
+  const conflicts = detached + preview.counts.relations.blocked;
+  const summary = codeMapSyncSummary([
+    ["New nodes", preview.counts.nodes.create],
+    ["New relations", preview.counts.relations.create],
+    ["Evidence changed", changed],
+    ["Stale", stale],
+    ["Detached / blocked", conflicts],
+  ]);
+
+  const notices = node("div", "code-map-sync-notices");
+  if (stale > 0) notices.append(node("div", "code-map-sync-notice", `${stale} stale binding${stale === 1 ? "" : "s"} will be preserved, not deleted.`));
+  if (detached > 0) notices.append(node("div", "code-map-sync-notice warning", `${detached} detached target${detached === 1 ? "" : "s"} require explicit recreation confirmation.`));
+
+  const rows = node("div", "code-map-sync-list");
+  preview.nodes.forEach((entry) => rows.append(codeMapSyncRow("Node", entry.sourceTitle, entry.state)));
+  const projectionNodes = new Map((state.codeMap.projection?.nodes || []).map((entry) => [entry.id, entry.title]));
+  preview.relations.forEach((entry) => {
+    const from = projectionNodes.get(entry.fromCodeNodeId) || "Previous source";
+    const to = projectionNodes.get(entry.toCodeNodeId) || "Previous target";
+    rows.append(codeMapSyncRow("Relation", `${from} → ${to}`, entry.state, entry.relationKind));
+  });
+
+  el["code-map-sync-body"].replaceChildren(summary, notices, rows);
+  recreateRow.classList.toggle("hidden", detached === 0);
+  apply.disabled = detached > 0 && !el["code-map-sync-recreate-detached"].checked;
+}
+
+function codeMapSyncSummary(entries) {
+  const summary = node("div", "code-map-sync-summary");
+  entries.forEach(([label, value]) => {
+    const item = node("div", "code-map-sync-stat");
+    item.append(node("strong", "code-map-sync-stat-value", String(value)), node("span", "code-map-sync-stat-label", label));
+    summary.append(item);
+  });
+  return summary;
+}
+
+function codeMapSyncRow(type, title, status, detail = "") {
+  const row = node("div", "code-map-sync-row");
+  const copy = node("div", "code-map-sync-row-copy");
+  copy.append(node("span", "code-map-sync-row-type", type), node("strong", "code-map-sync-row-title", title));
+  if (detail) copy.append(node("span", "code-map-sync-row-detail", detail.replaceAll("_", " ")));
+  row.append(copy, node("span", `code-map-sync-state code-map-sync-state-${status}`, status.replaceAll("_", " ")));
+  return row;
+}
+
+async function applyCodeMapSync() {
+  if (state.codeMapSyncResult) {
+    state.codeMapSyncResult = null;
+    await openCodeMapSyncPreview();
+    return;
+  }
+  const preview = state.codeMapSyncPreview;
+  if (!state.projectId || !preview || state.codeMapSyncLoading) return;
+  const recreateDetached = el["code-map-sync-recreate-detached"].checked;
+  try {
+    state.codeMapSyncLoading = true;
+    renderCodeMapSyncDialog();
+    const { result } = await api(
+      `/projects/${encodeURIComponent(state.projectId)}/code-map/investigation-sync/apply`,
+      {
+        method: "POST",
+        actor: true,
+        body: {
+          includeRelations: true,
+          recreateDetached,
+          expectedProjectionFingerprint: preview.projectionFingerprint,
+        },
+      },
+    );
+    state.codeMapSyncResult = result;
+    state.codeMapSyncFocusNodeIds = result.investigationNodeIds || [];
+    state.codeMapSyncFocusDeadline = 0;
+    state.codeMapSyncFocusCentered = false;
+    await loadBoard();
+    toast("Code synced to Flow");
+  } catch (error) {
+    fail(error);
+  } finally {
+    state.codeMapSyncLoading = false;
+    renderCodeMapSyncDialog();
+  }
+}
+
+async function openInvestigationFromCodeMapSync() {
+  el["code-map-sync-dialog"].close();
+  setViewMode("investigation");
+  await loadBoard();
+}
+
+function codeMapBindingBadges(status) {
+  const badges = node("span", "code-map-binding-badges");
+  badges.append(node("span", "code-map-binding-badge", "Code"));
+  if (status === "stale") badges.append(node("span", "code-map-binding-badge stale", "Stale"));
+  return badges;
+}
+
+function codeMapNodeBindingForInvestigationNode(nodeId) {
+  return state.codeMapSyncPreview?.nodes?.find((entry) => entry.investigationNodeId === nodeId) || null;
+}
+
+function codeMapRelationBindingForInvestigationItem(itemId) {
+  return state.codeMapSyncPreview?.relations?.find((entry) => entry.investigationItemId === itemId) || null;
+}
+
+function renderInvestigationBoard() {
+  clearFlowLodAnimations();
+  clearFlowMapLabels();
+  state.flowPresentation = null;
+  renderInvestigationControls();
+  const canvas = el["investigation-canvas"];
+  const groupsLayer = el["investigation-groups"];
+  const nodesLayer = el["investigation-nodes"];
+  const graphMode = state.investigationGraphNodes.length > 0;
+  canvas.style.width = "1800px";
+  canvas.style.height = "1000px";
+  applyInvestigationViewport();
+  state.displayPositions = new Map();
+
+  if (graphMode) {
+    const columns = investigationDefaultColumnCount();
+    const graphNodes = state.investigationGraphNodes.map((graphNode, index) => {
+      const key = boardNodeKey("investigation_node", graphNode.id);
+      const saved = state.boardPositions.get(key);
+      const position = saved
+        ? { x: saved.x, y: saved.y }
+        : { x: 40 + (index % columns) * 360, y: 90 };
+      const card = investigationGraphNode(graphNode, position);
+      state.displayPositions.set(key, position);
+      return card;
+    });
+    nodesLayer.replaceChildren(...graphNodes);
+    renderInvestigationInspector();
+    requestAnimationFrame(() => {
+      layoutUnsavedInvestigationGraphNodes(graphNodes);
+      renderInvestigationGroups();
+      syncInvestigationCanvasBounds();
+      drawInvestigationEdges();
+      if (shouldAutoFitInvestigationViewport()) fitInvestigationContent();
+      focusCodeMapSyncNodes();
+    });
+    return;
+  }
+
+  const taskNodes = state.tasks.map((task, index) => {
+    const position = investigationPosition("task", task.id, index, false);
+    const card = investigationTaskNode(task, position);
+    state.displayPositions.set(boardNodeKey("task", task.id), position);
+    return card;
+  });
+  const artifactNodes = state.projectArtifacts.map((artifact, index) => {
+    const position = investigationPosition("artifact", artifact.id, index, true);
+    const card = investigationArtifactNode(artifact, position);
+    state.displayPositions.set(boardNodeKey("artifact", artifact.id), position);
+    return card;
+  });
+  nodesLayer.replaceChildren(...taskNodes, ...artifactNodes);
+  state.selectedInvestigationNodeId = null;
+  renderInvestigationInspector();
+  requestAnimationFrame(() => {
+    renderInvestigationGroups();
+    syncInvestigationCanvasBounds();
+    drawInvestigationEdges();
+    if (shouldAutoFitInvestigationViewport()) fitInvestigationContent();
+  });
+}
+
+function flowWorkGroupById(groupId) {
+  return state.flowWorkGroups.find((group) => group.id === groupId) || null;
+}
+
+function flowWorkGroupDepth(group) {
+  let depth = 0;
+  const visited = new Set([group.id]);
+  let parentId = group.parentGroupId;
+  while (parentId) {
+    if (visited.has(parentId)) break;
+    visited.add(parentId);
+    depth += 1;
+    parentId = flowWorkGroupById(parentId)?.parentGroupId;
+  }
+  return depth;
+}
+
+function flowWorkGroupDescendantIds(groupId) {
+  const descendants = new Set();
+  const queue = [groupId];
+  while (queue.length > 0) {
+    const parentId = queue.shift();
+    state.flowWorkGroups.forEach((group) => {
+      if (group.parentGroupId !== parentId || descendants.has(group.id)) return;
+      descendants.add(group.id);
+      queue.push(group.id);
+    });
+  }
+  return descendants;
+}
+
+function flowWorkGroupSubtreeIds(groupId) {
+  return new Set([groupId, ...flowWorkGroupDescendantIds(groupId)]);
+}
+
+function flowWorkGroupDirectMemberships(groupId) {
+  return state.flowWorkGroupMemberships.filter((membership) => membership.groupId === groupId);
+}
+
+function flowWorkGroupTaskIds(groupId) {
+  const subtree = flowWorkGroupSubtreeIds(groupId);
+  const taskIds = new Set(
+    state.flowWorkGroupMemberships
+      .filter((membership) => subtree.has(membership.groupId) && membership.entityType === "task")
+      .map((membership) => membership.entityId),
+  );
+  state.flowWorkGroups.forEach((group) => {
+    if (!subtree.has(group.id) || !group.linkedTaskId) return;
+    taskIds.add(group.linkedTaskId);
+    descendantTaskIds(group.linkedTaskId).forEach((taskId) => taskIds.add(taskId));
+  });
+  return taskIds;
+}
+
+function flowCodeScopeLensForTaskIds(taskIds, limit = FLOW_CODE_LENS_SCOPE_LIMIT) {
+  const byNode = new Map();
+  (state.codeMap.codeScopeBindings || []).forEach((binding) => {
+    if (!taskIds.has(binding.taskId)) return;
+    const entry = byNode.get(binding.codeNodeId) || {
+      codeNodeId: binding.codeNodeId,
+      codeNode: binding.codeNode,
+      codeCanonicalIdentity: binding.codeCanonicalIdentity,
+      state: binding.state,
+      taskIds: new Set(),
+      kinds: new Set(),
+    };
+    entry.taskIds.add(binding.taskId);
+    entry.kinds.add(binding.kind);
+    if (!entry.codeNode && binding.codeNode) entry.codeNode = binding.codeNode;
+    if (entry.state !== "active" && binding.state === "active") entry.state = "active";
+    byNode.set(binding.codeNodeId, entry);
+  });
+  const all = [...byNode.values()].sort((left, right) => {
+    const stateDelta = Number(right.state === "active") - Number(left.state === "active");
+    const leftLabel = left.codeNode?.name || left.codeCanonicalIdentity;
+    const rightLabel = right.codeNode?.name || right.codeCanonicalIdentity;
+    return stateDelta || leftLabel.localeCompare(rightLabel);
+  });
+  return { entries: all.slice(0, Math.max(0, limit)), total: all.length, truncated: all.length > limit };
+}
+
+function flowWorkGroupCodeLens(groupId, limit = FLOW_CODE_LENS_SCOPE_LIMIT) {
+  return flowCodeScopeLensForTaskIds(flowWorkGroupTaskIds(groupId), limit);
+}
+
+function addFlowGroupAndAncestors(groupId, target) {
+  const visited = new Set();
+  let current = groupId;
+  while (current && !visited.has(current)) {
+    visited.add(current);
+    target.add(current);
+    current = flowWorkGroupById(current)?.parentGroupId;
+  }
+}
+
+function relatedFlowContextForCodeScope(codeNodeId) {
+  const bindings = (state.codeMap.codeScopeBindings || []).filter((binding) => binding.codeNodeId === codeNodeId);
+  const taskIds = new Set(bindings.map((binding) => binding.taskId));
+  const itemIds = new Set(
+    state.investigationItemTaskLinks
+      .filter((link) => taskIds.has(link.taskId))
+      .map((link) => link.itemId),
+  );
+  const nodeIds = new Set(
+    state.investigationGraphItems
+      .filter((item) => itemIds.has(item.id))
+      .map((item) => item.nodeId),
+  );
+  const groupIds = new Set();
+  state.flowWorkGroupMemberships.forEach((membership) => {
+    if ((membership.entityType === "task" && taskIds.has(membership.entityId))
+      || (membership.entityType === "investigation_node" && nodeIds.has(membership.entityId))) {
+      addFlowGroupAndAncestors(membership.groupId, groupIds);
+    }
+  });
+  state.flowWorkGroups.forEach((group) => {
+    if (!group.linkedTaskId) return;
+    const linkedIds = new Set([group.linkedTaskId, ...descendantTaskIds(group.linkedTaskId)]);
+    if ([...taskIds].some((taskId) => linkedIds.has(taskId))) addFlowGroupAndAncestors(group.id, groupIds);
+  });
+  return { bindings, taskIds, itemIds, nodeIds, groupIds };
+}
+
+function flowWorkGroupProgress(groupId) {
+  const subtree = flowWorkGroupSubtreeIds(groupId);
+  const taskIds = new Set(
+    state.flowWorkGroupMemberships
+      .filter((membership) => subtree.has(membership.groupId) && membership.entityType === "task")
+      .map((membership) => membership.entityId),
+  );
+  const tasks = [...taskIds].map(taskById).filter(Boolean);
+  const done = tasks.filter(task => task.status === "done").length;
+  const active = tasks.filter(task => ["in_progress", "blocked", "review"].includes(task.status)).length;
+  return { total: tasks.length, done, active, planned: tasks.length - done - active };
+}
+
+function flowGroupProgressBar(progress) {
+  const bar = node("span", "flow-group-progress-bar");
+  const text = `Planned ${progress.planned}, active (including blocked/review) ${progress.active}, done ${progress.done} of ${progress.total}`;
+  bar.title = text;
+  bar.setAttribute("role", "img");
+  bar.setAttribute("aria-label", text);
+  for (const kind of ["planned", "active", "done"]) {
+    const segment = node("span", "flow-progress-" + kind);
+    segment.style.width = (100 * progress[kind] / progress.total) + "%";
+    segment.dataset.count = String(progress[kind]);
+    bar.append(segment);
+  }
+  return bar;
+}
+
+function flowWorkGroupPathLabel(group) {
+  const parts = [group.title];
+  const visited = new Set([group.id]);
+  let parentId = group.parentGroupId;
+  while (parentId) {
+    if (visited.has(parentId)) break;
+    visited.add(parentId);
+    const parent = flowWorkGroupById(parentId);
+    if (!parent) break;
+    parts.unshift(parent.title);
+    parentId = parent.parentGroupId;
+  }
+  return parts.join(" › ");
+}
+
+function investigationNodeCard(nodeId) {
+  return [...el["investigation-nodes"].children]
+    .find((card) => card.dataset.entityType === "investigation_node" && card.dataset.entityId === nodeId) || null;
+}
+
+function flowWorkGroupShell(groupId) {
+  return [...el["investigation-groups"].children]
+    .find((shell) => shell.dataset.flowWorkGroupId === groupId) || null;
+}
+
+function toggleFlowCodeLens() {
+  state.flowCodeLensEnabled = !state.flowCodeLensEnabled;
+  if (!state.flowCodeLensEnabled) state.flowCodeFocus = { groupId: null, taskId: null, codeNodeId: null };
+  renderInvestigationControls();
+  if (state.viewMode === "investigation") renderInvestigationBoard();
+}
+
+function focusFlowGroupCode(groupId) {
+  state.flowCodeLensEnabled = true;
+  state.flowCodeFocus = { groupId, taskId: null, codeNodeId: null };
+  renderInvestigationControls();
+  renderInvestigationBoard();
+}
+
+async function jumpToCodeScope(codeNodeId) {
+  if (!codeNodeId || !state.projectId) return;
+  state.flowCodeFocus = { groupId: null, taskId: null, codeNodeId };
+  setViewMode("code-map");
+  await loadCodeMapContext();
+  await openCodeMapNode(codeNodeId, { pushHistory: true });
+}
+
+async function showCodeScopeInFlow(codeNodeId) {
+  if (!codeNodeId || !state.projectId) return;
+  state.flowCodeLensEnabled = true;
+  state.flowCodeFocus = { groupId: null, taskId: null, codeNodeId };
+  setViewMode("investigation");
+  await loadCodeMapContext();
+  renderInvestigationBoard();
+}
+
+function flowCodeLensNode(entry) {
+  const button = node("button", `flow-code-scope-chip ${entry.state}`);
+  button.type = "button";
+  button.disabled = entry.state !== "active";
+  const label = entry.codeNode?.name || entry.codeCanonicalIdentity;
+  button.append(
+    node("strong", "flow-code-scope-name", label),
+    node("span", "flow-code-scope-kind", entry.codeNode?.kind || entry.state),
+  );
+  button.title = entry.state === "active" ? `Open CodeScope: ${label}` : `${label} · ${entry.state}`;
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (entry.state === "active") void jumpToCodeScope(entry.codeNodeId);
+  });
+  return button;
+}
+
+function renderFlowWorkGroupCodeLens(group) {
+  const lens = flowWorkGroupCodeLens(group.id);
+  if (!lens.total) return null;
+  const shell = node("div", "flow-code-lens");
+  const head = node("div", "flow-code-lens-head");
+  head.append(
+    node("span", "flow-code-lens-label", "Code"),
+    node("span", "flow-code-lens-count", `${lens.total} scope${lens.total === 1 ? "" : "s"}`),
+  );
+  shell.append(head);
+  const scopes = node("div", "flow-code-scope-list");
+  lens.entries.slice(0, FLOW_CODE_LENS_INLINE_LIMIT).forEach((entry) => scopes.append(flowCodeLensNode(entry)));
+  if (lens.total > FLOW_CODE_LENS_INLINE_LIMIT) {
+    scopes.append(node("span", "flow-code-scope-more", `+${lens.total - FLOW_CODE_LENS_INLINE_LIMIT} more`));
+  }
+  shell.append(scopes);
+  return shell;
+}
+
+function applyFlowCodeFocus() {
+  const groups = [...el["investigation-groups"].children];
+  const cards = [...el["investigation-nodes"].children];
+  groups.forEach((shell) => shell.classList.remove("code-focus-related", "code-focus-selected"));
+  cards.forEach((card) => card.classList.remove("code-focus-related"));
+  el["investigation-nodes"].querySelectorAll(".investigation-item").forEach((item) => item.classList.remove("code-focus-related"));
+  el["investigation-groups"].querySelectorAll(".flow-work-group-task").forEach((chip) => chip.classList.remove("code-focus-related"));
+  if (!state.flowCodeLensEnabled) return;
+
+  if (state.flowCodeFocus.groupId) {
+    const subtree = flowWorkGroupSubtreeIds(state.flowCodeFocus.groupId);
+    subtree.forEach((groupId) => flowWorkGroupShell(groupId)?.classList.add(groupId === state.flowCodeFocus.groupId ? "code-focus-selected" : "code-focus-related"));
+    return;
+  }
+  if (!state.flowCodeFocus.codeNodeId) return;
+  const context = relatedFlowContextForCodeScope(state.flowCodeFocus.codeNodeId);
+  context.groupIds.forEach((groupId) => flowWorkGroupShell(groupId)?.classList.add("code-focus-related"));
+  context.nodeIds.forEach((nodeId) => investigationNodeCard(nodeId)?.classList.add("code-focus-related"));
+  context.itemIds.forEach((itemId) => {
+    el["investigation-nodes"].querySelector(`[data-investigation-item-id="${CSS.escape(itemId)}"]`)?.classList.add("code-focus-related");
+  });
+  context.taskIds.forEach((taskId) => {
+    el["investigation-groups"].querySelectorAll(`[data-flow-task-id="${CSS.escape(taskId)}"]`).forEach((chip) => chip.classList.add("code-focus-related"));
+  });
+}
+
+// Display-only projection. Keep the complete card DOM geometry and saved
+// coordinates intact for arrangement, group dragging and later expansion.
+function flowRawConnections() {
+  const itemOwners = new Map(state.investigationGraphItems.map(item => [item.id, item.nodeId]));
+  return state.investigationGraphNodes.length
+    ? state.investigationItemLinks.map(link => ({
+        from: boardNodeKey("investigation_node", itemOwners.get(link.fromItemId)),
+        to: boardNodeKey("investigation_node", link.toNodeId), itemId: link.fromItemId, link,
+      }))
+    : state.projectRelations.map(link => ({
+        from: boardNodeKey(link.fromType, link.fromId), to: boardNodeKey(link.toType, link.toId), link,
+      }));
+}
+
+function buildFlowPresentation(detail = currentFlowDetail(), lod = detail === "map" ? computeFlowMapLod() : null) {
+  const groups = new Map(state.flowWorkGroups.map(group => [group.id, group]));
+  const members = new Map(state.flowWorkGroupMemberships.map(m => [boardNodeKey(m.entityType, m.entityId), m.groupId]));
+  const opened = new Set(state.flowDrillStack.map(entry => entry.groupId));
+  const active = state.flowDrillStack.at(-1)?.groupId;
+  const scope = active && state.flowIsolated ? flowWorkGroupSubtreeIds(active) : null;
+  const collapsed = group => {
+    if (opened.has(group.id)) return false;
+    if (state.flowEditMode || state.flowFoldDepth === "saved") return group.collapsed;
+    if (state.flowFoldDepth === "expanded") return false;
+    return flowWorkGroupDepth(group) + 1 >= Number(state.flowFoldDepth);
+  };
+  const folded = new Set([...groups.values()].filter(collapsed).map(group => group.id));
+  const summarized = new Set([...groups.values()].filter(group =>
+    detail === "overview" || (detail === "map" && !folded.has(group.id) && !opened.has(group.id) && lod.summarized.has(group.id))
+  ).map(group => group.id));
+  const collapsedAncestor = (id) => {
+    let outer = null;
+    const seen = new Set();
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const group = groups.get(id);
+      if (!group) break;
+      if (folded.has(group.id) || summarized.has(group.id)) outer = group.id;
+      id = group.parentGroupId;
+    }
+    return outer;
+  };
+  const hiddenGroups = new Map();
+  const summaries = new Map();
+  for (const group of groups.values()) {
+    if (scope && !scope.has(group.id)) { hiddenGroups.set(group.id, null); continue; }
+    const ancestor = collapsedAncestor(group.parentGroupId);
+    if (ancestor) hiddenGroups.set(group.id, ancestor);
+    else if (folded.has(group.id) || summarized.has(group.id)) summaries.set(group.id, { cards: 0, incoming: 0, outgoing: 0 });
+  }
+  const cardKeys = state.investigationGraphNodes.length
+    ? state.investigationGraphNodes.map(n => boardNodeKey("investigation_node", n.id))
+    : [...state.tasks.map(t => boardNodeKey("task", t.id)), ...state.projectArtifacts.map(a => boardNodeKey("artifact", a.id))];
+  const compactCards = detail === "map" ? lod.compactCards : new Set(detail === "full" ? [] : cardKeys);
+  const outsideCards = new Set(cardKeys.filter(key => scope && !scope.has(members.get(key))));
+  const representatives = new Map(cardKeys.map(key => {
+    if (outsideCards.has(key)) return [key, key];
+    const groupId = collapsedAncestor(members.get(key));
+    if (groupId) summaries.get(groupId).cards++;
+    return [key, groupId ? boardNodeKey("flow_work_group", groupId) : key];
+  }));
+  const raw = flowRawConnections().filter(entry => representatives.has(entry.from) && representatives.has(entry.to));
+  const edges = [], bundles = new Map(), boundaryBundles = new Map();
+  const externalRepresentative = key => {
+    let id = members.get(key);
+    const seen = new Set();
+    let outer = null;
+    while (id && groups.has(id) && !scope.has(id) && !seen.has(id)) {
+      seen.add(id);
+      outer = id;
+      id = groups.get(id).parentGroupId;
+    }
+    return outer ? boardNodeKey("flow_work_group", outer) : key;
+  };
+  for (const entry of raw) {
+    const from = representatives.get(entry.from), to = representatives.get(entry.to);
+    if (!from || !to) continue;
+    const fromOutside = outsideCards.has(entry.from), toOutside = outsideCards.has(entry.to);
+    if (fromOutside || toOutside) {
+      if (fromOutside && toOutside) continue;
+      const external = externalRepresentative(fromOutside ? entry.from : entry.to);
+      const inside = boardNodeKey("flow_work_group", active);
+      const source = fromOutside ? external : inside, target = toOutside ? external : inside;
+      const key = JSON.stringify([source, target]);
+      const bundle = boundaryBundles.get(key) ?? { from: source, to: target, external, incoming: fromOutside, links: [], entries: [], aggregate: true };
+      bundle.links.push(entry.link);
+      bundle.entries.push(entry);
+      boundaryBundles.set(key, bundle);
+      // Keep collapsed subgroup inbound/outbound summaries accurate.
+      const summary = summaries.get((fromOutside ? to : from).slice("flow_work_group:".length));
+      if (summary) summary[fromOutside ? "incoming" : "outgoing"]++;
+      continue;
+    }
+    const remapped = from !== entry.from || to !== entry.to;
+    const aggregate = remapped || compactCards.has(entry.from) || compactCards.has(entry.to);
+    if (remapped && from === to) continue;
+    if (!aggregate) {
+      edges.push({ from, to, itemId: entry.itemId, links: [entry.link], aggregate: false });
+      continue;
+    }
+    const key = JSON.stringify([from, to]);
+    let bundle = bundles.get(key);
+    if (!bundle) {
+      bundle = { from, to, links: [], entries: [], aggregate: true };
+      bundles.set(key, bundle);
+      edges.push(bundle);
+    }
+    bundle.links.push(entry.link);
+    bundle.entries.push(entry);
+    const sourceSummary = summaries.get(from.slice("flow_work_group:".length));
+    const targetSummary = summaries.get(to.slice("flow_work_group:".length));
+    if (from.startsWith("flow_work_group:") && sourceSummary) sourceSummary.outgoing++;
+    if (to.startsWith("flow_work_group:") && targetSummary) targetSummary.incoming++;
+  }
+  return { detail, representatives, hiddenGroups, summaries, edges, outsideCards, boundaryEdges: [...boundaryBundles.values()], opened, folded, summarized, compactCards, raw, members };
+}
+
+// Independent directed breadth-first walks: never traverse an incoming edge
+// during the outgoing walk (or vice versa). Record all traversed link IDs,
+// including parallel links and cycle-closing edges; expand each card once.
+function computeFlowTrace(start, depth, raw) {
+  const incoming = new Map(), outgoing = new Map();
+  for (const entry of raw) {
+    if (!incoming.has(entry.to)) incoming.set(entry.to, []);
+    if (!outgoing.has(entry.from)) outgoing.set(entry.from, []);
+    incoming.get(entry.to).push(entry);
+    outgoing.get(entry.from).push(entry);
+  }
+  const walk = (adjacency, endpoint) => {
+    const distances = new Map([[start, 0]]), links = new Set();
+    let frontier = [start];
+    for (let hop = 1; hop <= depth && frontier.length; hop++) {
+      const next = [];
+      for (const key of frontier) {
+        for (const entry of adjacency.get(key) ?? []) {
+          links.add(entry.link.id);
+          const other = entry[endpoint];
+          if (!distances.has(other)) { distances.set(other, hop); next.push(other); }
+        }
+      }
+      frontier = next;
+    }
+    distances.delete(start);
+    return { distances, links };
+  };
+  const upstream = walk(incoming, "from"), downstream = walk(outgoing, "to");
+  return { upstream, downstream, cards: new Set([start, ...upstream.distances.keys(), ...downstream.distances.keys()]) };
+}
+
+function currentFlowTrace() {
+  const start = state.flowTraceCardKey;
+  if (!start || !state.flowTraceDepth || state.flowEditMode) return null;
+  const raw = state.flowPresentation?.raw ?? flowRawConnections();
+  const cached = state.flowTraceCache;
+  if (cached?.raw === raw && cached.start === start && cached.depth === state.flowTraceDepth) return cached.result;
+  const result = computeFlowTrace(start, state.flowTraceDepth, raw);
+  state.flowTraceCache = { raw, start, depth: state.flowTraceDepth, result };
+  return result;
+}
+
+function applyFlowTrace() {
+  const trace = currentFlowTrace(), presentation = state.flowPresentation;
+  const visible = new Set(), relatedGroups = new Set();
+  if (trace && presentation) {
+    for (const key of trace.cards) {
+      if (presentation.outsideCards.has(key)) continue;
+      const rep = presentation.representatives.get(key);
+      if (rep) visible.add(rep);
+      const groupId = presentation.members.get(key);
+      if (groupId) for (const id of flowGroupAncestry(groupId)) relatedGroups.add(id);
+    }
+  }
+  const active = Boolean(trace && presentation);
+  for (const card of el["investigation-nodes"].children) {
+    const related = visible.has(boardNodeKey(card.dataset.entityType, card.dataset.entityId));
+    card.classList.toggle("flow-trace-related", active && related);
+    card.classList.toggle("flow-trace-dim", active && !related);
+  }
+  for (const shell of el["investigation-groups"].children) {
+    const related = relatedGroups.has(shell.dataset.flowWorkGroupId) || visible.has(boardNodeKey("flow_work_group", shell.dataset.flowWorkGroupId));
+    shell.classList.toggle("flow-trace-related", active && related);
+    shell.classList.toggle("flow-trace-dim", active && !related);
+  }
+  const mark = (element, edge) => {
+    const up = active && edge?.links.some(link => trace.upstream.links.has(link.id));
+    const down = active && edge?.links.some(link => trace.downstream.links.has(link.id));
+    element.classList.toggle("flow-trace-incoming", Boolean(up));
+    element.classList.toggle("flow-trace-outgoing", Boolean(down));
+    element.classList.toggle("flow-trace-dim", active && !up && !down);
+  };
+  for (const element of el["investigation-edges"].querySelectorAll("[data-flow-edge-index]")) {
+    mark(element, presentation?.edges[Number(element.dataset.flowEdgeIndex)]);
+  }
+  for (const element of document.querySelectorAll("[data-flow-boundary-index]")) {
+    mark(element, presentation?.boundaryEdges[Number(element.dataset.flowBoundaryIndex)]);
+  }
+}
+
+function renderFlowTraceSection(key) {
+  const section = node("section", "investigation-inspector-section flow-trace-section");
+  const control = node("label", "flow-trace-depth", "Trace depth ");
+  const select = node("select", "");
+  select.setAttribute("aria-label", "Flow trace depth");
+  select.append(option("0", "Off"), option("1", "1 hop"), option("2", "2 hops"));
+  select.value = String(state.flowTraceDepth);
+  select.addEventListener("change", () => {
+    state.flowTraceDepth = Number(select.value);
+    renderInvestigationInspector();
+  });
+  control.append(select);
+  section.append(control);
+  const trace = currentFlowTrace() ?? computeFlowTrace(key, Math.max(1, state.flowTraceDepth), state.flowPresentation?.raw ?? flowRawConnections());
+  for (const [direction, result] of [["Incoming", trace.upstream], ["Outgoing", trace.downstream]]) {
+    const list = node("div", "flow-trace-list");
+    list.dataset.flowTraceDirection = direction.toLowerCase();
+    list.append(node("span", "investigation-inspector-section-title", direction + " cards (" + result.distances.size + ")"));
+    if (!result.distances.size) list.append(node("span", "investigation-inspector-empty", "No connected cards."));
+    for (const [target, hops] of result.distances) {
+      const jump = node("button", "investigation-target-jump", (direction === "Incoming" ? "← " : "→ ") + flowEntityTitle(target) + " · " + hops + " hop" + (hops === 1 ? "" : "s"));
+      jump.type = "button";
+      jump.dataset.flowTraceTarget = target;
+      jump.dataset.hops = String(hops);
+      jump.addEventListener("click", () => navigateFlowTraceCard(target));
+      list.append(jump);
+    }
+    section.append(list);
+  }
+  return section;
+}
+
+function navigateFlowTraceCard(key) {
+  navigateFlowBundleCard(key);
+}
+
+function selectFlowLegacyCard(key) {
+  state.selectedFlowGroupId = null;
+  state.selectedInvestigationNodeId = null;
+  state.flowTraceCardKey = key;
+  for (const card of el["investigation-nodes"].children) {
+    card.classList.toggle("selected", boardNodeKey(card.dataset.entityType, card.dataset.entityId) === key);
+  }
+  for (const shell of el["investigation-groups"].children) shell.classList.remove("selected");
+  renderInvestigationInspector();
+}
+
+function clearFlowLodAnimations() {
+  for (const [element, animation] of state.flowLodAnimations) {
+    animation.cancel();
+    element.classList.remove("flow-lod-exiting");
+  }
+  state.flowLodAnimations.clear();
+  el["investigation-edges"]?.querySelector(".flow-lod-edge-ghost")?.remove();
+}
+
+// Keep visibility/selection authoritative immediately. Only the visual
+// opacity of an exiting inert element survives for a bounded 180ms.
+function animateFlowLod(element, hidden, wasHidden, changed = false) {
+  if (hidden === wasHidden && !changed) return;
+  const prior = state.flowLodAnimations.get(element);
+  const initial = prior ? Number(getComputedStyle(element).opacity) : wasHidden ? 0 : changed && !hidden ? .35 : Number(getComputedStyle(element).opacity);
+  prior?.cancel();
+  state.flowLodAnimations.delete(element);
+  element.classList.toggle("flow-lod-exiting", hidden);
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    element.classList.remove("flow-lod-exiting");
+    return;
+  }
+  const target = hidden ? 0 : Number(getComputedStyle(element).opacity);
+  const animation = element.animate([{opacity:initial},{opacity:target}], {duration:180,easing:"ease-out"});
+  state.flowLodAnimations.set(element, animation);
+  animation.onfinish = () => {
+    if (state.flowLodAnimations.get(element) !== animation) return;
+    state.flowLodAnimations.delete(element);
+    element.classList.remove("flow-lod-exiting");
+    animation.cancel();
+  };
+}
+
+function renderInvestigationGroups(lod = null) {
+  const layer = el["investigation-groups"];
+  if (!layer) return;
+  const detail = currentFlowDetail();
+  const previous = state.flowPresentation;
+  const transition = Boolean(lod && detail === "map" && previous?.detail === "map");
+  if (!transition) clearFlowLodAnimations();
+  const oldShells = transition ? new Map([...layer.children].map(shell => [shell.dataset.flowWorkGroupId, shell])) : null;
+  const pending = [];
+  if (detail === "map") state.flowMapLod = lod ?? computeFlowMapLod();
+  const presentation = state.flowPresentation = buildFlowPresentation(detail, detail === "map" ? state.flowMapLod : null);
+  el["investigation-canvas"].dataset.flowDetail = presentation.detail;
+  // Read the old full heights before changing any card's visibility or
+  // compactness. Interleaving these reads with writes forces layout for
+  // each card during a large detail transition.
+  for (const card of el["investigation-nodes"].children) {
+    if (!card.classList.contains("flow-compact-card")) card.dataset.flowFullHeight = String(card.offsetHeight);
+  }
+  for (const card of el["investigation-nodes"].children) {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    const hidden = presentation.outsideCards.has(key) || (presentation.representatives.has(key) && presentation.representatives.get(key) !== key);
+    const wasHidden = card.inert;
+    const wasCompact = card.classList.contains("flow-compact-card");
+    card.classList.toggle("flow-hidden-by-collapse", hidden);
+    if (!transition || !hidden) card.classList.toggle("flow-compact-card", presentation.compactCards.has(key));
+    card.inert = hidden;
+    if (transition) pending.push([card, hidden, wasHidden, !hidden && wasCompact !== presentation.compactCards.has(key)]);
+  }
+  const groups = [...state.flowWorkGroups].sort((left, right) => {
+    const depthDelta = flowWorkGroupDepth(left) - flowWorkGroupDepth(right);
+    return depthDelta || left.createdAt.localeCompare(right.createdAt);
+  });
+  const shells = groups.map((group) => {
+    const collapsed = presentation.folded.has(group.id);
+    const overview = presentation.summarized.has(group.id);
+    const hidden = presentation.hiddenGroups.has(group.id);
+    const old = oldShells?.get(group.id);
+    const content = JSON.stringify([collapsed, overview, presentation.summaries.get(group.id)]);
+    if (old && (hidden || old._flowLodContent === content)) {
+      const wasHidden = old.inert;
+      old.classList.toggle("flow-hidden-by-collapse", hidden);
+      old.inert = hidden;
+      old.classList.toggle("selected", state.selectedFlowGroupId === group.id);
+      pending.push([old, hidden, wasHidden]);
+      return old;
+    }
+    const depth = flowWorkGroupDepth(group);
+    const shell = node("section", `investigation-group flow-work-group depth-${Math.min(depth, 4)}`);
+    shell._flowLodContent = content;
+    shell.dataset.flowWorkGroupId = group.id;
+    shell.style.left = `${group.x}px`;
+    shell.style.top = `${group.y}px`;
+    shell.style.width = `${group.width}px`;
+    shell.style.height = `${collapsed ? 56 : group.height}px`;
+    shell.style.zIndex = String(depth + 1);
+    shell.classList.toggle("collapsed", Boolean(collapsed));
+    shell.classList.toggle("flow-overview-group", overview);
+    shell.classList.toggle("flow-map-summary", overview && presentation.detail === "map");
+    shell.classList.toggle("flow-hidden-by-collapse", hidden);
+    shell.inert = hidden;
+    shell.classList.toggle("selected", state.selectedFlowGroupId === group.id);
+
+    const head = node("button", "investigation-group-head");
+    head.type = "button";
+    head.title = "Select group to read its goal (drag in Edit layout)";
+    head.setAttribute("aria-label", "View group details: " + group.title);
+    const summary = node("span", "investigation-group-summary");
+    summary.append(
+      node("span", "investigation-group-kicker", depth ? `Group · L${depth + 1}` : "Group"),
+      node("strong", "investigation-group-title", group.title),
+    );
+    const progress = flowWorkGroupProgress(group.id);
+    if (progress.total) summary.append(node("span", "investigation-group-progress", `${progress.done}/${progress.total} done`));
+    if (progress.total && (overview || collapsed)) summary.append(flowGroupProgressBar(progress));
+    const collapsedSummary = presentation.summaries.get(group.id);
+    if (collapsedSummary) {
+      const { cards, incoming, outgoing } = collapsedSummary;
+      const counts = node("span", "investigation-group-progress flow-collapsed-summary", `${cards} cards · in ${incoming} · out ${outgoing}`);
+      counts.title = `${cards} hidden cards, ${incoming} incoming and ${outgoing} outgoing connections`;
+      summary.append(counts);
+    }
+    const childCount = state.flowWorkGroups.filter((candidate) => candidate.parentGroupId === group.id).length;
+    if (childCount && !overview) summary.append(node("span", "investigation-group-progress", `${childCount} sub`));
+    head.append(summary);
+    if (group.goal) {
+      const goal = node("span", "investigation-group-goal", overview ? group.goal : "Goal");
+      if (overview) goal.title = group.goal;
+      summary.append(goal);
+    }
+    attachInvestigationGroupDrag(head, shell, group);
+    head.addEventListener("click", () => {
+      if (head._suppressClick) {
+        head._suppressClick = false;
+        return;
+      }
+      selectFlowWorkGroup(group.id);
+    });
+    head.addEventListener("dblclick", event => {
+      event.stopPropagation();
+      if (!state.flowEditMode) enterFlowGroup(group.id);
+    });
+    shell.append(head);
+
+    const actions = node("div", "flow-work-group-actions");
+    const codeLens = flowWorkGroupCodeLens(group.id, 1);
+    if (codeLens.total) {
+      const code = node("button", "graph-icon-button flow-code-action", "⌘");
+      code.type = "button";
+      code.title = `Show ${codeLens.total} related CodeScope${codeLens.total === 1 ? "" : "s"}`;
+      code.addEventListener("click", (event) => {
+        event.stopPropagation();
+        focusFlowGroupCode(group.id);
+      });
+      actions.append(code);
+    }
+    const addChild = node("button", "graph-icon-button", "+");
+    addChild.type = "button";
+    addChild.title = "Add subgroup";
+    addChild.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void createFlowWorkGroupFromPrompt(group.id);
+    });
+    const edit = node("button", "graph-icon-button", "✎");
+    edit.type = "button";
+    edit.title = "Edit visual group";
+    edit.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void editFlowWorkGroupFromPrompt(group);
+    });
+    actions.append(addChild, edit);
+    shell.append(actions);
+    if (!collapsed && !group.collapsed) {
+      const resize = node("div", "flow-work-group-resize");
+      resize.setAttribute("role", "button");
+      resize.setAttribute("tabindex", "0");
+      resize.setAttribute("aria-label", `Resize ${group.title}`);
+      resize.title = "Resize group in Edit layout";
+      attachFlowWorkGroupResize(resize, shell, group);
+      shell.append(resize);
+    }
+
+    if (state.flowCodeLensEnabled) {
+      const lens = renderFlowWorkGroupCodeLens(group);
+      if (lens) shell.append(lens);
+    }
+
+    if (!collapsed) {
+      const taskMemberships = flowWorkGroupDirectMemberships(group.id).filter((membership) => membership.entityType === "task");
+      if (taskMemberships.length > 0) {
+        const taskRail = node("div", "flow-work-group-task-rail");
+        taskMemberships.forEach((membership) => {
+          const task = taskById(membership.entityId);
+          if (!task) return;
+          const chip = node("button", "flow-work-group-task");
+          chip.type = "button";
+          chip.dataset.flowTaskId = task.id;
+          chip.append(taskStatusIcon(task.status), node("span", "flow-work-group-task-title", task.title));
+          if (state.flowCodeLensEnabled) {
+            const taskLens = flowCodeScopeLensForTaskIds(new Set([task.id]), 1);
+            if (taskLens.total) chip.append(node("span", "flow-work-group-task-code-count", `${taskLens.total} code`));
+          }
+          chip.addEventListener("click", (event) => {
+            event.stopPropagation();
+            void openTask(task.id);
+          });
+          taskRail.append(chip);
+        });
+        shell.append(taskRail);
+      }
+    }
+    if (transition && !hidden) pending.push([shell, false, old?.inert ?? true, Boolean(old && !old.inert)]);
+    if (old) {
+      state.flowLodAnimations.get(old)?.cancel();
+      state.flowLodAnimations.delete(old);
+    }
+    return shell;
+  });
+  if (transition) {
+    // Preserve the connected DOM identity of unchanged groups, including
+    // their focus and any in-flight opacity transition.
+    for (let i = 0; i < shells.length; i++) {
+      if (layer.children[i] !== shells[i]) layer.replaceChild(shells[i], layer.children[i]);
+    }
+  } else layer.replaceChildren(...shells);
+  placeFlowGroupHeaders();
+  updateFlowMapBoundaries(presentation);
+  applyFlowCodeFocus();
+  const selectedKey = state.selectedInvestigationNodeId && boardNodeKey("investigation_node", state.selectedInvestigationNodeId);
+  const representative = selectedKey && presentation.representatives.get(selectedKey);
+  const hiddenSelection = state.selectedFlowGroupId && presentation.hiddenGroups.get(state.selectedFlowGroupId);
+  if (hiddenSelection) selectFlowWorkGroup(hiddenSelection);
+  else if (representative && representative !== selectedKey) {
+    // Preserve the selected original card across semantic zoom/collapse.
+    // Its representative group receives trace emphasis instead.
+    if (!state.flowTraceCardKey) selectFlowWorkGroup(representative.slice("flow_work_group:".length));
+  }
+  else if (presentation.outsideCards.has(selectedKey) ||
+      (state.selectedFlowGroupId && presentation.hiddenGroups.has(state.selectedFlowGroupId))) clearInvestigationSelection();
+  renderFlowDrillControls();
+  applyFlowTrace();
+  for (const args of pending) animateFlowLod(...args);
+}
+
+// Only the painted boundary shrinks. The group shell remains the canonical
+// anchor and size used for LOD, header placement, editing and full measurement.
+function updateFlowMapBoundaries(presentation) {
+  if (presentation.detail !== "map") return;
+  const shells = new Map([...el["investigation-groups"].children].map(shell => [shell.dataset.flowWorkGroupId,shell]));
+  const bounds = new Map();
+  const groups = new Map(state.flowWorkGroups.map(group => [group.id,group]));
+  const merge = (a,b) => ({left:Math.min(a.left,b.left),top:Math.min(a.top,b.top),right:Math.max(a.right,b.right),bottom:Math.max(a.bottom,b.bottom)});
+  const children = new Map();
+  const add = (id,rect) => { if (id) children.set(id,children.has(id)?merge(children.get(id),rect):rect); };
+  for (const card of el["investigation-nodes"].children) {
+    if (card.inert) continue;
+    const key=boardNodeKey(card.dataset.entityType,card.dataset.entityId);
+    const pos=state.displayPositions.get(key);
+    if (pos) add(presentation.members.get(key),{left:pos.x,top:pos.y,right:pos.x+card.offsetWidth,bottom:pos.y+card.offsetHeight});
+  }
+  // Shells are in depth order; process deepest children first.
+  for (const [id,shell] of [...shells].reverse()) {
+    const group=groups.get(id);
+    if (!group || shell.inert) continue;
+    const original={left:group.x,top:group.y,right:group.x+group.width,bottom:group.y+shell.offsetHeight};
+    let rect=original;
+    const terminal=presentation.summarized.has(id)||presentation.folded.has(id);
+    if (!terminal) {
+      const head=shell.querySelector(".investigation-group-head");
+      let content={left:group.x,top:group.y,right:group.x+80,bottom:group.y+56};
+      for (const control of [head,shell.querySelector(".flow-work-group-actions"),shell.querySelector(".flow-work-group-task-rail"),shell.querySelector(".flow-code-lens")]) {
+        if (!control || !control.offsetWidth || !control.offsetHeight) continue;
+        content=merge(content,{left:group.x+control.offsetLeft,top:group.y+control.offsetTop,right:group.x+control.offsetLeft+control.offsetWidth,bottom:group.y+control.offsetTop+control.offsetHeight});
+      }
+      if(children.has(id)) content=merge(content,children.get(id));
+      rect={left:Math.min(group.x,content.left-16),top:Math.min(group.y,content.top-16),right:Math.max(group.x+80,content.right+16),bottom:Math.max(group.y+56,content.bottom+16)};
+      // Preserve the saved top-left when all content is inside the group.
+      if(content.left>=group.x) rect.left=group.x;
+      if(content.top>=group.y) rect.top=group.y;
+      shell.classList.add("flow-map-boundary");
+      shell.style.setProperty("--flow-boundary-left",(rect.left-group.x)+"px");
+      shell.style.setProperty("--flow-boundary-top",(rect.top-group.y)+"px");
+      shell.style.setProperty("--flow-boundary-width",(rect.right-rect.left)+"px");
+      shell.style.setProperty("--flow-boundary-height",(rect.bottom-rect.top)+"px");
+    } else shell.classList.remove("flow-map-boundary");
+    bounds.set(id,rect);
+    add(group.parentGroupId,rect);
+  }
+  presentation.mapBounds=bounds;
+}
+
+function placeFlowGroupHeaders() {
+  const cards = [...el["investigation-nodes"].children].filter((card) => card.dataset.entityId && !card.inert);
+  const obstacles = cards.map((card) => ({
+    x: Number.parseFloat(card.style.left) || 0,
+    y: Number.parseFloat(card.style.top) || 0,
+    width: card.offsetWidth,
+    height: card.offsetHeight,
+  }));
+  const overlapArea = (a, b) =>
+    Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
+    Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  for (const group of state.flowWorkGroups) {
+    const shell = flowWorkGroupShell(group.id);
+    const head = shell?.querySelector(".investigation-group-head");
+    if (!shell || !head || shell.inert || shell.classList.contains("flow-overview-group")) continue;
+    const width = head.offsetWidth;
+    const height = head.offsetHeight;
+    const groupHeight = shell.classList.contains("collapsed") ? 56 : group.height;
+    const placements = [
+      { x: 12, y: 8 }, { x: Math.max(12, group.width - width - 12), y: 8 },
+      { x: 12, y: Math.max(8, groupHeight - height - 8) },
+      { x: Math.max(12, group.width - width - 12), y: Math.max(8, groupHeight - height - 8) },
+      { x: 12, y: -height - 8 }, { x: Math.max(12, group.width - width - 12), y: -height - 8 },
+      { x: -width - 10, y: 8 }, { x: group.width + 10, y: 8 },
+      { x: 12, y: groupHeight + 8 }, { x: group.width + 10, y: groupHeight + 8 },
+    ];
+    // Dense scenes may fill every group corner. Search further along the
+    // perimeter rather than covering another node or a previously placed label.
+    for (let ring = 1; ring <= 12; ring++) {
+      const offset = ring * (height + 14) + 8;
+      placements.push(
+        { x: 12, y: -height - offset },
+        { x: group.width + offset, y: 8 },
+        { x: 12, y: groupHeight + offset },
+        { x: -width - offset, y: 8 },
+      );
+    }
+    const actions = shell.querySelector(".flow-work-group-actions");
+    const controls = actions ? [{
+      x: group.x + actions.offsetLeft, y: group.y + actions.offsetTop,
+      width: actions.offsetWidth, height: actions.offsetHeight,
+    }] : [];
+    const taskRail = shell.querySelector(".flow-work-group-task-rail");
+    if (taskRail) controls.push({
+      x: group.x + taskRail.offsetLeft, y: group.y + taskRail.offsetTop,
+      width: taskRail.offsetWidth, height: taskRail.offsetHeight,
+    });
+    const codeLens = shell.querySelector(".flow-code-lens");
+    if (codeLens) controls.push({
+      x: group.x + codeLens.offsetLeft, y: group.y + codeLens.offsetTop,
+      width: codeLens.offsetWidth, height: codeLens.offsetHeight,
+    });
+    const sorted = placements.map((position, index) => {
+      const rect = { x: group.x + position.x, y: group.y + position.y, width, height };
+      const collision = [...obstacles, ...controls].reduce((sum, obstacle) =>
+        sum + overlapArea(rect, obstacle), 0);
+      const outsideCanvas = rect.x < 8 || rect.y < 8 ? 1e9 : 0;
+      return { position, rect, index, penalty: collision + outsideCanvas };
+    }).sort((a, b) => a.penalty - b.penalty || a.index - b.index);
+    const best = sorted[0];
+    if (!best) continue;
+    head.style.left = best.position.x + "px";
+    head.style.top = best.position.y + "px";
+    head.dataset.placement = best.index < 4 ? "inside" : "outside";
+    obstacles.push(best.rect);
+  }
+}
+
+function attachInvestigationGroupDrag(head, shell, group) {
+  head.addEventListener("pointerdown", (event) => {
+    if (!state.flowEditMode || event.button !== 0 || state.investigationHistoryBusy) return;
+    const subtreeIds = flowWorkGroupSubtreeIds(group.id);
+    const groupStarts = [...subtreeIds].map((groupId) => {
+      const memberGroup = flowWorkGroupById(groupId);
+      return memberGroup ? { groupId, position: { x: memberGroup.x, y: memberGroup.y } } : null;
+    }).filter(Boolean);
+    const nodeIds = new Set(
+      state.flowWorkGroupMemberships
+        .filter((membership) => subtreeIds.has(membership.groupId) && membership.entityType === "investigation_node")
+        .map((membership) => membership.entityId),
+    );
+    const nodeStarts = [...nodeIds].map((nodeId) => {
+      const position = state.displayPositions.get(boardNodeKey("investigation_node", nodeId));
+      return position ? { nodeId, position: { ...position } } : null;
+    }).filter(Boolean);
+    if (groupStarts.length === 0) return;
+
+    event.preventDefault();
+    head.setPointerCapture(event.pointerId);
+    head.classList.add("dragging-group");
+    const startClientX = event.clientX;
+    const startClientY = event.clientY;
+    const minDx = Math.max(...groupStarts.map((entry) => 8 - entry.position.x));
+    const minDy = Math.max(...groupStarts.map((entry) => 8 - entry.position.y));
+    let latestDx = 0;
+    let latestDy = 0;
+    let moved = false;
+
+    const onMove = (moveEvent) => {
+      if (moveEvent.pointerId !== event.pointerId) return;
+      const rawDx = (moveEvent.clientX - startClientX) / state.investigationZoom;
+      const rawDy = (moveEvent.clientY - startClientY) / state.investigationZoom;
+      if (Math.abs(rawDx) + Math.abs(rawDy) > 3) moved = true;
+      latestDx = Math.max(minDx, rawDx);
+      latestDy = Math.max(minDy, rawDy);
+      groupStarts.forEach((entry) => {
+        const memberShell = flowWorkGroupShell(entry.groupId);
+        if (memberShell) memberShell.style.transform = `translate(${latestDx}px, ${latestDy}px)`;
+      });
+      nodeStarts.forEach((entry) => {
+        const next = { x: entry.position.x + latestDx, y: entry.position.y + latestDy };
+        state.displayPositions.set(boardNodeKey("investigation_node", entry.nodeId), next);
+        const card = investigationNodeCard(entry.nodeId);
+        if (card) setInvestigationNodePosition(card, next);
+      });
+      drawInvestigationEdges();
+    };
+
+    const onEnd = (endEvent) => {
+      if (endEvent.pointerId !== event.pointerId) return;
+      head.removeEventListener("pointermove", onMove);
+      head.removeEventListener("pointerup", onEnd);
+      head.removeEventListener("pointercancel", onEnd);
+      head.classList.remove("dragging-group");
+      if (!moved) return;
+      head._suppressClick = true;
+      const groupMoves = groupStarts.map((entry) => ({
+        entityType: "flow_work_group",
+        entityId: entry.groupId,
+        from: entry.position,
+        to: { x: entry.position.x + latestDx, y: entry.position.y + latestDy },
+      }));
+      const nodeMoves = nodeStarts.map((entry) => ({
+        entityType: "investigation_node",
+        entityId: entry.nodeId,
+        from: entry.position,
+        to: { x: entry.position.x + latestDx, y: entry.position.y + latestDy },
+      }));
+      void commitInvestigationGroupMove([...groupMoves, ...nodeMoves]);
+    };
+
+    head.addEventListener("pointermove", onMove);
+    head.addEventListener("pointerup", onEnd);
+    head.addEventListener("pointercancel", onEnd);
+  });
+}
+
+function attachFlowWorkGroupResize(handle, shell, group) {
+  handle.addEventListener("keydown", (event) => {
+    if (!state.flowEditMode || state.investigationHistoryBusy) return;
+    if (!["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    const step = event.shiftKey ? 40 : 20;
+    void saveFlowWorkGroupSize(group, {
+      width: clamp(group.width + (event.key === "ArrowRight" ? step : event.key === "ArrowLeft" ? -step : 0), 220, 2400),
+      height: clamp(group.height + (event.key === "ArrowDown" ? step : event.key === "ArrowUp" ? -step : 0), 140, 2400),
+    });
+  });
+  handle.addEventListener("pointerdown", (event) => {
+    if (!state.flowEditMode || state.investigationHistoryBusy || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const before = { width: group.width, height: group.height };
+    let after = { ...before };
+    const move = (next) => {
+      if (next.pointerId !== event.pointerId) return;
+      after = {
+        width: clamp(Math.round(before.width + (next.clientX - startX) / state.investigationZoom), 220, 2400),
+        height: clamp(Math.round(before.height + (next.clientY - startY) / state.investigationZoom), 140, 2400),
+      };
+      shell.style.width = `${after.width}px`;
+      shell.style.height = `${after.height}px`;
+      syncInvestigationCanvasBounds();
+    };
+    const end = (next) => {
+      if (next.pointerId !== event.pointerId) return;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("blur", cancel);
+      if (next.type !== "pointerup" || (before.width === after.width && before.height === after.height)) {
+        shell.style.width = `${before.width}px`;
+        shell.style.height = `${before.height}px`;
+        return;
+      }
+      void saveFlowWorkGroupSize(group, after);
+    };
+    const cancel = () => end({ pointerId: event.pointerId, type: "pointercancel" });
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("blur", cancel);
+  });
+}
+
+async function saveFlowWorkGroupSize(group, size) {
+  state.investigationHistoryBusy = true;
+  renderInvestigationControls();
+  try {
+    const { group: updated } = await api(`/flow-work-groups/${encodeURIComponent(group.id)}`, {
+      method: "PATCH", actor: true,
+      body: { ...size, expectedRevision: group.revision },
+    });
+    const index = state.flowWorkGroups.findIndex((entry) => entry.id === group.id);
+    if (index >= 0) state.flowWorkGroups[index] = updated;
+  } catch (error) {
+    fail(error);
+  } finally {
+    state.investigationHistoryBusy = false;
+    renderInvestigationControls();
+    renderInvestigationGroups();
+    syncInvestigationCanvasBounds();
+    drawInvestigationEdges();
+  }
+}
+
+async function persistFlowWorkGroupPosition(groupId, position) {
+  const group = flowWorkGroupById(groupId);
+  if (!group) return null;
+  const { group: updated } = await api(`/flow-work-groups/${encodeURIComponent(groupId)}`, {
+    method: "PATCH", actor: true,
+    body: { x: position.x, y: position.y, expectedRevision: group.revision },
+  });
+  const index = state.flowWorkGroups.findIndex((candidate) => candidate.id === groupId);
+  if (index >= 0) state.flowWorkGroups[index] = updated;
+  return { x: updated.x, y: updated.y };
+}
+
+async function persistFlowHistoryMove(move) {
+  if (move.entityType === "flow_work_group") return persistFlowWorkGroupPosition(move.entityId, move.to);
+  return persistInvestigationPosition(move.entityType, move.entityId, move.to);
+}
+
+async function commitInvestigationGroupMove(moves) {
+  state.investigationHistoryBusy = true;
+  renderInvestigationControls();
+  const historyEntries = [];
+  for (const move of moves) {
+    const saved = await persistFlowHistoryMove(move);
+    if (!saved) continue;
+    historyEntries.push({
+      entityType: move.entityType,
+      entityId: move.entityId,
+      from: { ...move.from },
+      to: { x: saved.x, y: saved.y },
+    });
+  }
+  if (historyEntries.length > 0) {
+    state.investigationUndo.push({ moves: historyEntries });
+    if (state.investigationUndo.length > 100) state.investigationUndo.shift();
+    state.investigationRedo = [];
+  }
+  state.investigationHistoryBusy = false;
+  renderInvestigationControls();
+  renderInvestigationGroups();
+  syncInvestigationCanvasBounds();
+  drawInvestigationEdges();
+}
+
+function investigationDefaultColumnCount() {
+  const boardWidth = el["investigation-board"]?.clientWidth || 1440;
+  const cardWidth = 330;
+  const columnStep = 360;
+  const horizontalPadding = 40;
+  const usableWidth = Math.max(cardWidth, boardWidth - horizontalPadding * 2);
+  return clamp(Math.floor((usableWidth + (columnStep - cardWidth)) / columnStep), 1, 4);
+}
+
+function layoutUnsavedInvestigationGraphNodes(cards) {
+  const columns = investigationDefaultColumnCount();
+  const columnStep = 360;
+  const columnWidth = 330;
+  const gap = 28;
+  const columnX = Array.from({ length: columns }, (_, index) => 40 + index * columnStep);
+  const columnBottoms = Array(columns).fill(90);
+
+  state.investigationGraphNodes.forEach((graphNode, index) => {
+    const key = boardNodeKey("investigation_node", graphNode.id);
+    const saved = state.boardPositions.get(key);
+    const card = cards[index];
+    if (!saved || !card) return;
+    const right = saved.x + card.offsetWidth;
+    columnX.forEach((x, column) => {
+      const overlapsColumn = saved.x < x + columnWidth && right > x;
+      if (overlapsColumn) columnBottoms[column] = Math.max(columnBottoms[column], saved.y + card.offsetHeight + gap);
+    });
+  });
+
+  state.investigationGraphNodes.forEach((graphNode, index) => {
+    const key = boardNodeKey("investigation_node", graphNode.id);
+    if (state.boardPositions.has(key)) return;
+    const card = cards[index];
+    if (!card) return;
+    let column = 0;
+    for (let candidate = 1; candidate < columns; candidate += 1) {
+      if (columnBottoms[candidate] < columnBottoms[column]) column = candidate;
+    }
+    const position = { x: columnX[column], y: columnBottoms[column] };
+    setInvestigationNodePosition(card, position);
+    state.displayPositions.set(key, position);
+    columnBottoms[column] = position.y + card.offsetHeight + gap;
+  });
+}
+
+function syncInvestigationCanvasBounds() {
+  const cards = [...el["investigation-nodes"].children].filter((card) => card.dataset.entityId && !card.inert);
+  const boardWidth = el["investigation-board"]?.clientWidth || 0;
+  let maxX = 0;
+  let maxY = 0;
+  cards.forEach((card) => {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    const position = state.displayPositions.get(key);
+    if (!position) return;
+    maxX = Math.max(maxX, position.x + card.offsetWidth);
+    maxY = Math.max(maxY, position.y + card.offsetHeight);
+  });
+  state.flowWorkGroups.forEach((group) => {
+    if (state.flowPresentation?.hiddenGroups.has(group.id)) return;
+    const displayed=state.flowPresentation?.mapBounds?.get(group.id);
+    if(displayed) {
+      maxX=Math.max(maxX,displayed.right);
+      maxY=Math.max(maxY,displayed.bottom);
+    } else {
+      maxX = Math.max(maxX, group.x + group.width);
+      const shell = flowWorkGroupShell(group.id);
+      maxY = Math.max(maxY, group.y + (shell?.offsetHeight ?? group.height));
+    }
+    const head = flowWorkGroupShell(group.id)?.querySelector(".investigation-group-head");
+    if (head) {
+      maxX = Math.max(maxX, group.x + (Number.parseFloat(head.style.left) || 0) + head.offsetWidth);
+      maxY = Math.max(maxY, group.y + (Number.parseFloat(head.style.top) || 0) + head.offsetHeight);
+    }
+  });
+  el["investigation-canvas"].style.width = `${Math.max(1000, boardWidth, Math.ceil(maxX + 80))}px`;
+  el["investigation-canvas"].style.height = `${Math.max(1000, Math.ceil(maxY + 80))}px`;
+  renderFlowMiniMap();
+}
+
+function investigationPosition(entityType, entityId, index, artifact) {
+  const saved = state.boardPositions.get(boardNodeKey(entityType, entityId));
+  if (saved) return { x: saved.x, y: saved.y };
+  const columns = investigationDefaultColumnCount();
+  const column = index % columns;
+  const row = Math.floor(index / columns);
+  return artifact
+    ? { x: 40 + column * 360, y: 570 + row * 170 }
+    : { x: 40 + column * 360, y: 90 + row * 180 };
+}
+
+function investigationTaskNode(task, position) {
+  const card = node("article", "investigation-node investigation-task");
+  card.dataset.entityType = "task";
+  card.dataset.entityId = task.id;
+  setInvestigationNodePosition(card, position);
+  const title = node("strong", "investigation-node-title", task.title);
+  card.append(title, taskStatusIcon(task.status));
+  attachInvestigationDrag(card, "task", task.id, card);
+  card.addEventListener("click", () => {
+    if (card._suppressClick) {
+      card._suppressClick = false;
+      return;
+    }
+    void openTask(task.id);
+    selectFlowLegacyCard(boardNodeKey("task", task.id));
+  });
+  return card;
+}
+
+function investigationArtifactNode(artifact, position) {
+  const card = node("article", "investigation-node investigation-artifact");
+  card.dataset.entityType = "artifact";
+  card.dataset.entityId = artifact.id;
+  setInvestigationNodePosition(card, position);
+  card.append(node("strong", "investigation-node-title", artifact.title));
+  attachInvestigationDrag(card, "artifact", artifact.id, card);
+  card.addEventListener("click", () => {
+    if (card._suppressClick) { card._suppressClick = false; return; }
+    selectFlowLegacyCard(boardNodeKey("artifact", artifact.id));
+  });
+  return card;
+}
+
+function investigationGraphNode(graphNode, position) {
+  const card = node("article", "investigation-node investigation-graph-node");
+  card.dataset.entityType = "investigation_node";
+  card.dataset.entityId = graphNode.id;
+  card.classList.toggle("selected", state.selectedInvestigationNodeId === graphNode.id);
+  setInvestigationNodePosition(card, position);
+
+  const head = node("div", "investigation-node-head");
+  const identity = node("div", "investigation-graph-identity");
+  identity.append(node("strong", "investigation-node-title", graphNode.title));
+  const codeMapBinding = codeMapNodeBindingForInvestigationNode(graphNode.id);
+  if (codeMapBinding) identity.append(codeMapBindingBadges(codeMapBinding.state));
+  const edit = node("button", "graph-icon-button", "✎");
+  edit.type = "button";
+  edit.title = "Edit node";
+  edit.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void editInvestigationNodeFromPrompt(graphNode);
+  });
+  head.append(identity, edit);
+  card.append(head);
+
+  const items = state.investigationGraphItems
+    .filter((item) => item.nodeId === graphNode.id)
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
+  const itemList = node("div", "investigation-item-list");
+  items.slice(0, 4).forEach((item) => itemList.append(investigationGraphItem(item)));
+  if (items.length > 4) {
+    const more = node("button", "investigation-item-more", `+${items.length - 4} more items · View details`);
+    more.type = "button";
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      selectInvestigationNode(graphNode.id);
+    });
+    itemList.append(more);
+  }
+  card.append(itemList);
+
+  const addItem = node("button", "graph-add-button", "+");
+  addItem.type = "button";
+  addItem.title = "Add item";
+  addItem.addEventListener("click", () => void addInvestigationItemFromPrompt(graphNode.id));
+  card.append(addItem);
+  // Drag from the card body as well as its header, but never from interactive controls.
+  attachInvestigationDrag(card, "investigation_node", graphNode.id);
+  card.addEventListener("click", (event) => {
+    if (card._suppressClick || event.target.closest("button")) {
+      card._suppressClick = false;
+      return;
+    }
+    selectInvestigationNode(graphNode.id);
+  });
+  return card;
+}
+
+function selectInvestigationNode(nodeId) {
+  setFlowInspectorCollapsed(false);
+  state.selectedFlowGroupId = null;
+  [...el["investigation-groups"].children].forEach((shell) => shell.classList.remove("selected"));
+  state.selectedInvestigationNodeId = nodeId;
+  state.flowTraceCardKey = boardNodeKey("investigation_node", nodeId);
+  [...el["investigation-nodes"].children].forEach((card) => {
+    card.classList.toggle("selected", card.dataset.entityId === nodeId);
+  });
+  renderInvestigationInspector();
+  keepFlowSelectionVisible();
+}
+
+function selectFlowWorkGroup(groupId) {
+  if (!state.flowWorkGroups.some((group) => group.id === groupId)) return;
+  setFlowInspectorCollapsed(false);
+  state.selectedFlowGroupId = groupId;
+  state.selectedInvestigationNodeId = null;
+  state.flowTraceCardKey = null;
+  [...el["investigation-nodes"].children].forEach((card) => card.classList.remove("selected"));
+  [...el["investigation-groups"].children].forEach((shell) =>
+    shell.classList.toggle("selected", shell.dataset.flowWorkGroupId === groupId));
+  renderInvestigationInspector();
+  keepFlowSelectionVisible();
+}
+
+function restoreFlowDrillViewport(entry) {
+  state.investigationZoom = entry.zoom;
+  state.investigationPan = { ...entry.pan };
+  state.flowIsolated = entry.isolated;
+  state.flowMapLod = entry.mapLod ?? null;
+}
+
+function resetFlowDrill() {
+  if (state.flowDrillStack.length) restoreFlowDrillViewport(state.flowDrillStack[0]);
+  state.flowDrillStack = [];
+  state.flowIsolated = false;
+}
+
+function flowGroupAncestry(groupId) {
+  const path = [], seen = new Set();
+  let group = flowWorkGroupById(groupId);
+  while (group && !seen.has(group.id)) {
+    seen.add(group.id);
+    path.unshift(group.id);
+    group = group.parentGroupId ? flowWorkGroupById(group.parentGroupId) : null;
+  }
+  return path;
+}
+
+function reconcileFlowDrill() {
+  const path = state.flowDrillStack.map(entry => entry.groupId);
+  if (!path.length) return;
+  const actual = flowGroupAncestry(path.at(-1));
+  if (actual.length !== path.length || actual.some((id, index) => id !== path[index])) {
+    resetFlowDrill();
+    state.selectedFlowGroupId = null;
+    state.selectedInvestigationNodeId = null;
+  }
+}
+
+function fitFlowDrillGroup(groupId) {
+  const group = flowWorkGroupById(groupId);
+  if (!group) return;
+  const subtree = flowWorkGroupSubtreeIds(groupId);
+  const memberKeys = new Set(state.flowWorkGroupMemberships
+    .filter(member => subtree.has(member.groupId))
+    .map(member => boardNodeKey(member.entityType, member.entityId)));
+  let left = group.x, top = group.y, right = group.x + group.width, bottom = group.y + group.height;
+  const extend = (x, y, width, height) => {
+    left = Math.min(left, x); top = Math.min(top, y);
+    right = Math.max(right, x + width); bottom = Math.max(bottom, y + height);
+  };
+  for (const child of state.flowWorkGroups) {
+    if (!subtree.has(child.id)) continue;
+    const shell = flowWorkGroupShell(child.id);
+    if (!shell || shell.inert) continue;
+    extend(child.x, child.y, shell.offsetWidth, shell.offsetHeight);
+    const head = shell.querySelector(".investigation-group-head");
+    if (head) extend(child.x + head.offsetLeft, child.y + head.offsetTop, head.offsetWidth, head.offsetHeight);
+  }
+  for (const card of el["investigation-nodes"].children) {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    if (!memberKeys.has(key) || card.inert) continue;
+    const position = state.displayPositions.get(key);
+    if (position) extend(position.x, position.y, card.offsetWidth, card.offsetHeight);
+  }
+  const board = el["investigation-board"];
+  const reserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
+  const width = Math.max(240, board.clientWidth - reserve);
+  const inset = flowDrillInset();
+  const height = Math.max(120, board.clientHeight - inset - 16);
+  const zoom = clamp(Math.min((width - 48) / Math.max(1, right - left), (height - 32) / Math.max(1, bottom - top)), 0.001, 2.5);
+  state.investigationZoom = zoom;
+  state.investigationPan = { x: width / 2 - (left + right) / 2 * zoom, y: inset + height / 2 - (top + bottom) / 2 * zoom };
+}
+
+function redrawFlowDrill() {
+  renderInvestigationGroups();
+  syncInvestigationCanvasBounds();
+  applyInvestigationViewport();
+  drawInvestigationEdges();
+  renderInvestigationControls();
+}
+
+function leaveFlowGroup(depth) {
+  if (depth < 0 || depth >= state.flowDrillStack.length) return;
+  restoreFlowDrillViewport(state.flowDrillStack[depth]);
+  state.flowDrillStack.length = depth;
+  if (!depth) state.flowIsolated = false;
+  clearInvestigationSelection();
+  redrawFlowDrill();
+  persistInvestigationViewport();
+}
+
+function enterFlowGroup(groupId) {
+  if (state.flowEditMode) return;
+  const target = flowGroupAncestry(groupId);
+  if (!target.length) return;
+  pauseAgentFollow("flow-drill");
+  const stack = state.flowDrillStack;
+  let common = 0;
+  while (common < stack.length && common < target.length && stack[common].groupId === target[common]) common++;
+  if (common < stack.length) leaveFlowGroup(common);
+  clearInvestigationSelection();
+  for (const id of target.slice(common)) {
+    stack.push({ groupId: id, zoom: state.investigationZoom, pan: { ...state.investigationPan }, isolated: state.flowIsolated, mapLod: state.flowMapLod });
+    renderInvestigationGroups();
+    fitFlowDrillGroup(id);
+    if (currentFlowDetail() === "map") state.flowMapLod = computeFlowMapLod();
+  }
+  fitFlowDrillGroup(groupId);
+  redrawFlowDrill();
+}
+
+function revealFlowExternalCard(key) {
+  if (state.flowPresentation?.outsideCards.has(key)) leaveFlowGroup(0);
+}
+
+function renderFlowDrillControls() {
+  const nav = document.getElementById("flow-drill-navigation");
+  const boundary = document.getElementById("flow-boundary-connections");
+  if (!nav || !boundary) return;
+  const stack = state.flowDrillStack;
+  el["investigation-board"].classList.toggle("flow-drilling", Boolean(stack.length));
+  nav.classList.toggle("hidden", !stack.length);
+  nav.replaceChildren();
+  boundary.replaceChildren();
+  const edges = state.flowPresentation?.boundaryEdges ?? [];
+  boundary.classList.toggle("hidden", !stack.length || !edges.length);
+  if (!stack.length) return;
+  const addCrumb = (title, depth) => {
+    const button = node("button", "flow-drill-crumb", title);
+    button.type = "button";
+    button.disabled = depth === stack.length;
+    if (button.disabled) button.setAttribute("aria-current", "location");
+    button.dataset.flowDrillDepth = String(depth);
+    button.addEventListener("click", () => leaveFlowGroup(depth));
+    nav.append(button);
+  };
+  addCrumb("All Flow", 0);
+  stack.forEach((entry, index) => {
+    nav.append(node("span", "", "›"));
+    addCrumb(flowWorkGroupById(entry.groupId)?.title ?? entry.groupId, index + 1);
+  });
+  const isolate = node("button", "flow-drill-isolate", state.flowIsolated ? "Show all" : "Isolate group");
+  isolate.type = "button";
+  isolate.setAttribute("aria-pressed", String(state.flowIsolated));
+  isolate.addEventListener("click", () => {
+    state.flowIsolated = !state.flowIsolated;
+    clearInvestigationSelection();
+    redrawFlowDrill();
+  });
+  nav.append(isolate);
+  for (const [index, edge] of edges.entries()) {
+    const label = (edge.incoming ? "← " : "→ ") + flowEntityTitle(edge.external) + " (" + edge.links.length + ")";
+    const button = node("button", "flow-boundary-link", label);
+    button.type = "button";
+    button.dataset.direction = edge.incoming ? "incoming" : "outgoing";
+    button.dataset.count = String(edge.links.length);
+    button.dataset.flowBoundaryIndex = String(index);
+    button.title = flowBundleKinds(edge);
+    button.addEventListener("click", () => inspectFlowBundle(edge));
+    boundary.append(button);
+  }
+}
+
+function flowDrillInset() {
+  return state.flowDrillStack.length ? 96 : 0;
+}
+
+function focusFlowWorkGroup(group) {
+  const focal = flowViewportCenter();
+  const height = state.flowPresentation?.folded.has(group.id) ? 56 : group.height;
+  state.investigationPan.x = focal.x
+    - (group.x + group.width / 2) * state.investigationZoom;
+  state.investigationPan.y = focal.y
+    - (group.y + height / 2) * state.investigationZoom;
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+}
+
+function renderFlowWorkGroupInspector(group) {
+  const inspector = el["investigation-inspector"];
+  inspector.classList.remove("hidden");
+  inspector.querySelector(".investigation-inspector-kicker").textContent = "Selected group";
+  el["investigation-inspector-title"].textContent = group.title;
+  const body = el["investigation-inspector-body"];
+  const goal = node("section", "flow-group-goal-detail");
+  goal.append(node("strong", "flow-group-goal-heading", "Group goal"),
+    node("p", "flow-group-goal-text", group.goal || "No goal has been set for this group."));
+  const actions = node("div", "investigation-inspector-actions");
+  const focus = node("button", "button compact secondary", "Focus group");
+  focus.type = "button";
+  focus.addEventListener("click", () => focusFlowWorkGroup(group));
+  const enter = node("button", "button compact secondary", "Enter group");
+  enter.type = "button";
+  enter.disabled = state.flowEditMode;
+  enter.addEventListener("click", () => enterFlowGroup(group.id));
+  const edit = node("button", "button compact secondary", "Edit group");
+  edit.type = "button";
+  edit.addEventListener("click", () => void editFlowWorkGroupFromPrompt(group));
+  actions.append(focus, edit, enter);
+  body.replaceChildren(goal, actions);
+  if (group.linkedTaskId) {
+    const open = node("button", "investigation-target-jump", "Open linked Task");
+    open.type = "button";
+    open.addEventListener("click", () => void openTask(group.linkedTaskId));
+    body.append(open);
+  }
+}
+
+function navigateToInvestigationNode(nodeId, itemId = null) {
+  if (!state.investigationGraphNodes.some((candidate) => candidate.id === nodeId)) {
+    toast("Connected node is no longer available.");
+    return;
+  }
+  const key = boardNodeKey("investigation_node", nodeId);
+  revealFlowExternalCard(key);
+  if (currentFlowDetail() === "map" && state.flowPresentation?.representatives.get(key) !== key)
+    revealFlowCardForNavigation(key);
+  const representative = state.flowPresentation?.representatives.get(key);
+  if (representative && representative !== key) {
+    const group = flowWorkGroupById(representative.slice("flow_work_group:".length));
+    if (group) {
+      selectFlowWorkGroup(group.id);
+      focusFlowWorkGroup(group);
+      return;
+    }
+  }
+  selectInvestigationNode(nodeId);
+  focusInvestigationNode(nodeId);
+  if (!itemId) return;
+  const cardItem = [...el["investigation-nodes"].querySelectorAll("[data-investigation-item-id]")]
+    .find((candidate) => candidate.dataset.investigationItemId === itemId);
+  const inspectorItem = [...el["investigation-inspector-body"].querySelectorAll("[data-inspector-item-id]")]
+    .find((candidate) => candidate.dataset.inspectorItemId === itemId);
+  // Scroll the inspector itself, never the Flow canvas.
+  const inspectorBody = el["investigation-inspector-body"];
+  if (inspectorItem) {
+    const itemRect = inspectorItem.getBoundingClientRect();
+    const bodyRect = inspectorBody.getBoundingClientRect();
+    inspectorBody.scrollTop += itemRect.top - bodyRect.top - 12;
+  }
+  for (const element of [cardItem, inspectorItem]) {
+    if (!element) continue;
+    element.classList.add("inspector-focus");
+    window.setTimeout(() => element.classList.remove("inspector-focus"), 1400);
+  }
+}
+
+function clearInvestigationSelection() {
+  state.selectedInvestigationNodeId = null;
+  state.flowTraceCardKey = null;
+  state.selectedFlowGroupId = null;
+  [...el["investigation-nodes"].children].forEach((card) => card.classList.remove("selected"));
+  [...el["investigation-groups"].children].forEach((shell) => shell.classList.remove("selected"));
+  renderInvestigationInspector();
+  setFlowInspectorCollapsed(false);
+}
+
+function setFlowInspectorCollapsed(collapsed) {
+  const panel=el["investigation-inspector"];
+  if (!panel) return;
+  panel.classList.toggle("inspector-collapsed",collapsed);
+  const toggle=document.getElementById("investigation-inspector-toggle");
+  toggle.textContent=collapsed?"Expand":"Collapse";
+  toggle.setAttribute("aria-expanded",String(!collapsed));
+  updateFlowMiniMapViewport();
+  scheduleFlowMapLabels();
+}
+
+// Keep the selected representative in the usable viewport, but do not
+// re-center a card that is already visible or change zoom/LOD.
+function keepFlowSelectionVisible() {
+  updateFlowMiniMapViewport();
+  scheduleFlowMapLabels();
+  if (state.flowEditMode || currentFlowDetail()!=="map") return;
+  const panel=el["investigation-inspector"];
+  if (panel.classList.contains("hidden")) return;
+  const key=state.selectedFlowGroupId ? boardNodeKey("flow_work_group",state.selectedFlowGroupId) :
+    state.flowPresentation?.representatives.get(state.flowTraceCardKey);
+  if(!key)return;
+  const selected=key.startsWith("flow_work_group:") ?
+    [...el["investigation-groups"].children].find(e=>e.dataset.flowWorkGroupId===key.slice(16))?.querySelector(".investigation-group-head") :
+    [...el["investigation-nodes"].children].find(e=>boardNodeKey(e.dataset.entityType,e.dataset.entityId)===key);
+  if(!selected)return;
+  const r=selected.getBoundingClientRect(), board=el["investigation-board"].getBoundingClientRect(), p=panel.getBoundingClientRect();
+  if(r.right<=p.left || r.left>=p.right || r.bottom<=p.top || r.top>=p.bottom)return;
+  const v=flowEffectiveViewport(), x=r.left-board.left, y=r.top-board.top;
+  const delta=(start,size,lo,hi)=>{
+    if(hi-lo<=0)return 0;
+    return Math.max(lo,Math.min(start,hi-Math.min(size,hi-lo)))-start;
+  };
+  const dx=delta(x,r.width,v.left+8,v.right-8),dy=delta(y,r.height,v.top+8,v.bottom-8);
+  if(dx||dy){
+    state.investigationPan.x+=dx;state.investigationPan.y+=dy;
+    applyInvestigationViewport();
+    persistInvestigationViewport();
+  }
+}
+
+function groupInspectorLinks(links, keyFor) {
+  const groups=new Map();
+  for(const link of links){
+    const key=keyFor(link);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(link);
+  }
+  return groups;
+}
+
+function inspectorConnectionDetails(links, describe) {
+  const details=node("details","investigation-connection-details");
+  details.append(node("summary","",links.length+" connections · "+flowBundleKinds({links})));
+  for(const link of links)details.append(describe(link));
+  return details;
+}
+
+function renderInvestigationInspector() {
+  applyFlowTrace();
+  scheduleFlowMapLabels();
+  const inspector = el["investigation-inspector"];
+  if (!inspector) return;
+  const group = state.flowWorkGroups.find((candidate) => candidate.id === state.selectedFlowGroupId);
+  if (group) {
+    renderFlowWorkGroupInspector(group);
+    return;
+  }
+  state.selectedFlowGroupId = null;
+  const graphNode = state.investigationGraphNodes.find((candidate) => candidate.id === state.selectedInvestigationNodeId);
+  if (!graphNode) {
+    if (state.selectedInvestigationNodeId) state.selectedInvestigationNodeId = null;
+    const key = state.flowTraceCardKey;
+    if (key && !state.investigationGraphNodes.length &&
+        (state.tasks.some(t => boardNodeKey("task", t.id) === key) || state.projectArtifacts.some(a => boardNodeKey("artifact", a.id) === key))) {
+      inspector.classList.remove("hidden");
+      inspector.querySelector(".investigation-inspector-kicker").textContent = "Selected card";
+      el["investigation-inspector-title"].textContent = flowEntityTitle(key);
+      el["investigation-inspector-body"].replaceChildren(renderFlowTraceSection(key));
+      return;
+    }
+    state.flowTraceCardKey = null;
+    inspector.classList.add("hidden");
+    el["investigation-inspector-body"].replaceChildren();
+    return;
+  }
+
+  inspector.classList.remove("hidden");
+  inspector.querySelector(".investigation-inspector-kicker").textContent = "Selected node";
+  el["investigation-inspector-title"].textContent = graphNode.title;
+  const body = el["investigation-inspector-body"];
+  const items = state.investigationGraphItems
+    .filter((item) => item.nodeId === graphNode.id)
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
+  const itemIds = new Set(items.map((item) => item.id));
+  const outgoing = state.investigationItemLinks.filter((link) => itemIds.has(link.fromItemId));
+  const incoming = state.investigationItemLinks.filter((link) => link.toNodeId === graphNode.id);
+  const binding = state.codeMapSyncPreview?.nodes?.find((entry) => entry.investigationNodeId === graphNode.id) || null;
+
+  const description = graphNode.description ? node("details", "investigation-inspector-node-detail") : null;
+  if (description) description.append(
+    node("summary", "", "Node description"),
+    node("p", "investigation-inspector-description", graphNode.description),
+  );
+  const actions = node("div", "investigation-inspector-actions");
+  const focus = node("button", "button compact secondary", "Locate on map");
+  focus.type = "button";
+  focus.addEventListener("click", () => focusInvestigationNode(graphNode.id));
+  const edit = node("button", "button compact secondary", "Edit node");
+  edit.type = "button";
+  edit.addEventListener("click", () => void editInvestigationNodeFromPrompt(graphNode));
+  actions.append(focus, edit);
+
+  const itemSection = node("div", "investigation-inspector-section");
+  itemSection.append(node("span", "investigation-inspector-section-title", "Items (" + items.length + ")"));
+  if (items.length === 0) {
+    itemSection.append(node("span", "investigation-inspector-empty", "No items in this node."));
+  } else {
+    items.forEach((item) => {
+      const row = node("div", "investigation-inspector-item");
+      row.dataset.inspectorItemId = item.id;
+      const main = node("button", "investigation-inspector-item-main");
+      main.type = "button";
+      main.title = "Highlight item in Flow";
+      main.append(node("strong", "investigation-inspector-item-title", item.title));
+      const itemFlows = outgoing.filter((link) => link.fromItemId === item.id);
+      main.addEventListener("click", () => {
+        const itemElement = el["investigation-nodes"].querySelector(`[data-investigation-item-id="${CSS.escape(item.id)}"]`);
+        itemElement?.classList.add("inspector-focus");
+        window.setTimeout(() => itemElement?.classList.remove("inspector-focus"), 1200);
+      });
+      row.append(main);
+      if (item.description) {
+        const details = node("details", "investigation-inspector-item-detail");
+        details.append(node("summary", "", "Show description"),
+          node("p", "investigation-inspector-item-description", item.description));
+        row.append(details);
+      }
+      const targets = node("div", "investigation-inspector-item-targets");
+      for(const [targetId,links] of groupInspectorLinks(itemFlows,link=>link.toNodeId)) {
+        const target = state.investigationGraphNodes.find((candidate) => candidate.id === targetId);
+        if (!target) continue;
+        const link=links[0];
+        const go = node("button", "investigation-target-jump",
+          `→ ${links.length===1&&link.label ? `${link.label}: ` : ""}${target.title}${links.length>1?" ("+links.length+")":""}`);
+        go.type = "button";
+        go.title = `Go to connected Node: ${target.title}`;
+        go.addEventListener("click", () => navigateToInvestigationNode(target.id));
+        targets.append(go);
+        if(links.length>1)targets.append(inspectorConnectionDetails(links,l=>node("span","investigation-inspector-empty",(l.kind||"link")+(l.label?" · "+l.label:""))));
+      }
+      state.investigationItemTaskLinks.filter((link) => link.itemId === item.id).forEach((link) => {
+        const task = state.tasks.find((candidate) => candidate.id === link.taskId);
+        if (!task) return;
+        const go = node("button", "investigation-target-jump", `↗ Task: ${task.title}`);
+        go.type = "button";
+        go.addEventListener("click", () => void openTask(task.id));
+        targets.append(go);
+      });
+      if (targets.childElementCount) row.append(targets);
+      itemSection.append(row);
+    });
+  }
+
+  if (incoming.length) {
+    const sourceSection = node("div", "investigation-inspector-section");
+    sourceSection.append(node("span", "investigation-inspector-section-title", "Incoming connections"));
+    const incomingButton=link=>{
+      const sourceItem = state.investigationGraphItems.find((candidate) => candidate.id === link.fromItemId);
+      const sourceNode = state.investigationGraphNodes.find((candidate) => candidate.id === sourceItem?.nodeId);
+      if (!sourceItem || !sourceNode) return null;
+      const go = node("button", "investigation-target-jump",
+        `← ${sourceNode.title} / ${sourceItem.title}`);
+      go.type = "button";
+      go.title = `Go to source item: ${sourceItem.title}`;
+      go.addEventListener("click", () => navigateToInvestigationNode(sourceNode.id, sourceItem.id));
+      return go;
+    };
+    for(const [sourceId,links] of groupInspectorLinks(incoming,link=>state.investigationGraphItems.find(item=>item.id===link.fromItemId)?.nodeId)){
+      if(links.length===1){
+        const go=incomingButton(links[0]);if(go)sourceSection.append(go);
+      }else{
+        const sourceNode=state.investigationGraphNodes.find(n=>n.id===sourceId);
+        if(!sourceNode)continue;
+        const go=node("button","investigation-target-jump","← "+sourceNode.title+" ("+links.length+")");
+        go.type="button";go.addEventListener("click",()=>navigateToInvestigationNode(sourceId));
+        sourceSection.append(go,inspectorConnectionDetails(links,link=>{
+          const b=incomingButton(link);
+          if(b)b.textContent+=" · "+(link.kind||"link")+(link.label?" · "+link.label:"");
+          return b??node("span","","Unavailable source");
+        }));
+      }
+    }
+    if (sourceSection.childElementCount > 1) itemSection.append(sourceSection);
+  }
+
+  body.replaceChildren(actions);
+  if (description) body.append(description);
+  body.append(itemSection);
+  body.append(renderFlowTraceSection(boardNodeKey("investigation_node", graphNode.id)));
+  const extra = node("details", "investigation-inspector-extra");
+  extra.append(node("summary", "", "Additional details"));
+  if (binding) extra.append(codeMapBindingBadges(binding.state));
+  body.append(renderFlowWorkGroupMembershipSection("investigation_node", graphNode.id));
+  const related = body.lastElementChild;
+  if (related && related !== itemSection) extra.append(related);
+  body.append(extra);
+}
+
+function focusInvestigationNode(nodeId) {
+  const position = state.displayPositions.get(boardNodeKey("investigation_node", nodeId));
+  const card = [...el["investigation-nodes"].children].find((candidate) => candidate.dataset.entityId === nodeId);
+  if (!position || !card) return;
+  const focal = flowViewportCenter();
+  const centerX = position.x + card.offsetWidth / 2;
+  const centerY = position.y + card.offsetHeight / 2;
+  state.investigationPan.x = focal.x - centerX * state.investigationZoom;
+  state.investigationPan.y = focal.y - centerY * state.investigationZoom;
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+  card.classList.add("inspector-node-focus");
+  window.setTimeout(() => card.classList.remove("inspector-node-focus"), 1200);
+}
+
+function fitInvestigationContent() {
+  const active = state.flowDrillStack.at(-1)?.groupId;
+  if (active) { fitFlowDrillGroup(active); applyInvestigationViewport(); renderInvestigationControls(); return; }
+  // Fit full detail bounds while respecting explicit collapse. Otherwise Fit
+  // could cross a detail threshold and clip newly revealed cards.
+  const full = state.flowDetailOverride && state.flowPresentation ? state.flowPresentation : state.flowPresentation?.detail === "full" ? state.flowPresentation : buildFlowPresentation("full");
+  const cards = [...el["investigation-nodes"].children].filter(card => {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    return card.dataset.entityId && full.representatives.get(key) === key;
+  });
+  if (cards.length === 0 && state.flowWorkGroups.length === 0) return;
+  const bounds = cards.reduce((acc, card) => {
+    const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+    const position = state.displayPositions.get(key);
+    if (!position) return acc;
+    acc.minX = Math.min(acc.minX, position.x);
+    acc.minY = Math.min(acc.minY, position.y);
+    acc.maxX = Math.max(acc.maxX, position.x + card.offsetWidth);
+    acc.maxY = Math.max(acc.maxY, position.y + (!state.flowDetailOverride && card.classList.contains("flow-compact-card") ? Number(card.dataset.flowFullHeight) || card.offsetHeight : card.offsetHeight));
+    return acc;
+  }, { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
+  state.flowWorkGroups.forEach((group) => {
+    if (full.hiddenGroups.has(group.id)) return;
+    bounds.minX = Math.min(bounds.minX, group.x);
+    bounds.minY = Math.min(bounds.minY, group.y);
+    bounds.maxX = Math.max(bounds.maxX, group.x + group.width);
+    bounds.maxY = Math.max(bounds.maxY, group.y + (state.flowDetailOverride === "overview" ? 192 : full.folded.has(group.id) ? 192 : Math.max(192, group.height)));
+  });
+  if (!Number.isFinite(bounds.minX)) return;
+  const board = el["investigation-board"];
+  const inspectorReserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
+  const view = currentFlowDetail()==="map"&&!state.flowDetailOverride ? flowEffectiveViewport() :
+    {left:0,top:0,right:Math.max(240,board.clientWidth-inspectorReserve),bottom:board.clientHeight};
+  const viewportWidth = Math.max(1,view.right-view.left), viewportHeight=Math.max(1,view.bottom-view.top);
+  const contentWidth = Math.max(1, bounds.maxX - bounds.minX);
+  const contentHeight = Math.max(1, bounds.maxY - bounds.minY);
+  const nextZoom = clamp(Math.min(Math.max(1,viewportWidth - 64) / contentWidth, Math.max(1,viewportHeight - 64) / contentHeight, 1.25), 0.001, 1.4);
+  state.investigationZoom = nextZoom;
+  state.investigationPan.x = view.left+(viewportWidth - contentWidth * nextZoom) / 2 - bounds.minX * nextZoom;
+  state.investigationPan.y = view.top+(viewportHeight - contentHeight * nextZoom) / 2 - bounds.minY * nextZoom;
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+  renderInvestigationControls();
+}
+
+function fitFlowRoots() {
+  if (state.flowDrillStack.length) { fitInvestigationContent(); return; }
+  const roots = state.flowWorkGroups.filter(group => !group.parentGroupId);
+  if (!roots.length) { fitInvestigationContent(); return; }
+  const full = buildFlowPresentation("full");
+  const left = Math.min(...roots.map(g => g.x)), top = Math.min(...roots.map(g => g.y));
+  const right = Math.max(...roots.map(g => g.x + g.width));
+  const bottom = Math.max(...roots.map(g => g.y + Math.max(192, full.folded.has(g.id) ? 56 : g.height)));
+  const board = el["investigation-board"];
+  const reserve = board.clientWidth > 720 && !el["investigation-inspector"].classList.contains("hidden") ? 380 : 0;
+  const view=currentFlowDetail()==="map"?flowEffectiveViewport():{left:0,top:0,right:Math.max(240,board.clientWidth-reserve),bottom:board.clientHeight};
+  const width=Math.max(1,view.right-view.left), height=Math.max(1,view.bottom-view.top);
+  const zoom = clamp(Math.min(Math.max(1,width - 64) / Math.max(1, right - left), Math.max(1,height - 64) / Math.max(1, bottom - top), 1.25), 0.001, 1.4);
+  state.investigationZoom = zoom;
+  state.investigationPan = { x: view.left+width / 2 - (left + right) / 2 * zoom, y: view.top+height / 2 - (top + bottom) / 2 * zoom };
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+  renderInvestigationControls();
+}
+
+// Geometry is rebuilt only with the existing canvas-bounds refresh. Panning
+// and within-tier zoom update a single viewport rectangle.
+function renderFlowMiniMap() {
+  const map = document.getElementById("flow-minimap");
+  if (!map) return;
+  const rects = [];
+  for (const shell of el["investigation-groups"].children) {
+    if (shell.inert) continue;
+    const group = flowWorkGroupById(shell.dataset.flowWorkGroupId);
+    const displayed=group && state.flowPresentation?.mapBounds?.get(group.id);
+    if (displayed) rects.push({x:displayed.left,y:displayed.top,w:displayed.right-displayed.left,h:displayed.bottom-displayed.top,group:true,name:group.title,root:!group.parentGroupId});
+    else if (group) rects.push({ x: group.x, y: group.y, w: shell.offsetWidth, h: shell.offsetHeight, group: true,name:group.title,root:!group.parentGroupId });
+  }
+  for (const card of el["investigation-nodes"].children) {
+    if (card.inert) continue;
+    const pos = state.displayPositions.get(boardNodeKey(card.dataset.entityType, card.dataset.entityId));
+    if (pos) rects.push({ x: pos.x, y: pos.y, w: card.offsetWidth, h: card.offsetHeight, group: false,name:flowEntityTitle(boardNodeKey(card.dataset.entityType,card.dataset.entityId)) });
+  }
+  const hidden = !rects.length || Boolean(state.flowDetailOverride && state.flowDetailOverride !== "map");
+  map.classList.toggle("hidden", hidden);
+  if (hidden) { state.flowMiniMap = null; map.replaceChildren(); return; }
+  const left = Math.min(...rects.map(r => r.x)), top = Math.min(...rects.map(r => r.y));
+  const right = Math.max(...rects.map(r => r.x + r.w)), bottom = Math.max(...rects.map(r => r.y + r.h));
+  const scale = Math.min(164 / Math.max(1, right - left), 96 / Math.max(1, bottom - top));
+  const x = (180 - (right - left) * scale) / 2 - left * scale;
+  const y = (112 - (bottom - top) * scale) / 2 - top * scale;
+  const makeRect = (r, cls) => {
+    const rect = svgNode("rect");
+    rect.setAttribute("class", cls);
+    rect.setAttribute("x", String(r.x * scale + x));
+    rect.setAttribute("y", String(r.y * scale + y));
+    rect.setAttribute("width", String(Math.max(1, r.w * scale)));
+    rect.setAttribute("height", String(Math.max(1, r.h * scale)));
+    if(r.name){const title=svgNode("title");title.textContent=r.name;rect.append(title);}
+    return rect;
+  };
+  const viewport = svgNode("rect");
+  viewport.setAttribute("class", "flow-minimap-viewport");
+  const names=[];
+  for(const r of rects)if(r.root&&r.w*scale>=32&&r.h*scale>=14){
+    const name=svgNode("text");
+    name.setAttribute("class","flow-minimap-name");
+    name.setAttribute("x",String(r.x*scale+x+3));name.setAttribute("y",String(r.y*scale+y+10));
+    const limit=Math.max(1,Math.floor((r.w*scale-6)/5));
+    name.textContent=r.name.length>limit?r.name.slice(0,Math.max(1,limit-1))+"…":r.name;
+    names.push(name);
+  }
+  map.replaceChildren(...rects.map(r => makeRect(r, r.group ? "flow-minimap-group" : "flow-minimap-card")), ...names, viewport);
+  state.flowMiniMap = { scale, x, y, viewport };
+  updateFlowMiniMapViewport();
+}
+
+function updateFlowMiniMapViewport() {
+  const m = state.flowMiniMap;
+  if (!m) return;
+  const viewport = flowEffectiveViewport(), z = state.investigationZoom;
+  m.viewportCenter={x:(viewport.left+viewport.right)/2,y:(viewport.top+viewport.bottom)/2};
+  const board=el["investigation-board"];
+  const bottomInset=Math.max(0,board.clientHeight-viewport.bottom);
+  const inset=bottomInset+"px";
+  if(board.style.getPropertyValue("--flow-panel-bottom-inset")!==inset)board.style.setProperty("--flow-panel-bottom-inset",inset);
+  board.classList.toggle("flow-panel-bottom-open",bottomInset>0);
+  const map=document.getElementById("flow-minimap");
+  const boundary=document.getElementById("flow-boundary-connections");
+  const available=viewport.bottom-viewport.top-(boundary.classList.contains("hidden")?0:46);
+  map.classList.toggle("flow-minimap-obscured",available<Math.min(180,board.clientWidth*.35)*112/180+24);
+  m.viewport.setAttribute("x", String(m.x + (viewport.left-state.investigationPan.x) / z * m.scale));
+  m.viewport.setAttribute("y", String(m.y + (viewport.top-state.investigationPan.y) / z * m.scale));
+  m.viewport.setAttribute("width", String((viewport.right-viewport.left) / z * m.scale));
+  m.viewport.setAttribute("height", String((viewport.bottom-viewport.top) / z * m.scale));
+}
+
+function bindFlowMiniMap() {
+  const map = document.getElementById("flow-minimap");
+  let pointer = null;
+  const move = event => {
+    const m = state.flowMiniMap, matrix = map.getScreenCTM();
+    if (!m || !matrix) return;
+    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+    const center = flowViewportCenter(), z = state.investigationZoom;
+    state.investigationPan = { x: center.x - (point.x - m.x) / m.scale * z, y: center.y - (point.y - m.y) / m.scale * z };
+    applyInvestigationViewport();
+  };
+  map.addEventListener("pointerdown", event => {
+    if (!state.flowMiniMap || pointer !== null || (event.pointerType === "mouse" && event.button !== 0)) return;
+    event.preventDefault(); event.stopPropagation();
+    pauseAgentFollow("flow-minimap");
+    pointer = event.pointerId;
+    map.setPointerCapture(pointer);
+    move(event);
+  });
+  map.addEventListener("pointermove", event => {
+    if (event.pointerId === pointer) move(event);
+  });
+  const finish = event => {
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    persistInvestigationViewport();
+  };
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) map.addEventListener(type, finish);
+  map.addEventListener("keydown", event => {
+    const delta = { ArrowLeft: [80, 0], ArrowRight: [-80, 0], ArrowUp: [0, 80], ArrowDown: [0, -80] }[event.key];
+    if (!delta) return;
+    event.preventDefault(); event.stopPropagation();
+    state.investigationPan.x += delta[0]; state.investigationPan.y += delta[1];
+    applyInvestigationViewport(); persistInvestigationViewport();
+  });
+}
+
+function shouldAutoFitInvestigationViewport() {
+  const board = el["investigation-board"];
+  if (!board || !state.projectId || board.clientWidth <= 0 || board.clientHeight <= 0) return false;
+  const meta = state.investigationViewportMeta;
+  if (!meta || meta.projectId !== state.projectId) return true;
+  const widthDelta = Math.abs(meta.width - board.clientWidth) / Math.max(meta.width, board.clientWidth, 1);
+  const heightDelta = Math.abs(meta.height - board.clientHeight) / Math.max(meta.height, board.clientHeight, 1);
+  return widthDelta > 0.2 || heightDelta > 0.3;
+}
+
+function investigationGraphItem(item) {
+  const wrapper = node("section", "investigation-item");
+  wrapper.dataset.investigationItemId = item.id;
+  wrapper.tabIndex = 0;
+  wrapper.setAttribute("aria-label", item.title);
+  const taskLinks = state.investigationItemTaskLinks
+    .filter((link) => link.itemId === item.id)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+  const linkedTasks = taskLinks
+    .map((link) => state.tasks.find((candidate) => candidate.id === link.taskId))
+    .filter(Boolean);
+  const directTask = linkedTasks.length === 1 ? linkedTasks[0] : null;
+  if (directTask) {
+    wrapper.classList.add("investigation-item-single-task");
+    wrapper.setAttribute("role", "button");
+    wrapper.setAttribute("aria-label", `Open Task: ${directTask.title}`);
+    wrapper.title = `Open Task: ${directTask.title}`;
+    const openDirectTask = (event) => {
+      if (event.target?.closest?.("button")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (document.activeElement instanceof HTMLElement && wrapper.contains(document.activeElement)) document.activeElement.blur();
+      void openTask(directTask.id);
+    };
+    wrapper.addEventListener("click", openDirectTask);
+    wrapper.addEventListener("keydown", (event) => {
+      if ((event.key === "Enter" || event.key === " ") && event.target === wrapper) openDirectTask(event);
+    });
+  }
+  const codeMapBinding = codeMapRelationBindingForInvestigationItem(item.id);
+  if (codeMapBinding) wrapper.append(codeMapBindingBadges(codeMapBinding.state));
+  const head = node("div", "investigation-item-head");
+  const title = node("strong", "investigation-item-title", item.title);
+  const actions = node("div", "investigation-item-actions");
+  const edit = graphActionButton("✎", "Edit item", () => void editInvestigationItemFromPrompt(item));
+  const task = graphActionButton("+", "Link or create a Task", () => void addTaskToInvestigationItem(item));
+  const connect = graphActionButton("↗", "Connect this item to another Node", () => void connectInvestigationItemToNode(item));
+  actions.append(edit, task, connect);
+  head.append(title, actions);
+  wrapper.append(head);
+  // Full item descriptions belong in the independently scrollable inspector.
+
+  if (taskLinks.length > 0) {
+    const chips = node("div", "investigation-task-chips");
+    taskLinks.forEach((link) => {
+      const linkedTask = state.tasks.find((candidate) => candidate.id === link.taskId);
+      if (!linkedTask) return;
+      const chip = node("div", `investigation-task-chip status-${linkedTask.status}`);
+      const open = node("button", "investigation-task-chip-main");
+      open.type = "button";
+      open.title = `${labelForStatus(linkedTask.status)} · ${linkedTask.priority}`;
+      open.append(
+        node("span", "investigation-task-chip-title", linkedTask.title),
+        taskStatusIcon(linkedTask.status),
+      );
+      open.addEventListener("click", (event) => {
+        event.stopPropagation();
+        open.blur();
+        void openTask(linkedTask.id);
+      });
+      const unlink = node("button", "investigation-link-remove", "×");
+      unlink.type = "button";
+      unlink.title = `Unlink Task: ${linkedTask.title}`;
+      unlink.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void unlinkTaskFromInvestigationItem(item.id, linkedTask.id);
+      });
+      chip.append(open, unlink);
+      chips.append(chip);
+    });
+    wrapper.append(chips);
+  }
+
+  const outgoing = state.investigationItemLinks.filter((link) => link.fromItemId === item.id);
+  if (outgoing.length > 0) {
+    const links = node("div", "investigation-item-links");
+    outgoing.slice(0, 2).forEach((link) => {
+      const target = state.investigationGraphNodes.find((candidate) => candidate.id === link.toNodeId);
+      const row = node("div", "investigation-item-link-row");
+      const go = node(
+        "button",
+        "investigation-item-link-jump",
+        `${link.label ? `${link.label} → ` : "→ "}${target?.title || "Connected node"}`,
+      );
+      go.type = "button";
+      go.disabled = !target;
+      go.title = target ? `Go to connected Node: ${target.title}` : "Connected node unavailable";
+      go.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (target) navigateToInvestigationNode(target.id);
+      });
+      const remove = node("button", "investigation-link-remove", "×");
+      remove.type = "button";
+      remove.title = `Remove connection to ${target?.title || "node"}`;
+      remove.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void removeInvestigationItemConnection(link.id);
+      });
+      row.append(go, remove);
+      links.append(row);
+    });
+    if (outgoing.length > 2) {
+      const more = node("button", "investigation-item-more", `+${outgoing.length - 2} connections · View details`);
+      more.type = "button";
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        selectInvestigationNode(item.nodeId);
+      });
+      links.append(more);
+    }
+    wrapper.append(links);
+  }
+  return wrapper;
+}
+
+function focusCodeMapSyncNodes() {
+  const ids = state.codeMapSyncFocusNodeIds;
+  if (!ids?.length || state.viewMode !== "investigation") return;
+  if (!state.codeMapSyncFocusDeadline) state.codeMapSyncFocusDeadline = Date.now() + 6000;
+  const deadline = state.codeMapSyncFocusDeadline;
+  if (Date.now() >= deadline) {
+    state.codeMapSyncFocusNodeIds = [];
+    state.codeMapSyncFocusDeadline = 0;
+    state.codeMapSyncFocusCentered = false;
+    return;
+  }
+  const positions = ids.map((id) => state.displayPositions.get(boardNodeKey("investigation_node", id))).filter(Boolean);
+  if (positions.length === 0) return;
+  if (!state.codeMapSyncFocusCentered) {
+    const board = el["investigation-board"];
+    const center = positions.reduce((sum, position) => ({ x: sum.x + position.x, y: sum.y + position.y }), { x: 0, y: 0 });
+    center.x = center.x / positions.length + 165;
+    center.y = center.y / positions.length + 70;
+    state.investigationPan.x = board.clientWidth / 2 - center.x * state.investigationZoom;
+    state.investigationPan.y = board.clientHeight / 2 - center.y * state.investigationZoom;
+    persistInvestigationViewport();
+    applyInvestigationViewport();
+    state.codeMapSyncFocusCentered = true;
+  }
+  ids.forEach((id) => {
+    const card = [...el["investigation-nodes"].children].find((candidate) => candidate.dataset.entityId === id);
+    if (card) card.classList.add("code-map-sync-focus");
+  });
+  const focusIds = [...ids];
+  window.setTimeout(() => {
+    if (state.codeMapSyncFocusDeadline !== deadline) return;
+    state.codeMapSyncFocusNodeIds = [];
+    state.codeMapSyncFocusDeadline = 0;
+    state.codeMapSyncFocusCentered = false;
+    focusIds.forEach((id) => {
+      const card = [...el["investigation-nodes"].children].find((candidate) => candidate.dataset.entityId === id);
+      card?.classList.remove("code-map-sync-focus");
+    });
+  }, Math.max(0, deadline - Date.now()));
+}
+
+function graphActionButton(label, title, onClick) {
+  const button = node("button", "graph-item-action", label);
+  button.type = "button";
+  button.title = title;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+async function createFlowWorkGroupFromPrompt(parentGroupId = null) {
+  if (!state.projectId) return;
+  const parent = parentGroupId ? flowWorkGroupById(parentGroupId) : null;
+  const title = window.prompt(parent ? `Subgroup title inside ${parent.title}` : "Flow group title");
+  if (!title?.trim()) return;
+  const goal = window.prompt("Group goal (optional)", "") ?? "";
+  const board = el["investigation-board"];
+  const centerX = (board.clientWidth / 2 - state.investigationPan.x) / state.investigationZoom;
+  const centerY = (board.clientHeight / 2 - state.investigationPan.y) / state.investigationZoom;
+  const width = parent ? Math.max(220, Math.min(520, parent.width - 56)) : 760;
+  const height = parent ? Math.max(140, Math.min(300, parent.height - 118)) : 460;
+  const x = parent ? parent.x + 28 : Math.max(16, centerX - width / 2);
+  const y = parent ? parent.y + 92 : Math.max(16, centerY - 72);
+  try {
+    await api(`/projects/${encodeURIComponent(state.projectId)}/flow-work-groups`, {
+      method: "POST", actor: true,
+      body: { title, goal, x, y, width, height, ...(parent ? { parentGroupId: parent.id } : {}) },
+    });
+    await loadBoard();
+    toast(parent ? `Subgroup created in ${parent.title}` : "Flow group created");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function editFlowWorkGroupFromPrompt(group) {
+  const title = window.prompt("Flow group title", group.title);
+  if (!title?.trim()) return;
+  const goal = window.prompt("Group goal", group.goal || "") ?? group.goal;
+  try {
+    await api(`/flow-work-groups/${encodeURIComponent(group.id)}`, {
+      method: "PATCH", actor: true,
+      body: { title, goal, expectedRevision: group.revision },
+    });
+    await loadBoard();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function currentFlowWorkGroupMembership(entityType, entityId) {
+  return state.flowWorkGroupMemberships.find((membership) => (
+    membership.entityType === entityType && membership.entityId === entityId
+  )) || null;
+}
+
+async function changeFlowWorkGroupMembership(entityType, entityId, nextGroupId) {
+  const current = currentFlowWorkGroupMembership(entityType, entityId);
+  if (current?.groupId === nextGroupId || (!current && !nextGroupId)) return;
+  try {
+    if (!nextGroupId) {
+      await api(`/flow-work-groups/${encodeURIComponent(current.groupId)}/members/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`, {
+        method: "DELETE", actor: true,
+      });
+    } else {
+      await api(`/flow-work-groups/${encodeURIComponent(nextGroupId)}/members/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`, {
+        method: "PUT", actor: true,
+      });
+    }
+    await loadBoard();
+    if (entityType === "investigation_node") selectInvestigationNode(entityId);
+    else if (entityType === "task") await openTask(entityId);
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function renderFlowWorkGroupMembershipSection(entityType, entityId) {
+  const section = node("section", "detail-section flow-group-membership-section");
+  section.append(node("h3", "section-title", "Flow group"));
+  const current = currentFlowWorkGroupMembership(entityType, entityId);
+  const select = document.createElement("select");
+  select.className = "flow-group-membership-select";
+  select.append(option("", "Ungrouped"));
+  [...state.flowWorkGroups]
+    .sort((left, right) => flowWorkGroupPathLabel(left).localeCompare(flowWorkGroupPathLabel(right)))
+    .forEach((group) => select.append(option(group.id, flowWorkGroupPathLabel(group))));
+  select.value = current?.groupId || "";
+  select.addEventListener("change", () => void changeFlowWorkGroupMembership(entityType, entityId, select.value));
+  const hint = node("span", "muted", current
+    ? "Visual Flow membership. This does not change the canonical Task hierarchy."
+    : "Assign this item to any visual Group depth, or leave it ungrouped.");
+  section.append(select, hint);
+  return section;
+}
+
+
+async function createInvestigationNodeFromPrompt() {
+  if (!state.projectId) return;
+  const title = window.prompt("Node title");
+  if (!title?.trim()) return;
+  const description = window.prompt("Node description (optional)", "") ?? "";
+  try {
+    const { node: created } = await api(`/projects/${encodeURIComponent(state.projectId)}/investigation/nodes`, {
+      method: "POST", actor: true, body: { title, description },
+    });
+    const board = el["investigation-board"];
+    const position = {
+      x: clamp((board.clientWidth / 2 - state.investigationPan.x) / state.investigationZoom - 160, 16, 1450),
+      y: clamp((board.clientHeight / 2 - state.investigationPan.y) / state.investigationZoom - 80, 16, 820),
+    };
+    await persistInvestigationPosition("investigation_node", created.id, position);
+    await loadBoard();
+    toast("Investigation node created");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function editInvestigationNodeFromPrompt(graphNode) {
+  const title = window.prompt("Node title", graphNode.title);
+  if (!title?.trim()) return;
+  const description = window.prompt("Node description", graphNode.description) ?? graphNode.description;
+  try {
+    await api(`/investigation/nodes/${encodeURIComponent(graphNode.id)}`, {
+      method: "PATCH", actor: true, body: { title, description, expectedRevision: graphNode.revision },
+    });
+    await loadBoard();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function addInvestigationItemFromPrompt(nodeId) {
+  const title = window.prompt("Item title");
+  if (!title?.trim()) return;
+  const description = window.prompt("Item description (optional)", "") ?? "";
+  try {
+    await api(`/investigation/nodes/${encodeURIComponent(nodeId)}/items`, {
+      method: "POST", actor: true, body: { title, description },
+    });
+    await loadBoard();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function editInvestigationItemFromPrompt(item) {
+  const title = window.prompt("Item title", item.title);
+  if (!title?.trim()) return;
+  const description = window.prompt("Item description", item.description) ?? item.description;
+  try {
+    await api(`/investigation/items/${encodeURIComponent(item.id)}`, {
+      method: "PATCH", actor: true, body: { title, description, expectedRevision: item.revision },
+    });
+    await loadBoard();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function addTaskToInvestigationItem(item) {
+  const createNew = window.confirm("Create a new Task for this item?\n\nOK = create new\nCancel = link an existing Task");
+  if (createNew) {
+    const title = window.prompt("New Task title");
+    if (!title?.trim()) return;
+    const description = window.prompt("Task description (optional)", "") ?? "";
+    try {
+      await api(`/investigation/items/${encodeURIComponent(item.id)}/tasks/new`, {
+        method: "POST", actor: true, body: { title, description, status: "inbox", priority: "normal" },
+      });
+      await loadBoard();
+    } catch (error) {
+      fail(error);
+    }
+    return;
+  }
+
+  const linkedIds = new Set(state.investigationItemTaskLinks.filter((link) => link.itemId === item.id).map((link) => link.taskId));
+  const candidates = state.tasks.filter((candidate) => !linkedIds.has(candidate.id));
+  const selected = chooseInvestigationCandidate("Link which existing Task?", candidates, (candidate) => `${candidate.title} · ${labelForStatus(candidate.status)}`);
+  if (!selected) return;
+  try {
+    await api(`/investigation/items/${encodeURIComponent(item.id)}/tasks`, {
+      method: "POST", actor: true, body: { taskId: selected.id },
+    });
+    await loadBoard();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function connectInvestigationItemToNode(item) {
+  const candidates = state.investigationGraphNodes.filter((candidate) => candidate.id !== item.nodeId);
+  const selected = chooseInvestigationCandidate("Connect this item to which Node?", candidates, (candidate) => candidate.title);
+  if (!selected) return;
+  const label = window.prompt("Connection label (optional)", "") ?? "";
+  try {
+    await api("/investigation/item-links", {
+      method: "POST", actor: true, body: { fromItemId: item.id, toNodeId: selected.id, label },
+    });
+    await loadBoard();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function unlinkTaskFromInvestigationItem(itemId, taskId) {
+  try {
+    await api(`/investigation/items/${encodeURIComponent(itemId)}/tasks/${encodeURIComponent(taskId)}`, {
+      method: "DELETE", actor: true,
+    });
+    await loadBoard();
+    toast("Task link removed");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function removeInvestigationItemConnection(linkId) {
+  try {
+    await api(`/investigation/item-links/${encodeURIComponent(linkId)}`, {
+      method: "DELETE", actor: true,
+    });
+    await loadBoard();
+    toast("Flow connection removed");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function chooseInvestigationCandidate(promptTitle, candidates, labeler) {
+  if (candidates.length === 0) {
+    toast("Nothing available to link");
+    return null;
+  }
+  const menu = candidates.map((candidate, index) => `${index + 1}. ${labeler(candidate)}`).join("\n");
+  const raw = window.prompt(`${promptTitle}\n\n${menu}\n\nEnter a number:`);
+  if (raw === null) return null;
+  const index = Number.parseInt(raw, 10) - 1;
+  return Number.isInteger(index) && index >= 0 && index < candidates.length ? candidates[index] : null;
+}
+
+function attachInvestigationDrag(card, entityType, entityId, dragRegion = card) {
+  // Capture-phase guard also covers linked Task rows, whose click handler is
+  // nested inside the draggable card. A stale drag must not eat a later menu click.
+  card.addEventListener("click", (event) => {
+    if (!card._suppressClick) return;
+    const recent = Date.now() - (card._dragEndAt || 0) < 400;
+    card._suppressClick = false;
+    if (recent) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  dragRegion.classList.add("investigation-node-drag-region");
+  dragRegion.addEventListener("pointerdown", (event) => {
+    if (!state.flowEditMode || event.button !== 0 || state.investigationHistoryBusy) return;
+    if (event.target instanceof Element && event.target.closest(
+      "button, input, textarea, select, a, [contenteditable], [data-flow-no-drag]"
+    )) return;
+    const key = boardNodeKey(entityType, entityId);
+    const start = state.displayPositions.get(key);
+    if (!start) return;
+    event.preventDefault(); // Prevent native text selection on card titles and item content.
+    dragRegion.setPointerCapture(event.pointerId);
+    card.classList.add("dragging-node");
+    const startClientX = event.clientX;
+    const startClientY = event.clientY;
+    let latest = { ...start };
+    let moved = false;
+
+    const onMove = (moveEvent) => {
+      if (moveEvent.pointerId !== event.pointerId) return;
+      const dx = (moveEvent.clientX - startClientX) / state.investigationZoom;
+      const dy = (moveEvent.clientY - startClientY) / state.investigationZoom;
+      if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+      latest = {
+        x: clamp(start.x + dx, 16, 1540),
+        y: clamp(start.y + dy, 16, Math.max(820, el["investigation-canvas"].clientHeight - 150)),
+      };
+      state.displayPositions.set(key, latest);
+      setInvestigationNodePosition(card, latest);
+      if (entityType === "investigation_node") renderInvestigationGroups();
+      drawInvestigationEdges();
+    };
+    const onEnd = (endEvent) => {
+      if (endEvent.pointerId !== event.pointerId) return;
+      dragRegion.removeEventListener("pointermove", onMove);
+      dragRegion.removeEventListener("pointerup", onEnd);
+      dragRegion.removeEventListener("pointercancel", onEnd);
+      card.classList.remove("dragging-node");
+      if (moved && endEvent.type === "pointerup") {
+        card._suppressClick = true;
+        card._dragEndAt = Date.now();
+        void commitInvestigationMove(entityType, entityId, start, latest);
+      }
+    };
+    dragRegion.addEventListener("pointermove", onMove);
+    dragRegion.addEventListener("pointerup", onEnd);
+    dragRegion.addEventListener("pointercancel", onEnd);
+  });
+}
+
+function bindInvestigationViewportGestures() {
+  const board = el["investigation-board"];
+  board.addEventListener("wheel", (event) => {
+    if (state.viewMode !== "investigation") return;
+    if (event.target instanceof Element && event.target.closest("#investigation-inspector, #investigation-controls, #flow-minimap")) return;
+    event.preventDefault();
+    const rect = board.getBoundingClientRect();
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? board.clientHeight : 1);
+    setInvestigationZoom(
+      state.investigationZoom * Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.0018)),
+      { x: event.clientX - rect.left, y: event.clientY - rect.top },
+    );
+  }, { passive: false });
+
+  board.addEventListener("pointerdown", (event) => {
+    if (state.viewMode !== "investigation") return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest(".investigation-node, .investigation-inspector, .investigation-controls, .flow-work-group-resize, .flow-aggregate-edge, .flow-aggregate-label, .flow-drill-navigation, .flow-boundary-connections, #flow-minimap, button, input, textarea, select, a")) return;
+    event.preventDefault();
+    board.setPointerCapture(event.pointerId);
+    state.investigationPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    beginInvestigationGesture();
+    board.classList.add("panning");
+  });
+
+  board.addEventListener("pointermove", (event) => {
+    if (!state.investigationPointers.has(event.pointerId)) return;
+    state.investigationPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    updateInvestigationGesture();
+  });
+
+  const endPointer = (event) => {
+    if (!state.investigationPointers.has(event.pointerId)) return;
+    state.investigationPointers.delete(event.pointerId);
+    beginInvestigationGesture();
+    if (state.investigationPointers.size === 0) {
+      state.investigationGesture = null;
+      board.classList.remove("panning");
+      persistInvestigationViewport();
+    }
+  };
+  board.addEventListener("pointerup", endPointer);
+  board.addEventListener("pointercancel", endPointer);
+}
+
+function beginInvestigationGesture() {
+  const points = [...state.investigationPointers.values()];
+  if (points.length === 0) {
+    state.investigationGesture = null;
+    return;
+  }
+  if (points.length === 1) {
+    state.investigationGesture = { type: "pan", last: { ...points[0] } };
+    return;
+  }
+  const board = el["investigation-board"];
+  const rect = board.getBoundingClientRect();
+  const midpoint = pointerMidpoint(points[0], points[1]);
+  const localMidpoint = { x: midpoint.x - rect.left, y: midpoint.y - rect.top };
+  state.investigationGesture = {
+    type: "pinch",
+    startDistance: pointerDistance(points[0], points[1]),
+    startZoom: state.investigationZoom,
+    world: {
+      x: (localMidpoint.x - state.investigationPan.x) / state.investigationZoom,
+      y: (localMidpoint.y - state.investigationPan.y) / state.investigationZoom,
+    },
+  };
+}
+
+function updateInvestigationGesture() {
+  const points = [...state.investigationPointers.values()];
+  const gesture = state.investigationGesture;
+  if (!gesture) return;
+  if (points.length === 1 && gesture.type === "pan") {
+    const point = points[0];
+    state.investigationPan.x += point.x - gesture.last.x;
+    state.investigationPan.y += point.y - gesture.last.y;
+    gesture.last = { ...point };
+    applyInvestigationViewport();
+    return;
+  }
+  if (points.length < 2 || gesture.type !== "pinch") return;
+  const board = el["investigation-board"];
+  const rect = board.getBoundingClientRect();
+  const midpoint = pointerMidpoint(points[0], points[1]);
+  const localMidpoint = { x: midpoint.x - rect.left, y: midpoint.y - rect.top };
+  const distance = Math.max(1, pointerDistance(points[0], points[1]));
+  const nextZoom = clamp(gesture.startZoom * distance / Math.max(1, gesture.startDistance), 0.001, 2.5);
+  state.investigationZoom = nextZoom;
+  state.investigationPan.x = localMidpoint.x - gesture.world.x * nextZoom;
+  state.investigationPan.y = localMidpoint.y - gesture.world.y * nextZoom;
+  // The pointerup/pointercancel boundary persists the final camera state.
+  // Synchronous localStorage and layout-size reads do not belong in each
+  // pinch sample, especially on mobile at high event rates.
+  applyInvestigationViewport();
+  renderInvestigationControls();
+}
+
+function pointerDistance(a, b) {
+  return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+function pointerMidpoint(a, b) {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+async function commitInvestigationMove(entityType, entityId, from, to) {
+  state.investigationHistoryBusy = true;
+  renderInvestigationControls();
+  const saved = await persistInvestigationPosition(entityType, entityId, to);
+  if (saved) {
+    state.investigationUndo.push({ entityType, entityId, from: { ...from }, to: { x: saved.x, y: saved.y } });
+    if (state.investigationUndo.length > 100) state.investigationUndo.shift();
+    state.investigationRedo = [];
+  }
+  state.investigationHistoryBusy = false;
+  renderInvestigationControls();
+}
+
+async function undoInvestigationMove() {
+  if (state.investigationHistoryBusy || state.investigationUndo.length === 0) return;
+  const entry = state.investigationUndo[state.investigationUndo.length - 1];
+  if (await applyInvestigationHistoryAction(entry, "from")) {
+    state.investigationUndo.pop();
+    state.investigationRedo.push(entry);
+  }
+  renderInvestigationControls();
+}
+
+async function redoInvestigationMove() {
+  if (state.investigationHistoryBusy || state.investigationRedo.length === 0) return;
+  const entry = state.investigationRedo[state.investigationRedo.length - 1];
+  if (await applyInvestigationHistoryAction(entry, "to")) {
+    state.investigationRedo.pop();
+    state.investigationUndo.push(entry);
+  }
+  renderInvestigationControls();
+}
+
+async function applyInvestigationHistoryAction(entry, direction) {
+  state.investigationHistoryBusy = true;
+  renderInvestigationControls();
+  const moves = Array.isArray(entry.moves) ? entry.moves : [entry];
+  let allSaved = true;
+  for (const move of moves) {
+    const position = move[direction];
+    if (!position) {
+      allSaved = false;
+      break;
+    }
+    let saved;
+    if (move.entityType === "flow_work_group") {
+      saved = await persistFlowWorkGroupPosition(move.entityId, position);
+    } else {
+      const key = boardNodeKey(move.entityType, move.entityId);
+      state.displayPositions.set(key, { ...position });
+      const card = [...el["investigation-nodes"].children].find((candidate) => (
+        candidate.dataset.entityType === move.entityType && candidate.dataset.entityId === move.entityId
+      ));
+      if (card) setInvestigationNodePosition(card, position);
+      saved = await persistInvestigationPosition(move.entityType, move.entityId, position);
+    }
+    if (!saved) {
+      allSaved = false;
+      break;
+    }
+  }
+  renderInvestigationGroups();
+  syncInvestigationCanvasBounds();
+  drawInvestigationEdges();
+  state.investigationHistoryBusy = false;
+  return allSaved;
+}
+
+function resetInvestigationHistory() {
+  state.investigationUndo = [];
+  state.investigationRedo = [];
+  state.investigationHistoryBusy = false;
+  renderInvestigationControls();
+}
+
+function renderInvestigationControls() {
+  if (!el["investigation-undo"]) return;
+  el["investigation-board"].classList.toggle("layout-editing", state.flowEditMode);
+  el["investigation-edit-mode"].classList.toggle("active", state.flowEditMode);
+  el["investigation-edit-mode"].setAttribute("aria-pressed", String(state.flowEditMode));
+  el["investigation-edit-mode"].textContent = state.flowEditMode ? "Done editing" : "Edit layout";
+  el["investigation-edit-mode"].disabled = state.investigationHistoryBusy || state.flowDrillStack.length > 0;
+  el["investigation-undo"].disabled = !state.flowEditMode || state.investigationHistoryBusy || state.investigationUndo.length === 0;
+  el["investigation-redo"].disabled = !state.flowEditMode || state.investigationHistoryBusy || state.investigationRedo.length === 0;
+  document.getElementById("flow-edit-history").classList.toggle("hidden",!state.flowEditMode);
+  el["investigation-zoom-out"].disabled = state.investigationZoom <= 0.001;
+  el["investigation-zoom-in"].disabled = state.investigationZoom >= 2.5;
+  el["investigation-zoom-reset"].textContent = `${Math.round(state.investigationZoom * 100)}%`;
+  const detailControl = document.getElementById("flow-zoom-detail");
+  if (detailControl) {
+    detailControl.value = state.flowZoomPreset;
+    detailControl.title = "Display: " + currentFlowDetail() + " · overview/full zoom thresholds";
+  }
+  el["investigation-fit"].disabled = state.displayPositions.size === 0 && !state.flowWorkGroups.length;
+  const fold = document.getElementById("flow-fold-depth");
+  const maxDepth = Math.max(1, ...state.flowWorkGroups.map(g => flowWorkGroupDepth(g) + 1));
+  if (fold.dataset.maxDepth !== String(maxDepth)) {
+    fold.replaceChildren(option("saved", "Saved folding"), option("expanded", "Expand all"), option("1", "Collapse all"), ...Array.from({length: maxDepth - 1}, (_, i) => option(String(i + 2), "Collapse L" + (i + 2) + "+")));
+    fold.dataset.maxDepth = String(maxDepth);
+  }
+  if (Number(state.flowFoldDepth) > maxDepth) state.flowFoldDepth = "expanded";
+  fold.value = state.flowFoldDepth;
+  fold.disabled = state.flowEditMode || !state.flowWorkGroups.length;
+  document.getElementById("flow-fit-roots").disabled = !state.flowWorkGroups.length || state.flowDrillStack.length > 0;
+  el["investigation-code-lens"].classList.toggle("active", state.flowCodeLensEnabled);
+  el["investigation-code-lens"].setAttribute("aria-pressed", String(state.flowCodeLensEnabled));
+  el["investigation-code-lens"].textContent = state.flowCodeLensEnabled ? "Hide code" : "Show code";
+}
+
+function setInvestigationZoom(value, focalPoint = null) {
+  const next = clamp(value, 0.001, 2.5);
+  if (next === state.investigationZoom) return;
+  const board = el["investigation-board"];
+  const oldZoom = state.investigationZoom;
+  const point = focalPoint || flowViewportCenter();
+  const worldX = (point.x - state.investigationPan.x) / oldZoom;
+  const worldY = (point.y - state.investigationPan.y) / oldZoom;
+  state.investigationZoom = next;
+  state.investigationPan.x = point.x - worldX * next;
+  state.investigationPan.y = point.y - worldY * next;
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+  renderInvestigationControls();
+}
+
+function flowEffectiveViewport() {
+  const board = el["investigation-board"];
+  const rect = board.getBoundingClientRect();
+  const inspector = el["investigation-inspector"];
+  let right = board.clientWidth, bottom = board.clientHeight;
+  if (!inspector.classList.contains("hidden")) {
+    const panel = inspector.getBoundingClientRect();
+    if (panel.width < rect.width * .6) {
+      if(!inspector.classList.contains("inspector-collapsed"))right = Math.max(0, panel.left - rect.left);
+    }
+    else bottom = Math.max(0, panel.top - rect.top);
+  }
+  const controls=el["investigation-controls"];
+  const top = Math.max(44, flowDrillInset(),controls.offsetTop+controls.offsetHeight+4);
+  return { left:0, top:Math.min(top,bottom), right, bottom };
+}
+
+function flowViewportCenter() {
+  const {left,top,right,bottom}=flowEffectiveViewport();
+  return { x:(left+right)/2, y:(top+bottom)/2 };
+}
+
+function resetInvestigationViewport() {
+  state.investigationZoom = 1;
+  state.investigationPan = { x: 0, y: 0 };
+  persistInvestigationViewport();
+  applyInvestigationViewport();
+  renderInvestigationControls();
+}
+
+function persistInvestigationViewport() {
+  if (state.flowDrillStack.length) return;
+  localStorage.setItem("questboard.investigationZoom", String(state.investigationZoom));
+  localStorage.setItem("questboard.investigationPan", JSON.stringify(state.investigationPan));
+  const board = el["investigation-board"];
+  if (state.projectId && board?.clientWidth > 0 && board?.clientHeight > 0) {
+    state.investigationViewportMeta = {
+      projectId: state.projectId,
+      width: board.clientWidth,
+      height: board.clientHeight,
+    };
+    localStorage.setItem("questboard.investigationViewportMeta", JSON.stringify(state.investigationViewportMeta));
+  }
+}
+
+function applyInvestigationViewport() {
+  if (!el["investigation-canvas"]) return;
+  el["investigation-canvas"].style.transform = `translate3d(${state.investigationPan.x}px, ${state.investigationPan.y}px, 0) scale(${state.investigationZoom})`;
+  el["investigation-canvas"].style.transformOrigin = "top left";
+  refreshFlowDetail();
+  updateFlowMiniMapViewport();
+  const marker=el["investigation-edges"].querySelector("#flow-map-arrow");
+  if (marker && marker.dataset.zoom!==String(state.investigationZoom)) sizeFlowMapArrow(marker);
+  scheduleFlowMapLabels();
+}
+
+// Screen-space text is a presentation of the existing interactive DOM,
+// never an input to layout, routing or full DOM measurement.
+function clearFlowMapLabels() {
+  if (state.flowMapLabelFrame) cancelAnimationFrame(state.flowMapLabelFrame);
+  state.flowMapLabelFrame = 0;
+  state.flowMapLabelCandidates = null;
+  state.flowMapLabelNodes.clear();
+  document.getElementById("flow-map-labels")?.replaceChildren();
+}
+
+function scheduleFlowMapLabels(invalidate = false) {
+  if (state.viewMode !== "investigation" || state.flowPresentation?.detail !== "map") {
+    if (state.flowMapLabelFrame || state.flowMapLabelCandidates) clearFlowMapLabels();
+    return;
+  }
+  if (invalidate) state.flowMapLabelCandidates = null;
+  if (!state.flowMapLabelFrame) state.flowMapLabelFrame = requestAnimationFrame(() => {
+    state.flowMapLabelFrame = 0;
+    renderFlowMapLabels();
+  });
+}
+
+function collectFlowMapLabels() {
+  const origin = el["investigation-canvas"].getBoundingClientRect(), z = state.investigationZoom;
+  const world = rect => ({ x:(rect.left-origin.left)/z, y:(rect.top-origin.top)/z, w:rect.width/z, h:rect.height/z });
+  const candidates = [];
+  const owners = [...el["investigation-groups"].children, ...el["investigation-nodes"].children];
+  for (const owner of owners) {
+    if (owner.inert) continue;
+    const group = owner.dataset.flowWorkGroupId;
+    const key = group ? boardNodeKey("flow_work_group", group) : boardNodeKey(owner.dataset.entityType, owner.dataset.entityId);
+    const titleClass = group ? "investigation-group-title" : "investigation-node-title";
+    const depth = group ? flowGroupAncestry(group).length - 1 : 0;
+    const summary = group && owner.classList.contains("flow-map-summary");
+    const compact = !group && owner.classList.contains("flow-compact-card");
+    const outer = world(owner.getBoundingClientRect());
+    const header = group && owner.querySelector(".investigation-group-head");
+    const head = header ? world(header.getBoundingClientRect()) : null;
+    let summarySlot = 0;
+    const sources = [...owner.querySelectorAll("strong, span, p, small, button")].filter(source =>
+      source.children.length === 0 && /[\p{L}\p{N}]/u.test(source.textContent.trim()));
+    if (summary) sources.sort((a,b) => {
+      const order = s => s.classList.contains(titleClass) ? 0 : s.classList.contains("flow-collapsed-summary") ? 1 : s.classList.contains("investigation-group-progress") ? 2 : 3;
+      return order(a)-order(b);
+    });
+    for (const source of sources) {
+      source.classList.add("flow-map-label-source");
+      const style = getComputedStyle(source), rect = source.getBoundingClientRect();
+      const title = source.classList.contains(titleClass);
+      if (style.visibility !== "visible" || style.display === "none" || (!rect.width || !rect.height)&&!(summary&&title)) continue;
+      if (summary && !title && !source.classList.contains("investigation-group-progress") && !source.classList.contains("flow-collapsed-summary")) continue;
+      const item = source.classList.contains("investigation-item-title");
+      const role = title ? group ? "group" : "card" : item ? "item" : "metadata";
+      let region = world(rect), slot = null;
+      if (summary && (title || header?.contains(source))) {
+        region=outer; slot=summarySlot++;
+      } else if (head && title) {
+        region = {x:head.x,y:head.y,w:Math.min(head.w,outer.x+outer.w-head.x),h:Math.min(head.h,outer.y+outer.h-head.y)};
+        if (title && !summary) {
+          const bounds = state.flowPresentation.mapBounds?.get(group);
+          region.w = Math.max(region.w,(bounds?.right ?? outer.x+outer.w)-head.x-4);
+          region.h = Math.max(region.h,(bounds?.bottom ?? outer.y+outer.h)-head.y-4);
+        }
+        slot = summary ? summarySlot++ : 0;
+      } else if (title && compact) region = outer;
+      else if (title && !group) {
+        const cardHead = owner.querySelector(".investigation-node-head");
+        if (cardHead) {
+          const headerRect = world(cardHead.getBoundingClientRect());
+          const edit = cardHead.querySelector(".graph-icon-button");
+          const right = edit ? world(edit.getBoundingClientRect()).x-8 : headerRect.x+headerRect.w-12;
+          region.w = Math.max(region.w,right-region.x);
+          region.h = Math.max(region.h,headerRect.y+headerRect.h-region.y-5);
+        }
+      }
+      const text = summary && source.classList.contains("flow-collapsed-summary") ? source.textContent.trim().split(" · ")[0] : source.textContent.trim();
+      const bounds = role==="group" && state.flowPresentation.mapBounds?.get(group);
+      const groupRegion = bounds ? {x:bounds.left,y:bounds.top,w:bounds.right-bounds.left,h:bounds.bottom-bounds.top} : role==="group" ? outer : null;
+      candidates.push({source,owner,key,role,depth,region,groupRegion,slot,compact,summary,text,widths:new Map()});
+    }
+  }
+  for (const source of el["investigation-edges"].querySelectorAll("text[data-flow-edge-index]")) {
+    source.classList.add("flow-map-label-source");
+    const region={x:Number(source.getAttribute("x")),y:Number(source.getAttribute("y")),w:0,h:0};
+    candidates.push({source,owner:source,key:"edge:"+source.dataset.flowEdgeIndex,role:"edge",depth:0,region,slot:null,compact:false,text:source.textContent.trim(),widths:new Map()});
+  }
+  const order = {group:0,card:1,item:2,metadata:3,edge:4};
+  return candidates.sort((a,b) => order[a.role]-order[b.role] || a.depth-b.depth || a.key.localeCompare(b.key));
+}
+
+function renderFlowMapLabels() {
+  const layer = document.getElementById("flow-map-labels");
+  if (!layer || state.flowPresentation?.detail !== "map" || state.viewMode !== "investigation") return;
+  const candidates = state.flowMapLabelCandidates ??= collectFlowMapLabels();
+  const frame = layer.getBoundingClientRect();
+  const origin = el["investigation-canvas"].getBoundingClientRect(), z = state.investigationZoom;
+  const selected = state.selectedFlowGroupId ? boardNodeKey("flow_work_group",state.selectedFlowGroupId) :
+    state.flowPresentation.representatives.get(state.flowTraceCardKey);
+  const selectedTitle = candidates.find(label => label.key === selected && ["group","card"].includes(label.role));
+  const ordered = selectedTitle ? [selectedTitle,...candidates.filter(label => label!==selectedTitle)] : candidates;
+  // Screen grid bounds collision work to nearby labels, not every pair.
+  const grid = new Map();
+  const cells = function*(r) {
+    for (let x=Math.floor(r.x/64);x<=Math.floor((r.x+r.w)/64);x++)
+      for (let y=Math.floor(r.y/64);y<=Math.floor((r.y+r.h)/64);y++) yield x+":"+y;
+  };
+  const reserve = r => { for (const cell of cells(r)) { if (!grid.has(cell)) grid.set(cell,[]); grid.get(cell).push(r); } };
+  const intersects = (a,b) => a.x < b.x+b.w+2 && a.x+a.w+2 > b.x && a.y < b.y+b.h+2 && a.y+a.h+2 > b.y;
+  const blocked = r => [...cells({x:r.x-2,y:r.y-2,w:r.w+4,h:r.h+4})].some(cell => grid.get(cell)?.some(other => intersects(r,other)));
+  for (const id of ["investigation-controls","investigation-inspector","flow-boundary-connections","flow-minimap","flow-display-options"]) {
+    const obstruction = document.getElementById(id);
+    if (!obstruction || obstruction.classList.contains("hidden")) continue;
+    const r = obstruction.getBoundingClientRect();
+    if (r.width && r.height) reserve({x:r.left-frame.left,y:r.top-frame.top,w:r.width,h:r.height});
+  }
+  const context = state.flowMapLabelContext ??= document.createElement("canvas").getContext("2d");
+  const family = getComputedStyle(layer).fontFamily;
+  const accepted = new Set();
+  const summaryEnds = new Map();
+  const board = el["investigation-board"].getBoundingClientRect();
+  const view = flowEffectiveViewport();
+  const visible = {left:board.left-frame.left+view.left+3,top:board.top-frame.top+view.top+3,
+    right:board.left-frame.left+view.right-3,bottom:board.top-frame.top+view.bottom-3};
+  for (const candidate of ordered) {
+    const {source,owner,region,groupRegion,role,slot,compact,summary,text} = candidate;
+    if (!source.isConnected || owner.inert || !text) continue;
+    let x = origin.left-frame.left+region.x*z, y = origin.top-frame.top+region.y*z;
+    let w = region.w*z, h = region.h*z;
+    // Edge labels are anchored to the route, not constrained by the
+    // shrunken SVG glyph rectangle. Use a screen-space text slot.
+    const edgeAnchor = role==="edge" ? {x,y} : null;
+    if (edgeAnchor) { x-=100; y-=9; w=200; h=18; }
+    if (groupRegion && !summary) {
+      // The original header may be placed outside the group (or behind
+      // the inspector). Fall back to its visible painted extent.
+      const roomW=Math.min(x+w,visible.right)-Math.max(x,visible.left);
+      const roomH=Math.min(y+h,visible.bottom)-Math.max(y,visible.top);
+      if (roomW<40 || roomH<22) {
+        x=origin.left-frame.left+groupRegion.x*z;
+        y=origin.top-frame.top+groupRegion.y*z;
+        w=groupRegion.w*z;
+        h=groupRegion.h*z;
+      }
+    }
+    if (x+w<0 || x>frame.width || y+h<0 || y>frame.height) continue;
+    const title = role==="group" || role==="card";
+    // A partially visible group still needs a readable name. Clamp its
+    // display-only text to the visible portion, never move the group.
+    if (role === "group" || summary) {
+      const left = Math.max(x,visible.left);
+      const top = Math.max(y,visible.top);
+      w = Math.min(x+w,visible.right)-left;
+      h = Math.min(y+h,visible.bottom)-top;
+      x=left; y=top;
+    }
+    const pad = slot!==null || compact && title ? 3 : 0;
+    const startY = summary && slot>0 ? (summaryEnds.get(owner) ?? y+pad+21) : y+pad;
+    let availableH = y+h-startY-pad, availableW = title ? w-2*pad : Math.min(w-2*pad,200);
+    const desired = role==="group" ? (candidate.depth===0?18:16) : role==="card"?14:role==="item"?12:11;
+    const marker=title&&(availableH<14||availableW<24||summary&&(availableH<22||availableW<40));
+    if(marker){
+      x=Math.max(visible.left,Math.min(x+w/2-9,visible.right-18));
+      y=Math.max(visible.top,Math.min(y+h/2-9,visible.bottom-18));
+      if(w<=0||h<=0||visible.right-visible.left<18||visible.bottom-visible.top<18)continue;
+      availableH=18;availableW=18;
+    }
+    const size = marker?12:Math.min(desired,Math.floor(Math.floor(availableH)/1.2));
+    if (size<11 || availableW<12) continue;
+    const lineHeight = Math.ceil(size*1.2);
+    const weight = role==="group"?750:title?650:role==="edge"?700:500;
+    let natural = candidate.widths.get(size);
+    if (natural===undefined) {
+      if (context) {context.font=weight+" "+size+"px "+family;natural=context.measureText(text).width+2;}
+      else natural=text.length*size*.6+2;
+      candidate.widths.set(size,natural);
+    }
+    const entry=role==="group"&&summary&&!marker&&availableW>=Math.min(natural,72)+20;
+    const width = marker?18:Math.min(availableW,Math.ceil(natural)+(edgeAnchor?10:entry?20:0));
+    if ((!marker&&width<Math.min(24,natural)) || lineHeight>availableH) continue;
+    const lines = !marker&&title && (role==="card" || summary) && natural>width-(entry?20:0) && availableH>=lineHeight*2 ? 2 : 1;
+    const rect = marker?{x,y,w:18,h:18}:edgeAnchor ? {x:edgeAnchor.x-width/2,y:edgeAnchor.y-9,w:width,h:18} : {x:x+pad,y:startY,w:width,h:lineHeight*lines};
+    const fits = r => r.x>=0 && r.y>=0 && r.x+r.w<=frame.width && r.y+r.h<=frame.height && !blocked(r);
+    if (!fits(rect)) {
+      if (!edgeAnchor) continue;
+      const along=Number(source.dataset.segmentLength)*z/4;
+      const horizontal=source.dataset.segmentAxis==="x";
+      const offsets=[[along,0],[-along,0],[along*1.6,0],[-along*1.6,0]];
+      if(source.dataset.reciprocal!=="true") offsets.push([0,-12],[0,12],[0,-22],[0,22]);
+      const nearby=offsets
+        .map(([a,b])=>({...rect,x:rect.x+(horizontal?a:b),y:rect.y+(horizontal?b:a)})).find(fits);
+      if (!nearby) continue;
+      Object.assign(rect,nearby);
+    }
+    reserve(rect);
+    if (summary) summaryEnds.set(owner,rect.y+rect.h+3);
+    accepted.add(source);
+    let label = state.flowMapLabelNodes.get(source);
+    if (!label) {
+      label = node("span","flow-map-label",text);
+      label.dataset.flowLabelRole = role;
+      label.dataset.flowLabelKey = candidate.key;
+      label.title = source.dataset.flowTooltip ?? text;
+      if (title || role==="edge" || source instanceof HTMLButtonElement) {
+        label.classList.add("flow-map-label-action");
+        label.addEventListener("pointerdown",event=>event.stopPropagation());
+        label.addEventListener("click",event=>{
+          event.stopPropagation();
+          if (!source.isConnected || owner.inert) return;
+          if (role==="group") owner.querySelector(".investigation-group-head")?.click();
+          else if (role==="card") owner.click();
+          else if (source instanceof HTMLButtonElement) source.click();
+          else source.dispatchEvent(new MouseEvent("click",{bubbles:true}));
+        });
+        if (role==="group") label.addEventListener("dblclick",event=>{
+          event.stopPropagation();
+          if (owner.isConnected && !owner.inert) enterFlowGroup(owner.dataset.flowWorkGroupId);
+        });
+      }
+      layer.append(label);
+      state.flowMapLabelNodes.set(source,label);
+    }
+    label.classList.toggle("flow-map-label-selected",candidate.key===selected && title);
+    label.classList.toggle("flow-map-marker",marker);
+    label.classList.toggle("flow-map-label-enterable",entry);
+    if(title){
+      const displayText=marker?(role==="group"?"▣":"•"):text;
+      if(label.firstChild?.nodeType===Node.TEXT_NODE&&label.firstChild.nodeValue!==displayText)label.firstChild.nodeValue=displayText;
+      let enter=label.lastElementChild;
+      if(entry&&!enter){
+        enter=node("button","flow-map-enter");
+        enter.type="button";enter.title="Enter group";enter.setAttribute("aria-label","Enter "+text);
+        enter.addEventListener("click",event=>{event.stopPropagation();if(!owner.inert)enterFlowGroup(owner.dataset.flowWorkGroupId);});
+        label.append(enter);
+      }else if(!entry&&enter)enter.remove();
+      if(role==="group"&&!label.title.endsWith("double-click to enter"))label.title=text+" · Click to select, double-click to enter";
+    }
+    label.classList.toggle("flow-map-label-group-root",role==="group" && candidate.depth===0);
+    label.classList.toggle("flow-map-label-dim",owner.classList.contains("flow-trace-dim") && candidate.key!==selected);
+    if (edgeAnchor) {
+      label.classList.toggle("flow-trace-incoming",source.classList.contains("flow-trace-incoming"));
+      label.classList.toggle("flow-trace-outgoing",source.classList.contains("flow-trace-outgoing"));
+    }
+    label.style.transform = `translate(${rect.x}px,${rect.y}px)`;
+    label.style.width = rect.w+"px";
+    label.style.height = rect.h+"px";
+    label.style.fontSize = size+"px";
+    label.style.fontWeight = String(weight);
+    label.style.lineHeight = (marker?16:edgeAnchor?16:lineHeight)+"px";
+    label.style.setProperty("--flow-label-lines",String(lines));
+    label.classList.toggle("flow-map-label-two-lines",lines===2);
+  }
+  for (const [source,label] of state.flowMapLabelNodes) if (!accepted.has(source)) {
+    label.remove();
+    state.flowMapLabelNodes.delete(source);
+  }
+}
+
+function setInvestigationNodePosition(card, position) {
+  card.style.left = `${position.x}px`;
+  card.style.top = `${position.y}px`;
+}
+
+function investigationEdgeRect(card, padding = 0) {
+  const key = boardNodeKey(card.dataset.entityType, card.dataset.entityId);
+  const position = state.displayPositions.get(key);
+  if (!position) return null;
+  return {
+    left: position.x - padding,
+    top: position.y - padding,
+    right: position.x + card.offsetWidth + padding,
+    bottom: position.y + card.offsetHeight + padding,
+    width: card.offsetWidth + padding * 2,
+    height: card.offsetHeight + padding * 2,
+    centerX: position.x + card.offsetWidth / 2,
+    centerY: position.y + card.offsetHeight / 2,
+  };
+}
+
+function investigationEdgeAnchor(rect, towardRect, itemY = null) {
+  const dx = towardRect.centerX - rect.centerX;
+  const dy = towardRect.centerY - rect.centerY;
+  if (Math.abs(dx) >= Math.abs(dy) * 0.8) {
+    const side = dx >= 0 ? "right" : "left";
+    return {
+      side,
+      x: side === "right" ? rect.right : rect.left,
+      y: clamp(itemY ?? rect.centerY, rect.top + 16, rect.bottom - 16),
+    };
+  }
+  const side = dy >= 0 ? "bottom" : "top";
+  return {
+    side,
+    x: rect.centerX,
+    y: side === "bottom" ? rect.bottom : rect.top,
+  };
+}
+
+function investigationEdgeLead(anchor, clearance = 16) {
+  if (anchor.side === "left") return { x: anchor.x - clearance, y: anchor.y };
+  if (anchor.side === "right") return { x: anchor.x + clearance, y: anchor.y };
+  if (anchor.side === "top") return { x: anchor.x, y: anchor.y - clearance };
+  return { x: anchor.x, y: anchor.y + clearance };
+}
+
+function simplifyOrthogonalPoints(points) {
+  const deduped = points.filter((point, index) => index === 0 || point.x !== points[index - 1].x || point.y !== points[index - 1].y);
+  return deduped.filter((point, index) => {
+    if (index === 0 || index === deduped.length - 1) return true;
+    const previous = deduped[index - 1];
+    const next = deduped[index + 1];
+    return !((previous.x === point.x && point.x === next.x) || (previous.y === point.y && point.y === next.y));
+  });
+}
+
+function orthogonalSegmentHitsRect(from, to, rect) {
+  if (from.x === to.x) {
+    const minY = Math.min(from.y, to.y);
+    const maxY = Math.max(from.y, to.y);
+    return from.x > rect.left && from.x < rect.right && maxY > rect.top && minY < rect.bottom;
+  }
+  if (from.y === to.y) {
+    const minX = Math.min(from.x, to.x);
+    const maxX = Math.max(from.x, to.x);
+    return from.y > rect.top && from.y < rect.bottom && maxX > rect.left && minX < rect.right;
+  }
+  return true;
+}
+
+function orthogonalRouteClear(points, obstacles) {
+  for (let index = 1; index < points.length; index += 1) {
+    if (obstacles.some((rect) => orthogonalSegmentHitsRect(points[index - 1], points[index], rect))) return false;
+  }
+  return true;
+}
+
+function orthogonalRouteScore(points) {
+  let length = 0;
+  for (let index = 1; index < points.length; index += 1) {
+    length += Math.abs(points[index].x - points[index - 1].x) + Math.abs(points[index].y - points[index - 1].y);
+  }
+  return length + Math.max(0, points.length - 2) * 8;
+}
+
+function routeInvestigationEdge(sourceAnchor, targetAnchor, obstacles, allRects) {
+  const sourceLead = investigationEdgeLead(sourceAnchor);
+  const targetLead = investigationEdgeLead(targetAnchor);
+  const bounds = allRects.reduce((result, rect) => ({
+    left: Math.min(result.left, rect.left),
+    top: Math.min(result.top, rect.top),
+    right: Math.max(result.right, rect.right),
+    bottom: Math.max(result.bottom, rect.bottom),
+  }), { left: sourceLead.x, top: sourceLead.y, right: sourceLead.x, bottom: sourceLead.y });
+  const outer = 28;
+  const xCorridors = [
+    (sourceLead.x + targetLead.x) / 2,
+    bounds.left - outer,
+    bounds.right + outer,
+  ];
+  const yCorridors = [
+    (sourceLead.y + targetLead.y) / 2,
+    bounds.top - outer,
+    bounds.bottom + outer,
+  ];
+  const candidates = [];
+
+  xCorridors.forEach((x) => {
+    candidates.push([sourceAnchor, sourceLead, { x, y: sourceLead.y }, { x, y: targetLead.y }, targetLead, targetAnchor]);
+  });
+  yCorridors.forEach((y) => {
+    candidates.push([sourceAnchor, sourceLead, { x: sourceLead.x, y }, { x: targetLead.x, y }, targetLead, targetAnchor]);
+  });
+  [bounds.left - outer, bounds.right + outer].forEach((x) => {
+    [bounds.top - outer, bounds.bottom + outer].forEach((y) => {
+      candidates.push([
+        sourceAnchor,
+        sourceLead,
+        { x, y: sourceLead.y },
+        { x, y },
+        { x: targetLead.x, y },
+        targetLead,
+        targetAnchor,
+      ]);
+      candidates.push([
+        sourceAnchor,
+        sourceLead,
+        { x: sourceLead.x, y },
+        { x, y },
+        { x, y: targetLead.y },
+        targetLead,
+        targetAnchor,
+      ]);
+    });
+  });
+
+  const clearRoutes = candidates
+    .map(simplifyOrthogonalPoints)
+    .filter((points) => orthogonalRouteClear(points, obstacles))
+    .sort((left, right) => orthogonalRouteScore(left) - orthogonalRouteScore(right));
+  const bentRoutes = clearRoutes.filter((points) => points.length >= 4);
+  return bentRoutes[0] ?? clearRoutes[0] ?? simplifyOrthogonalPoints([
+    sourceAnchor,
+    sourceLead,
+    { x: bounds.right + outer, y: sourceLead.y },
+    { x: bounds.right + outer, y: targetLead.y },
+    targetLead,
+    targetAnchor,
+  ]);
+}
+
+function investigationEdgePath(points) {
+  return points.map((point, index) => `${index === 0 ? "M" : "L"} ${Math.round(point.x)} ${Math.round(point.y)}`).join(" ");
+}
+
+// Map routes use only the endpoint neighborhood. If densely overlapping
+// rectangles block every local corridor, prefer the least obstructed short
+// route rather than traversing the far edge of the entire scene.
+function routeFlowMapEdge(start,end,obstacles,reverseRoute,sourceRect=null,targetRect=null) {
+  const a=investigationEdgeLead(start), b=investigationEdgeLead(end);
+  const margin=160;
+  const left=Math.min(a.x,b.x)-margin,right=Math.max(a.x,b.x)+margin;
+  const top=Math.min(a.y,b.y)-margin,bottom=Math.max(a.y,b.y)+margin;
+  // Exclude endpoints from the shared obstacle scene before selecting corridors.
+  const local=obstacles.filter(r=>
+    (!sourceRect||r.owner!==sourceRect)&&(!targetRect||r.owner!==targetRect)&&
+    r.right>=left&&r.left<=right&&r.bottom>=top&&r.top<=bottom);
+  const midX=(a.x+b.x)/2,midY=(a.y+b.y)/2;
+  const corridors=(values,lo,hi,mid)=>[...new Set(values.filter(v=>v>=lo&&v<=hi))].sort((x,y)=>Math.abs(x-mid)-Math.abs(y-mid)).slice(0,12);
+  const xs=corridors([a.x,b.x,midX,left,right,...local.flatMap(r=>[r.left-1,r.right+1])],left,right,midX);
+  const ys=corridors([a.y,b.y,midY,top,bottom,...local.flatMap(r=>[r.top-1,r.bottom+1])],top,bottom,midY);
+  // Reciprocal bundles should use distinct nearby corridors when possible.
+  // Prefer separation only among equally unobstructed bounded routes.
+  if (reverseRoute) for(let i=1;i<reverseRoute.length;i++) {
+    const a=reverseRoute[i-1],b=reverseRoute[i];
+    const candidates=a.x===b.x?xs:ys, coord=a.x===b.x?a.x:a.y;
+    for(const offset of [-32,32]) {
+      const v=coord+offset, lo=a.x===b.x?left:top, hi=a.x===b.x?right:bottom;
+      if(v>=lo&&v<=hi&&!candidates.includes(v)) candidates.push(v);
+    }
+  }
+  let best=null, bestHits=Infinity,bestScore=Infinity;
+  const consider=points=>{
+    const route=simplifyOrthogonalPoints([start,a,...points,b,end]);
+    let hits=0;
+    for(const rect of local) {
+      if(route.some((point,i)=>i>0&&orthogonalSegmentHitsRect(route[i-1],point,rect))) hits++;
+    }
+    let shared=0;
+    if(reverseRoute) for(let i=1;i<route.length;i++) for(let j=1;j<reverseRoute.length;j++) {
+      const a=route[i-1],b=route[i],c=reverseRoute[j-1],d=reverseRoute[j];
+      if(a.y===b.y&&c.y===d.y&&Math.abs(a.y-c.y)<12)
+        shared+=Math.max(0,Math.min(Math.max(a.x,b.x),Math.max(c.x,d.x))-Math.max(Math.min(a.x,b.x),Math.min(c.x,d.x)));
+      else if(a.x===b.x&&c.x===d.x&&Math.abs(a.x-c.x)<12)
+        shared+=Math.max(0,Math.min(Math.max(a.y,b.y),Math.max(c.y,d.y))-Math.max(Math.min(a.y,b.y),Math.min(c.y,d.y)));
+    }
+    const score=orthogonalRouteScore(route)+Math.min(160,shared);
+    if(hits<bestHits||hits===bestHits&&score<bestScore){best=route;bestHits=hits;bestScore=score;}
+  };
+  for(const x of xs) consider([{x,y:a.y},{x,y:b.y}]);
+  for(const y of ys) consider([{x:a.x,y},{x:b.x,y}]);
+  return best;
+}
+
+function sizeFlowMapArrow(marker) {
+  const size=9/state.investigationZoom;
+  marker.setAttribute("markerWidth",String(size));
+  marker.setAttribute("markerHeight",String(size));
+  marker.dataset.zoom=String(state.investigationZoom);
+}
+
+function investigationArrowDefs(map = false) {
+  const defs = svgNode("defs");
+  const marker = svgNode("marker");
+  marker.setAttribute("id", "investigation-flow-arrow");
+  marker.setAttribute("viewBox", "0 0 8 8");
+  marker.setAttribute("refX", "7");
+  marker.setAttribute("refY", "4");
+  marker.setAttribute("markerWidth", "6");
+  marker.setAttribute("markerHeight", "6");
+  marker.setAttribute("orient", "auto-start-reverse");
+  const arrow = svgNode("path");
+  arrow.setAttribute("d", "M 0 0 L 8 4 L 0 8 z");
+  arrow.setAttribute("class", "investigation-flow-arrow");
+  marker.append(arrow);
+  defs.append(marker);
+  if(map) {
+    const mapMarker=marker.cloneNode(true);
+    mapMarker.id="flow-map-arrow";
+    mapMarker.setAttribute("markerUnits","userSpaceOnUse");
+    mapMarker.firstElementChild.setAttribute("class","flow-map-arrow-head");
+    sizeFlowMapArrow(mapMarker);
+    defs.append(mapMarker);
+  }
+  return defs;
+}
+
+function flowEntityTitle(key) {
+  const separator = key.indexOf(":");
+  const type = key.slice(0, separator), id = key.slice(separator + 1);
+  const entities = type === "flow_work_group" ? state.flowWorkGroups :
+    type === "investigation_node" ? state.investigationGraphNodes :
+    type === "task" ? state.tasks : state.projectArtifacts;
+  return entities.find(entity => entity.id === id)?.title ?? id;
+}
+
+function flowBundleKinds(edge) {
+  const counts = new Map();
+  for (const link of edge.links) {
+    const kind = link.kind || "link";
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([kind, count]) => kind + " " + count).join(" · ");
+}
+
+function revealFlowCardForNavigation(key) {
+  revealFlowExternalCard(key);
+  const targetCard = [...el["investigation-nodes"].children].find(card => boardNodeKey(card.dataset.entityType, card.dataset.entityId) === key);
+  const threshold = state.flowZoomPreset === "map" ? Math.max(100, 32100 / (targetCard?.offsetWidth || 330)) : state.flowZoomPreset === "full" ? 100 : Number(state.flowZoomPreset.split(",")[1]);
+  setInvestigationZoom(Math.max(state.investigationZoom, threshold / 100));
+  const representative = state.flowPresentation?.representatives.get(key);
+  if (representative && representative !== key) {
+    const member = state.flowPresentation.members.get(key);
+    if (member) enterFlowGroup(member);
+    setInvestigationZoom(Math.max(state.investigationZoom, threshold / 100));
+  }
+}
+
+function navigateFlowBundleCard(key) {
+  revealFlowCardForNavigation(key);
+  const separator = key.indexOf(":");
+  const type = key.slice(0, separator), id = key.slice(separator + 1);
+  if (type === "investigation_node") {
+    navigateToInvestigationNode(id);
+    return;
+  }
+  const card = [...el["investigation-nodes"].children].find(candidate => boardNodeKey(candidate.dataset.entityType, candidate.dataset.entityId) === key);
+  const position = state.displayPositions.get(key);
+  if (card && position && !card.inert) {
+    selectFlowLegacyCard(key);
+    const focal=flowViewportCenter();
+    state.investigationPan.x = focal.x - (position.x + card.offsetWidth / 2) * state.investigationZoom;
+    state.investigationPan.y = focal.y - (position.y + card.offsetHeight / 2) * state.investigationZoom;
+    persistInvestigationViewport();
+    applyInvestigationViewport();
+    card.classList.add("inspector-node-focus");
+    window.setTimeout(() => card.classList.remove("inspector-node-focus"), 1200);
+  }
+}
+
+function inspectFlowBundle(edge) {
+  clearInvestigationSelection();
+  const inspector = el["investigation-inspector"];
+  inspector.classList.remove("hidden");
+  inspector.querySelector(".investigation-inspector-kicker").textContent = "Grouped connections";
+  el["investigation-inspector-title"].textContent = flowEntityTitle(edge.from) + " → " + flowEntityTitle(edge.to);
+  const body = el["investigation-inspector-body"];
+  const list = node("section", "flow-bundle-list");
+  list.append(node("p", "flow-bundle-kinds", flowBundleKinds(edge)));
+  const pairs = new Map();
+  for (const entry of edge.entries) {
+    const key = JSON.stringify([entry.from, entry.to]);
+    const pair = pairs.get(key) ?? { from: entry.from, to: entry.to, links: [] };
+    pair.links.push(entry.link);
+    pairs.set(key, pair);
+  }
+  for (const pair of pairs.values()) {
+    const row = node("div", "flow-bundle-pair");
+    for (const [index, key] of [pair.from, pair.to].entries()) {
+      if (index) row.append(node("span", "", "→"));
+      const jump = node("button", "investigation-target-jump", flowEntityTitle(key));
+      jump.type = "button";
+      jump.dataset.flowBundleCard = key;
+      jump.addEventListener("click", () => navigateFlowBundleCard(key));
+      row.append(jump);
+    }
+    row.append(node("small", "flow-bundle-kinds", flowBundleKinds(pair)));
+    list.append(row);
+  }
+  body.replaceChildren(list);
+  updateFlowMiniMapViewport();
+  scheduleFlowMapLabels();
+}
+
+function drawInvestigationEdges(transition = false) {
+  const svg = el["investigation-edges"];
+  svg.setAttribute("width", String(el["investigation-canvas"].clientWidth || 1800));
+  svg.setAttribute("height", String(el["investigation-canvas"].clientHeight || 1000));
+  const presentation = state.flowPresentation ?? buildFlowPresentation();
+  const map=presentation.detail==="map";
+  const children = [map ? investigationArrowDefs(true) : investigationArrowDefs()];
+  const rects = new Map();
+  const itemElements = new Map();
+  for (const card of el["investigation-nodes"].children) {
+    if (card.inert) continue;
+    const rect = investigationEdgeRect(card);
+    if (!rect) continue;
+    rects.set(boardNodeKey(card.dataset.entityType, card.dataset.entityId), rect);
+    for (const item of card.querySelectorAll("[data-investigation-item-id]")) {
+      itemElements.set(item.dataset.investigationItemId, item);
+    }
+  }
+  const canvasRect = el["investigation-canvas"].getBoundingClientRect();
+  for (const shell of el["investigation-groups"].children) {
+    if (shell.inert || (!shell.classList.contains("collapsed") && !shell.classList.contains("flow-overview-group"))) continue;
+    const head = shell.querySelector(".investigation-group-head");
+    if (!head) continue;
+    const bounds = head.getBoundingClientRect();
+    const zoom = state.investigationZoom;
+    const left = (bounds.left - canvasRect.left) / zoom, top = (bounds.top - canvasRect.top) / zoom;
+    const width = head.offsetWidth, height = head.offsetHeight;
+    rects.set(boardNodeKey("flow_work_group", shell.dataset.flowWorkGroupId),
+      { left, top, right: left + width, bottom: top + height, width, height,
+        centerX: left + width / 2, centerY: top + height / 2 });
+  }
+  const allRects = [...rects.values()];
+  // Share one padded scene per map render instead of copying every obstacle
+  // for every edge (720 x 360 cards created ~258k padded objects).
+  const paddedMapRects = map ? allRects.map(rect => ({
+    owner: rect, left: rect.left - 12, right: rect.right + 12,
+    top: rect.top - 12, bottom: rect.bottom + 12,
+  })) : null;
+  const bundleDirections = new Set(presentation.edges.filter(edge => edge.aggregate).map(edge => JSON.stringify([edge.from, edge.to])));
+  const mapRoutes=new Map();
+  for (const [edgeIndex, edge] of presentation.edges.entries()) {
+    const from = rects.get(edge.from), to = rects.get(edge.to);
+    if (!from || !to) continue;
+    if (!edge.aggregate && !state.investigationGraphNodes.length) {
+      const line = svgNode("line");
+      line.setAttribute("x1", String(from.centerX));
+      line.setAttribute("y1", String(from.centerY));
+      line.setAttribute("x2", String(to.centerX));
+      line.setAttribute("y2", String(to.centerY));
+      line.setAttribute("class", "investigation-edge-line");
+      line.dataset.flowEdgeIndex = String(edgeIndex);
+      children.push(line);
+      continue;
+    }
+    const item = !edge.aggregate && itemElements.get(edge.itemId);
+    const itemY = item ? from.top + item.offsetTop + item.offsetHeight / 2 : null;
+    const start = investigationEdgeAnchor(from, to, itemY);
+    const end = investigationEdgeAnchor(to, from);
+    if (edge.aggregate && bundleDirections.has(JSON.stringify([edge.to, edge.from]))) {
+      // Distinct directional lanes even when both endpoints are group heads.
+      const separate = (anchor, rect) => {
+        if (anchor.side === "left" || anchor.side === "right")
+          anchor.y = clamp(anchor.y + (from.centerX <= to.centerX ? -7 : 7), rect.top + 4, rect.bottom - 4);
+        else anchor.x = clamp(anchor.x + (from.centerY <= to.centerY ? -7 : 7), rect.left + 4, rect.right - 4);
+      };
+      separate(start, from); separate(end, to);
+    }
+    const obstacles = map ? paddedMapRects : allRects.filter(rect => rect !== from && rect !== to).map(rect => ({
+      ...rect, left: rect.left - 12, right: rect.right + 12, top: rect.top - 12, bottom: rect.bottom + 12,
+    }));
+    const reverseKey=JSON.stringify([edge.to,edge.from]);
+    const reciprocal=map&&edge.aggregate&&bundleDirections.has(reverseKey);
+    const points = map ? routeFlowMapEdge(start,end,obstacles,reciprocal?mapRoutes.get(reverseKey):undefined,from,to) : routeInvestigationEdge(start, end, obstacles, allRects);
+    if(reciprocal) mapRoutes.set(JSON.stringify([edge.from,edge.to]),points);
+    const path = svgNode("path");
+    path.setAttribute("d", investigationEdgePath(points));
+    path.setAttribute("class", "investigation-edge-line investigation-flow-line" + (edge.aggregate ? " flow-aggregate-edge" : ""));
+    path.setAttribute("marker-end", "url(#investigation-flow-arrow)");
+    if(presentation.detail==="map") {
+      path.setAttribute("vector-effect","non-scaling-stroke");
+      path.setAttribute("marker-end","url(#flow-map-arrow)");
+      path.style.strokeWidth=String(edge.aggregate?Math.min(7,2+Math.log2(edge.links.length)):1.4);
+    }
+    path.dataset.flowFrom = edge.from;
+    path.dataset.flowTo = edge.to;
+    path.dataset.flowEdgeIndex = String(edgeIndex);
+    children.push(path);
+    if (edge.aggregate) {
+      path.dataset.count = String(edge.links.length);
+      const kinds = flowBundleKinds(edge);
+      path.dataset.kinds = kinds;
+      if(presentation.detail!=="map") path.style.strokeWidth = String(Math.min(9, 2.6 + Math.log2(edge.links.length)));
+      path.setAttribute("role", "button");
+      path.setAttribute("tabindex", "0");
+      path.setAttribute("aria-label", flowEntityTitle(edge.from) + " to " + flowEntityTitle(edge.to) + " · " + kinds);
+      const inspect = event => { event.stopPropagation(); inspectFlowBundle(edge); };
+      path.addEventListener("click", inspect);
+      path.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); inspect(event); }
+      });
+      if(presentation.detail==="map") {
+        const title=svgNode("title");
+        title.textContent=flowEntityTitle(edge.from)+" → "+flowEntityTitle(edge.to)+" · "+kinds;
+        path.append(title);
+        if(edge.links.length===1) continue;
+      }
+      const label = svgNode("text");
+      label.setAttribute("class", "flow-aggregate-label");
+      label.dataset.flowEdgeIndex = String(edgeIndex);
+      let longest = [start, end], length = -1;
+      for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], b = points[i];
+        const size = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+        if (size > length) { length = size; longest = [a, b]; }
+      }
+      label.setAttribute("x", String((longest[0].x + longest[1].x) / 2));
+      const reverse = bundleDirections.has(JSON.stringify([edge.to, edge.from]));
+      const reverseDirection = from.centerX === to.centerX ? from.centerY > to.centerY : from.centerX > to.centerX;
+      const labelOffset = reverse && presentation.detail !== "full" ? (reverseDirection ? 30 : -8) : -5;
+      label.setAttribute("y", String((longest[0].y + longest[1].y) / 2 + (map?0:labelOffset)));
+      if(map) {
+        const [a,b]=longest;
+        const horizontal=a.y===b.y;
+        const arrow=horizontal?(b.x>=a.x?"→":"←"):(b.y>=a.y?"↓":"↑");
+        label.dataset.segmentAxis=horizontal?"x":"y";
+        label.dataset.segmentLength=String(length);
+        label.dataset.reciprocal=String(reciprocal);
+        label.dataset.flowTooltip=flowEntityTitle(edge.from)+" → "+flowEntityTitle(edge.to)+" · "+kinds;
+        label.textContent=arrow+" "+edge.links.length;
+      } else label.textContent = "→ " + edge.links.length + (presentation.detail === "full" ? "" : " · " + kinds);
+      label.addEventListener("click", inspect);
+      children.push(label);
+    }
+  }
+  // Keep only the departing geometry as a non-interactive visual overlay.
+  // Active edges always refer to the new projection and its original links.
+  const animate = transition && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const signature = e => JSON.stringify([e.tagName, e.getAttribute("d"), e.getAttribute("x1"), e.getAttribute("y1"), e.getAttribute("x2"), e.getAttribute("y2"), e.getAttribute("x"), e.getAttribute("y"), e.textContent, e.style.strokeWidth]);
+  const prior = animate ? [...svg.children].filter(e => e.hasAttribute("data-flow-edge-index")) : [];
+  const priorKeys = new Set(prior.map(signature));
+  const nextKeys = new Set(animate ? children.slice(1).map(signature) : []);
+  const departing = prior.filter(e => !nextKeys.has(signature(e)));
+  const entering = animate ? children.slice(1).filter(e => !priorKeys.has(signature(e))) : [];
+  const ghost = departing.length ? svgNode("g") : null;
+  if (ghost) {
+    ghost.setAttribute("class", "flow-lod-edge-ghost");
+    ghost.setAttribute("aria-hidden", "true");
+    for (const edge of departing) {
+      const copy = edge.cloneNode(true);
+      for (const attr of ["data-flow-edge-index","data-flow-from","data-flow-to","role","tabindex","aria-label"]) copy.removeAttribute(attr);
+      ghost.append(copy);
+    }
+  }
+  svg.replaceChildren(...children, ...(ghost ? [ghost] : []));
+  applyFlowTrace();
+  const enteringOpacities = entering.map(edge => Number(getComputedStyle(edge).opacity));
+  for (const [i,edge] of entering.entries()) edge.animate([{opacity:0},{opacity:enteringOpacities[i]}], {duration:180,easing:"ease-out"});
+  if (ghost) {
+    const fade = ghost.animate([{opacity:1},{opacity:0}], {duration:180,easing:"ease-out"});
+    fade.onfinish = () => ghost.remove();
+  }
+  scheduleFlowMapLabels(true);
+}
+
+async function persistInvestigationPosition(entityType, entityId, position) {
+  if (!state.projectId) return null;
+  try {
+    const { position: saved } = await api(
+      `/projects/${encodeURIComponent(state.projectId)}/investigation/positions/${entityType}/${encodeURIComponent(entityId)}`,
+      { method: "PUT", actor: true, body: position },
+    );
+    state.boardPositions.set(boardNodeKey(entityType, entityId), saved);
+    return saved;
+  } catch (error) {
+    fail(error);
+    await loadBoard();
+    return null;
+  }
+}
+
+function clearInvestigationBoard() {
+  clearFlowLodAnimations();
+  clearFlowMapLabels();
+  el["investigation-board"].classList.remove("flow-drilling");
+  state.selectedInvestigationNodeId = null;
+  state.flowTraceCardKey = null;
+  state.flowPresentation = null;
+  state.displayPositions.clear();
+  el["investigation-groups"].replaceChildren();
+  el["investigation-nodes"].replaceChildren();
+  el["investigation-edges"].replaceChildren();
+  renderFlowMiniMap();
+  renderInvestigationInspector();
+}
+
+function boardNodeKey(entityType, entityId) {
+  return `${entityType}:${entityId}`;
+}
+
+function svgNode(tag) {
+  return document.createElementNS("http://www.w3.org/2000/svg", tag);
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function taskStatusIcon(status) {
+  const glyph = {
+    inbox: "↓",
+    planned: "◇",
+    ready: "▶",
+    in_progress: "↻",
+    blocked: "!",
+    review: "⌕",
+    done: "✓",
+  }[status] || "?";
+  const icon = node("span", `task-status-icon task-status-icon-${status}`, glyph);
+  const label = labelForStatus(status);
+  icon.title = label;
+  icon.setAttribute("role", "img");
+  icon.setAttribute("aria-label", label);
+  return icon;
+}
+
+function renderTaskCard(task) {
+  const card = node("article", "task-card");
+  card.tabIndex = 0;
+  card.draggable = true;
+  card.dataset.taskId = task.id;
+  const title = node("h3", "task-title", task.title);
+  card.append(title);
+  if (task.status === "done" && !state.seenDoneTaskIds.has(task.id)) {
+    card.classList.add("task-card-unseen-done");
+    card.append(node("span", "task-new-done", "New"));
+  }
+  card.append(taskStatusIcon(task.status));
+  card.addEventListener("click", () => void openTask(task.id));
+  card.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      void openTask(task.id);
+    }
+  });
+  card.addEventListener("dragstart", (event) => {
+    event.dataTransfer?.setData("text/questboard-task", task.id);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    card.classList.add("dragging");
+  });
+  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  return card;
+}
+
+
+async function moveTask(taskId, status) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task || task.status === status) return;
+  try {
+    await api(`/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: { status },
+      actor: true,
+    });
+    await loadBoard();
+    toast(`Moved to ${labelForStatus(status)}`);
+  } catch (error) {
+    fail(error);
+  }
+}
+
+let taskDrawerReadGeneration = 0;
+async function openTask(taskId) {
+  const generation = ++taskDrawerReadGeneration;
+  const projectId = state.projectId;
+  const isCurrent = () => generation === taskDrawerReadGeneration
+    && state.selectedTaskId === taskId && state.projectId === projectId;
+  const previousTaskId = state.selectedTaskId;
+  const drawerOwner = state.agentFocusApplying
+    ? "agent"
+    : (state.taskDrawerOwner === "agent" && previousTaskId === taskId ? "agent" : "user");
+  state.selectedTaskId = taskId;
+  try {
+    const [{ task }, { claim }, { activities }, { artifacts }, { relations }, { codeScopeBindings }] = await Promise.all([
+      api(`/tasks/${encodeURIComponent(taskId)}`),
+      api(`/tasks/${encodeURIComponent(taskId)}/claim`),
+      api(`/tasks/${encodeURIComponent(taskId)}/activity`),
+      api(`/tasks/${encodeURIComponent(taskId)}/artifacts`),
+      api(`/tasks/${encodeURIComponent(taskId)}/relations`),
+      api(`/projects/${encodeURIComponent(state.projectId)}/code-scope-bindings`),
+    ]);
+    if (!isCurrent()) return;
+    state.claims.set(taskId, claim);
+    state.activities = activities;
+    state.artifacts = artifacts;
+    state.relations = relations;
+    renderDrawer(task, claim, artifacts, relations, codeScopeBindings || []);
+    state.taskDrawerOwner = drawerOwner;
+    el["task-drawer"].classList.add("open");
+    el["task-drawer"].setAttribute("aria-hidden", "false");
+    el["drawer-scrim"].classList.remove("hidden");
+    renderBoard();
+  } catch (error) {
+    if (isCurrent()) fail(error);
+  }
+}
+
+function renderDrawer(task, claim, artifacts, relations, codeScopeBindings = []) {
+  el["drawer-status"].textContent = `${labelForStatus(task.status)} · ${task.priority}`;
+  el["drawer-title"].textContent = task.title;
+  const body = document.createDocumentFragment();
+
+  const continuitySection = node("section", "detail-section continuity-section");
+  continuitySection.append(node("h3", "section-title continuity-title", "Current"));
+  const continuityGrid = node("div", "continuity-grid");
+  const currentItem = (label, value, className = "") => {
+    const item = node("div", `continuity-item ${className}`.trim());
+    item.append(node("span", "continuity-label", label), node("p", "continuity-value", value));
+    return item;
+  };
+  continuityGrid.append(
+    currentItem("Goal", task.goal, "continuity-goal"),
+    currentItem("Now", task.now, "continuity-now"),
+    currentItem("Next", task.next, "continuity-next"),
+  );
+  if (task.blocked) continuityGrid.append(currentItem("Blocked", task.blocked, "continuity-blocked"));
+  if (task.guardrail) continuityGrid.append(currentItem("Guardrail", task.guardrail, "continuity-guardrail"));
+  continuitySection.append(continuityGrid);
+
+  const checkpointDetails = document.createElement("details");
+  checkpointDetails.className = "checkpoint-details";
+  checkpointDetails.append(node("summary", "checkpoint-details-summary", "Checkpoint"));
+  const checkpointForm = node("form", "checkpoint-form");
+  const checkpointField = (label, value, placeholder) => {
+    const wrapper = node("label", "checkpoint-field");
+    wrapper.append(node("span", "checkpoint-label", label));
+    const input = document.createElement("textarea");
+    input.rows = 2;
+    input.value = value ?? "";
+    input.placeholder = placeholder;
+    wrapper.append(input);
+    return { wrapper, input };
+  };
+  const nowField = checkpointField("Now", task.now, "What is true right now?");
+  const nextField = checkpointField("Next", task.next, "What should the next session do?");
+  nowField.input.required = true;
+  nextField.input.required = true;
+  checkpointForm.append(nowField.wrapper, nextField.wrapper);
+
+  let blockedField = null;
+  let clearBlocked = null;
+  if (task.status === "blocked") {
+    blockedField = checkpointField("Blocked (optional)", task.blocked ?? "", "Describe the current blocker");
+    checkpointForm.append(blockedField.wrapper);
+    if (task.blocked) {
+      const clearLabel = node("label", "checkpoint-clear");
+      clearBlocked = document.createElement("input");
+      clearBlocked.type = "checkbox";
+      clearLabel.append(clearBlocked, text(" Clear existing blocker detail"));
+      checkpointForm.append(clearLabel);
+    }
+  }
+
+  const guardrailField = checkpointField("Guardrail (optional)", task.guardrail ?? "", "Constraint worth carrying forward");
+  checkpointForm.append(guardrailField.wrapper);
+  let clearGuardrail = null;
+  if (task.guardrail) {
+    const clearLabel = node("label", "checkpoint-clear");
+    clearGuardrail = document.createElement("input");
+    clearGuardrail.type = "checkbox";
+    clearLabel.append(clearGuardrail, text(" Clear existing guardrail"));
+    checkpointForm.append(clearLabel);
+  }
+
+  const noteField = checkpointField("Checkpoint note (optional)", "", "Only a meaningful decision, verification, blocker change, or handoff");
+  checkpointForm.append(noteField.wrapper);
+  const checkpointButton = node("button", "button primary full", "Save checkpoint");
+  checkpointButton.type = "submit";
+  checkpointForm.append(checkpointButton);
+  checkpointForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const payload = {
+      now: nowField.input.value.trim(),
+      next: nextField.input.value.trim(),
+    };
+    if (blockedField) {
+      const blockedValue = blockedField.input.value.trim();
+      if (clearBlocked?.checked) payload.blocked = null;
+      else if (blockedValue && blockedValue !== (task.blocked ?? "")) payload.blocked = blockedValue;
+    }
+    const guardrailValue = guardrailField.input.value.trim();
+    if (clearGuardrail?.checked) payload.guardrail = null;
+    else if (guardrailValue && guardrailValue !== (task.guardrail ?? "")) payload.guardrail = guardrailValue;
+    const checkpointNote = noteField.input.value.trim();
+    if (checkpointNote) payload.activity = { type: "note_added", summary: checkpointNote };
+    void saveCheckpoint(task.id, payload);
+  });
+  checkpointDetails.append(checkpointForm);
+  continuitySection.append(checkpointDetails);
+  continuitySection.append(renderTaskCodeScopeSection(task, codeScopeBindings));
+
+  const summary = node("section", "detail-section");
+  summary.append(node("p", "detail-description", task.description || "No description yet."));
+  const tagRow = node("div", "tag-row");
+  task.tags.forEach((tag) => tagRow.append(node("span", "tag", `#${tag}`)));
+  summary.append(tagRow);
+  const edit = node("button", "button ghost full", "Edit task");
+  edit.type = "button";
+  edit.addEventListener("click", () => openTaskDialog(task));
+  summary.append(edit);
+
+  const claimSection = node("section", "detail-section");
+  claimSection.append(node("h3", "section-title", "Claim"));
+  if (claim) {
+    claimSection.append(node("div", "claim-card", `Claimed by ${claim.agentId}`));
+    const release = node("button", "button danger full", "Release claim");
+    release.type = "button";
+    release.disabled = claim.agentId !== state.actor.id;
+    release.title = release.disabled ? `Only ${claim.agentId} can release this claim` : "";
+    release.addEventListener("click", () => void mutateClaim(task.id, "release"));
+    claimSection.append(release);
+  } else {
+    claimSection.append(node("div", "claim-card free", "Unclaimed · available"));
+    const claimButton = node("button", "button primary full", "Claim as current actor");
+    claimButton.type = "button";
+    claimButton.addEventListener("click", () => void mutateClaim(task.id, "claim"));
+    claimSection.append(claimButton);
+  }
+
+  const evidenceSection = node("section", "detail-section");
+  evidenceSection.append(node("h3", "section-title", "Evidence"));
+  const artifactList = node("div", "evidence-list");
+  artifacts.forEach((artifact) => {
+    const card = node("div", "evidence-card");
+    const head = node("div", "evidence-head");
+    head.append(
+      node("span", "evidence-type", artifact.type),
+      node("strong", "evidence-title", artifact.title),
+    );
+    const locator = artifactLocatorNode(artifact.locator);
+    if (artifact.description) {
+      card.append(head, locator, node("p", "evidence-description", artifact.description));
+    } else {
+      card.append(head, locator);
+    }
+    card.append(node("span", "evidence-id", `artifact:${artifact.id}`));
+    artifactList.append(card);
+  });
+  if (artifacts.length === 0) artifactList.append(node("div", "muted", "No evidence attached yet."));
+  evidenceSection.append(artifactList);
+
+  const artifactForm = node("form", "evidence-form");
+  const artifactGrid = node("div", "evidence-form-grid");
+  const artifactType = document.createElement("select");
+  artifactType.replaceChildren(...ARTIFACT_TYPES.map((value) => option(value, capitalize(value))));
+  const artifactTitle = document.createElement("input");
+  artifactTitle.placeholder = "Evidence title";
+  artifactTitle.required = true;
+  const artifactLocator = document.createElement("input");
+  artifactLocator.placeholder = "Path, URL, commit, operation ref…";
+  artifactLocator.required = true;
+  const artifactDescription = document.createElement("textarea");
+  artifactDescription.rows = 2;
+  artifactDescription.placeholder = "Optional context";
+  artifactGrid.append(artifactType, artifactTitle, artifactLocator, artifactDescription);
+  const artifactButton = node("button", "button compact", "Attach evidence");
+  artifactButton.type = "submit";
+  artifactForm.append(artifactGrid, artifactButton);
+  artifactForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void addArtifact(task.id, {
+      type: artifactType.value,
+      title: artifactTitle.value,
+      locator: artifactLocator.value,
+      description: artifactDescription.value,
+    });
+  });
+  evidenceSection.append(artifactForm);
+
+  const relationBlock = node("div", "relation-block");
+  relationBlock.append(node("h4", "subsection-title", "Relations"));
+  const relationList = node("div", "relation-list");
+  relations.forEach((relation) => {
+    const item = node("div", "relation-item");
+    item.append(
+      node("span", "relation-kind", relation.kind),
+      node("span", "relation-route", `${relation.fromType}:${shortId(relation.fromId)} → ${relation.toType}:${shortId(relation.toId)}`),
+    );
+    if (relation.label) item.append(node("span", "relation-label", relation.label));
+    relationList.append(item);
+  });
+  if (relations.length === 0) relationList.append(node("div", "muted", "No relations yet."));
+  relationBlock.append(relationList);
+
+  const relationForm = node("form", "relation-form");
+  const targetType = document.createElement("select");
+  targetType.append(option("task", "Task"), option("artifact", "Artifact"));
+  const targetId = document.createElement("input");
+  targetId.placeholder = "Target ID";
+  targetId.required = true;
+  const kind = document.createElement("input");
+  kind.placeholder = "Relation kind";
+  kind.value = "related";
+  kind.required = true;
+  const label = document.createElement("input");
+  label.placeholder = "Optional label";
+  const relationButton = node("button", "button compact", "Add relation");
+  relationButton.type = "submit";
+  relationForm.append(targetType, targetId, kind, label, relationButton);
+  relationForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void addRelation(task.id, {
+      toType: targetType.value,
+      toId: targetId.value,
+      kind: kind.value,
+      label: label.value,
+    });
+  });
+  relationBlock.append(relationForm);
+  evidenceSection.append(relationBlock);
+
+  const activitySection = node("section", "detail-section");
+  activitySection.append(node("h3", "section-title", "Activity"));
+  const activityList = node("div", "activity-list");
+  [...state.activities].reverse().forEach((activity) => {
+    const item = node("div", "activity-item");
+    const marker = node("span", `activity-marker activity-${activity.type}`);
+    const copy = node("div", "activity-copy");
+    copy.append(
+      node("strong", "activity-summary", activity.summary),
+      node("span", "activity-meta", `${shortActor(activity.actorId)} · ${formatTime(activity.createdAt)}`),
+    );
+    item.append(marker, copy);
+    activityList.append(item);
+  });
+  if (state.activities.length === 0) activityList.append(node("div", "muted", "No activity yet."));
+  activitySection.append(activityList);
+
+  const noteForm = node("form", "note-form");
+  const note = document.createElement("textarea");
+  note.rows = 2;
+  note.placeholder = "Add a note to the quest log…";
+  note.required = true;
+  const noteButton = node("button", "button compact", "Add note");
+  noteButton.type = "submit";
+  noteForm.append(note, noteButton);
+  noteForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void addNote(task.id, note.value);
+  });
+  activitySection.append(noteForm);
+
+  const details = document.createElement("details");
+  details.className = "drawer-details";
+  details.append(node("summary", "drawer-details-summary", "Details & tools"));
+  const detailsContent = node("div", "drawer-details-content");
+  detailsContent.append(summary, claimSection, evidenceSection, activitySection);
+  details.append(detailsContent);
+  body.append(continuitySection, renderFlowWorkGroupMembershipSection("task", task.id), renderWorkGroupSection(task), details);
+  el["drawer-body"].replaceChildren(body);
+}
+
+function renderTaskCodeScopeSection(task, bindings) {
+  const section = node("section", "task-code-scope-section");
+  const head = node("div", "task-code-scope-head");
+  head.append(node("h3", "section-title", "Code scopes"));
+  const attach = node("button", "button ghost compact", "+ Attach");
+  attach.type = "button";
+  attach.addEventListener("click", () => void attachTaskCodeScope(task));
+  head.append(attach);
+  section.append(head);
+  const descendantIds = new Set(descendantTaskIds(task.id));
+  const directBindings = bindings.filter((binding) => binding.taskId === task.id);
+  const descendantBindings = isGroupTask(task.id)
+    ? bindings.filter((binding) => descendantIds.has(binding.taskId))
+    : [];
+  const visibleBindings = [...directBindings, ...descendantBindings];
+  if (isGroupTask(task.id)) {
+    const uniqueScopeCount = new Set(visibleBindings.map((binding) => binding.codeNodeId)).size;
+    section.append(node(
+      "div",
+      "task-code-scope-summary",
+      `${uniqueScopeCount} CodeScope${uniqueScopeCount === 1 ? "" : "s"} across this Work Group and ${descendantBindings.length} descendant binding${descendantBindings.length === 1 ? "" : "s"}.`,
+    ));
+  }
+  const list = node("div", "task-code-scope-list");
+  visibleBindings.forEach((binding) => {
+    const inherited = binding.taskId !== task.id;
+    const ownerTask = inherited ? taskById(binding.taskId) : task;
+    const row = node("div", `task-code-scope-row ${binding.state}`);
+    const copy = node("div", "task-code-scope-copy");
+    copy.append(
+      node("strong", "task-code-scope-name", binding.codeNode?.name || binding.codeCanonicalIdentity),
+      node("span", "task-code-scope-meta", `${inherited ? `${ownerTask?.title || "Descendant Task"} · ` : ""}${binding.kind.replaceAll("_", " ")} · ${binding.state}`),
+    );
+    const actions = node("div", "task-code-scope-actions");
+    const openCode = node("button", "button ghost compact", "Open Code");
+    openCode.type = "button";
+    openCode.disabled = binding.state !== "active";
+    openCode.addEventListener("click", () => void jumpToCodeScope(binding.codeNodeId));
+    const relink = node("button", "button ghost compact", "Relink");
+    relink.type = "button";
+    relink.classList.toggle("hidden", binding.state !== "relinkable" || inherited);
+    relink.addEventListener("click", () => void relinkTaskCodeScope(task.id, binding));
+    const action = node("button", "button ghost compact", inherited ? "Open Task" : "Detach");
+    action.type = "button";
+    action.addEventListener("click", () => {
+      if (inherited) void openTask(binding.taskId);
+      else void detachTaskCodeScope(task.id, binding);
+    });
+    actions.append(openCode, relink, action);
+    row.append(copy, actions);
+    list.append(row);
+  });
+  if (!visibleBindings.length) list.append(node("div", "muted", "No CodeScope attached. This Task remains valid without one."));
+  section.append(list);
+  return section;
+}
+
+async function attachTaskCodeScope(task) {
+  if (!state.projectId) return;
+  const codeNodeId = window.prompt("Exact Code node ID to attach");
+  if (!codeNodeId?.trim()) return;
+  const kind = window.prompt("Binding kind: targets, implemented_in, affects, investigates", "targets")?.trim() || "targets";
+  try {
+    await api(`/projects/${encodeURIComponent(state.projectId)}/code-scope-bindings`, {
+      method: "POST",
+      actor: true,
+      body: { taskId: task.id, codeNodeId: codeNodeId.trim(), kind },
+    });
+    if (state.viewMode === "code-map") await loadCodeMap();
+    await openTask(task.id);
+    toast("CodeScope attached");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function detachTaskCodeScope(taskId, binding) {
+  try {
+    await api(`/code-scope-bindings/${encodeURIComponent(binding.id)}?expectedRevision=${binding.revision}`, {
+      method: "DELETE",
+      actor: true,
+    });
+    if (state.viewMode === "code-map") await loadCodeMap();
+    await openTask(taskId);
+    toast("CodeScope detached");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function relinkTaskCodeScope(taskId, binding) {
+  try {
+    await api(`/code-scope-bindings/${encodeURIComponent(binding.id)}/relink`, {
+      method: "POST",
+      actor: true,
+      body: { expectedRevision: binding.revision },
+    });
+    if (state.viewMode === "code-map") await loadCodeMap();
+    await openTask(taskId);
+    toast("CodeScope relinked");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function hierarchyRelationForChild(taskId) {
+  for (const relation of state.projectRelations) {
+    if (relation.fromType !== "task" || relation.toType !== "task") continue;
+    if (relation.kind === "contains" && relation.toId === taskId) {
+      return { relation, parentTaskId: relation.fromId };
+    }
+    if ((relation.kind === "part-of" || relation.kind === "part_of") && relation.fromId === taskId) {
+      return { relation, parentTaskId: relation.toId };
+    }
+  }
+  return null;
+}
+
+function groupParentCandidates(taskId) {
+  const excluded = new Set([taskId, ...descendantTaskIds(taskId)]);
+  return state.tasks
+    .filter((task) => !excluded.has(task.id))
+    .sort((left, right) => {
+      const groupDelta = Number(isGroupTask(right.id)) - Number(isGroupTask(left.id));
+      return groupDelta || left.title.localeCompare(right.title);
+    });
+}
+
+function renderWorkGroupSection(task) {
+  const section = node("section", "detail-section work-group-section");
+  section.append(node("h3", "section-title", "Task hierarchy"));
+  const directChildren = hierarchyChildren(task.id);
+  const parentBinding = hierarchyRelationForChild(task.id);
+
+  if (directChildren.length > 0) {
+    const groupSummary = node("div", "work-group-current");
+    const progress = state.taskHierarchy?.progressByTask?.[task.id];
+    const copy = progress?.total
+      ? `${directChildren.length} direct · ${progress.done}/${progress.total} done`
+      : `${directChildren.length} direct task${directChildren.length === 1 ? "" : "s"}`;
+    groupSummary.append(node("span", "work-group-label", "This task is a group"), node("strong", "work-group-name", copy));
+    const open = node("button", "button ghost compact", "Open group");
+    open.type = "button";
+    open.addEventListener("click", () => void openTask(task.id));
+    groupSummary.append(open);
+    section.append(groupSummary);
+  }
+
+  if (parentBinding) {
+    const parent = taskById(parentBinding.parentTaskId);
+    const parentRow = node("div", "work-group-current");
+    parentRow.append(
+      node("span", "work-group-label", "In group"),
+      node("strong", "work-group-name", parent?.title ?? shortId(parentBinding.parentTaskId)),
+    );
+    const actions = node("div", "work-group-actions");
+    const openParent = node("button", "button ghost compact", "Open");
+    openParent.type = "button";
+    openParent.addEventListener("click", () => void openTask(parentBinding.parentTaskId));
+    const remove = node("button", "button ghost compact", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", () => void removeTaskFromGroup(task.id, parentBinding.relation.id));
+    actions.append(openParent, remove);
+    parentRow.append(actions);
+    section.append(parentRow);
+    return section;
+  }
+
+  const candidates = groupParentCandidates(task.id);
+  if (candidates.length > 0) {
+    const addForm = node("form", "work-group-form");
+    const select = document.createElement("select");
+    select.required = true;
+    select.append(option("", "Choose parent group…"));
+    candidates.forEach((candidate) => {
+      const suffix = isGroupTask(candidate.id) ? " · Group" : "";
+      select.append(option(candidate.id, `${candidate.title}${suffix}`));
+    });
+    const add = node("button", "button compact", "Add to group");
+    add.type = "submit";
+    addForm.append(select, add);
+    addForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (select.value) void addTaskToGroup(task.id, select.value);
+    });
+    section.append(addForm);
+  }
+
+  const createForm = node("form", "work-group-form create-group-form");
+  const title = document.createElement("input");
+  title.placeholder = "New group title";
+  title.required = true;
+  const create = node("button", "button compact", "Create group");
+  create.type = "submit";
+  createForm.append(title, create);
+  createForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void createGroupAroundTask(task.id, title.value);
+  });
+  section.append(createForm);
+  return section;
+}
+
+function artifactLocatorNode(locator) {
+  try {
+    const parsed = new URL(locator);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      const link = node("a", "evidence-locator", locator);
+      link.href = parsed.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      return link;
+    }
+  } catch {
+    // Non-URL locators such as paths, commits, and operation refs stay plain text.
+  }
+  return node("span", "evidence-locator", locator);
+}
+
+function shortId(value) {
+  if (!value) return "?";
+  return value.length > 10 ? `${value.slice(0, 8)}…` : value;
+}
+
+async function mutateClaim(taskId, action) {
+  try {
+    const activeClaim = state.claims.get(taskId);
+    const body = action === "release" && activeClaim?.id
+      ? { claimId: activeClaim.id }
+      : undefined;
+    await api(`/tasks/${encodeURIComponent(taskId)}/${action}`, {
+      method: "POST",
+      actor: true,
+      ...(body ? { body } : {}),
+    });
+    await loadBoard();
+    await openTask(taskId);
+    toast(action === "claim" ? "Task claimed" : "Claim released");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function saveCheckpoint(taskId, payload) {
+  try {
+    const { resume } = await api(`/tasks/${encodeURIComponent(taskId)}/checkpoint`, {
+      method: "POST",
+      actor: true,
+      body: payload,
+    });
+    await loadBoard();
+    await openTask(taskId);
+    const current = state.tasks.find((task) => task.id === taskId);
+    const refreshedMatchesResume = Boolean(current
+      && current.status === resume.status
+      && current.goal === resume.goal
+      && current.now === resume.now
+      && current.next === resume.next
+      && (current.blocked ?? null) === (resume.blocked ?? null)
+      && (current.guardrail ?? null) === (resume.guardrail ?? null));
+    if (!refreshedMatchesResume) {
+      throw new Error("Checkpoint UI did not refresh to the saved Resume Capsule");
+    }
+    toast("Checkpoint saved");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+
+async function addNote(taskId, summary) {
+  const trimmed = summary.trim();
+  if (!trimmed) return;
+  try {
+    await api(`/tasks/${encodeURIComponent(taskId)}/activity`, {
+      method: "POST",
+      actor: true,
+      body: { type: "note_added", summary: trimmed },
+    });
+    await openTask(taskId);
+    toast("Note added");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function addArtifact(taskId, input) {
+  const title = input.title.trim();
+  const locator = input.locator.trim();
+  if (!title || !locator) return;
+  try {
+    await api(`/tasks/${encodeURIComponent(taskId)}/artifacts`, {
+      method: "POST",
+      actor: true,
+      body: {
+        type: input.type,
+        title,
+        locator,
+        description: input.description.trim(),
+      },
+    });
+    await loadBoard();
+    await openTask(taskId);
+    toast("Evidence attached");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function addRelation(taskId, input) {
+  const toId = input.toId.trim();
+  const kind = input.kind.trim();
+  if (!toId || !kind) return;
+  try {
+    await api("/relations", {
+      method: "POST",
+      actor: true,
+      body: {
+        fromType: "task",
+        fromId: taskId,
+        toType: input.toType,
+        toId,
+        kind,
+        label: input.label.trim(),
+      },
+    });
+    await loadBoard();
+    await openTask(taskId);
+    toast("Relation added");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function addTaskToGroup(taskId, parentTaskId) {
+  if (!taskId || !parentTaskId) return;
+  try {
+    await api("/relations", {
+      method: "POST",
+      actor: true,
+      body: {
+        fromType: "task",
+        fromId: parentTaskId,
+        toType: "task",
+        toId: taskId,
+        kind: "contains",
+        label: "Work group membership",
+      },
+    });
+    await loadBoard();
+    await openTask(taskId);
+    toast("Added to group");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function removeTaskFromGroup(taskId, relationId) {
+  if (!relationId) return;
+  try {
+    await api(`/relations/${encodeURIComponent(relationId)}`, { method: "DELETE", actor: true });
+    await loadBoard();
+    await openTask(taskId);
+    toast("Removed from group");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function createGroupAroundTask(taskId, title) {
+  const trimmed = title.trim();
+  if (!trimmed || !state.projectId) return;
+  try {
+    const { task: group } = await api("/tasks", {
+      method: "POST",
+      actor: true,
+      body: {
+        projectId: state.projectId,
+        title: trimmed,
+        goal: trimmed,
+        status: "planned",
+        priority: "normal",
+        tags: ["group"],
+      },
+    });
+    await api("/relations", {
+      method: "POST",
+      actor: true,
+      body: {
+        fromType: "task",
+        fromId: group.id,
+        toType: "task",
+        toId: taskId,
+        kind: "contains",
+        label: "Work group membership",
+      },
+    });
+    await loadBoard();
+    await openTask(group.id);
+    toast("Group created");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function closeDrawer() {
+  ++taskDrawerReadGeneration;
+  const selectedTask = state.tasks.find((task) => task.id === state.selectedTaskId);
+  if (selectedTask?.status === "done") markDoneTaskSeen(selectedTask.id);
+  state.selectedTaskId = null;
+  state.taskDrawerOwner = null;
+  el["task-drawer"].classList.remove("open");
+  el["task-drawer"].setAttribute("aria-hidden", "true");
+  el["drawer-scrim"].classList.add("hidden");
+  if (selectedTask?.status === "done" && state.viewMode === "quest") renderBoard();
+}
+
+function openTaskDialog(task = null) {
+  pauseAgentFollow("task-edit");
+  if (!state.projectId) {
+    toast("Create a project first", true);
+    return;
+  }
+  el["task-dialog-title"].textContent = task ? "Edit task" : "New task";
+  el["task-id"].value = task?.id ?? "";
+  el["task-title"].value = task?.title ?? "";
+  el["task-description"].value = task?.description ?? "";
+  el["task-goal"].value = task?.goal ?? "";
+  el["task-status"].value = task?.status ?? "inbox";
+  el["task-priority"].value = task?.priority ?? "normal";
+  el["task-tags"].value = task?.tags?.join(", ") ?? "";
+  el["task-more"].open = Boolean(task);
+  el["task-dialog"].showModal();
+  queueMicrotask(() => el["task-title"].focus());
+}
+
+async function saveTask(event) {
+  event.preventDefault();
+  const taskId = el["task-id"].value;
+  const body = {
+    title: el["task-title"].value,
+    description: el["task-description"].value,
+    goal: el["task-goal"].value.trim() || undefined,
+    status: el["task-status"].value,
+    priority: el["task-priority"].value,
+    tags: el["task-tags"].value.split(",").map((tag) => tag.trim()).filter(Boolean),
+  };
+  try {
+    if (taskId) {
+      await api(`/tasks/${encodeURIComponent(taskId)}`, {
+        method: "PATCH",
+        actor: true,
+        body,
+      });
+    } else {
+      await api("/tasks", { method: "POST", actor: true, body: { ...body, projectId: state.projectId } });
+    }
+    el["task-dialog"].close();
+    await loadBoard();
+    if (taskId && state.selectedTaskId === taskId) await openTask(taskId);
+    toast(taskId ? "Task updated" : "Task created");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function openCodeMapScope() {
+  const project = state.projects.find((entry) => entry.id === state.projectId);
+  if (!project) return;
+  pauseAgentFollow("code-scope");
+  el["code-map-excluded-paths"].value = (project.codeMapExcludedPaths ?? []).join("\n");
+  el["code-map-scope-dialog"].showModal();
+}
+
+async function saveCodeMapScope(event) {
+  event.preventDefault();
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const codeMapExcludedPaths = el["code-map-excluded-paths"].value
+    .split(/\r?\n/).map(path => path.trim()).filter(Boolean);
+  try {
+    const { project } = await api(`/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH", actor: true, body: { codeMapExcludedPaths },
+    });
+    if (state.projectId === projectId) {
+      const index = state.projects.findIndex(entry => entry.id === projectId);
+      if (index !== -1) state.projects[index] = project;
+      el["code-map-scope-dialog"].close();
+      toast("Index scope saved. Run Index code to apply.");
+    }
+  } catch (error) { fail(error); }
+}
+
+function openProjectDialog() {
+  pauseAgentFollow("project-edit");
+  el["project-form"].reset();
+  el["project-dialog"].showModal();
+  queueMicrotask(() => el["project-name"].focus());
+}
+
+async function saveProject(event) {
+  event.preventDefault();
+  try {
+    const { project } = await api("/projects", {
+      method: "POST",
+      actor: true,
+      body: {
+        name: el["project-name"].value,
+        description: el["project-description"].value,
+      },
+    });
+    state.projectId = project.id;
+    localStorage.setItem("questboard.projectId", project.id);
+    el["project-dialog"].close();
+    await loadProjects();
+    await loadBoard();
+    toast("Project created");
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function saveActor() {
+  const id = el["actor-id"].value.trim();
+  const provider = el["actor-provider"].value.trim();
+  if (!id || !provider) {
+    toast("Actor ID and provider are required", true);
+    return;
+  }
+  state.actor = { id, provider };
+  localStorage.setItem("questboard.actor", JSON.stringify(state.actor));
+  renderActor();
+  toast("Actor identity saved");
+}
+
+function loadActor() {
+  try {
+    const stored = JSON.parse(localStorage.getItem("questboard.actor") ?? "null");
+    if (stored?.id && stored?.provider) return stored;
+  } catch {
+    // Ignore malformed local preference and restore a neutral human default.
+  }
+  return { id: "human:local", provider: "human" };
+}
+
+function renderActor() {
+  el["actor-id"].value = state.actor.id;
+  el["actor-provider"].value = state.actor.provider;
+}
+
+async function api(path, options = {}) {
+  const headers = new Headers({ accept: "application/json" });
+  const method = options.method ?? "GET";
+  if (options.actor) {
+    headers.set("x-questboard-actor-id", state.actor.id);
+    headers.set("x-questboard-actor-provider", state.actor.provider);
+  }
+  if (method !== "GET" && method !== "HEAD") {
+    headers.set("x-questboard-request-id", createWebRequestId());
+  }
+  if (options.body !== undefined) headers.set("content-type", "application/json");
+  const response = await fetch(path, {
+    method,
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(payload?.error?.message ?? `${response.status} ${response.statusText}`);
+    error.payload = payload;
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+
+function createWebRequestId() {
+  const browserCrypto = globalThis.crypto;
+  if (typeof browserCrypto?.randomUUID === "function") {
+    return `web:${browserCrypto.randomUUID()}`;
+  }
+
+  if (typeof browserCrypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    browserCrypto.getRandomValues(bytes);
+    const randomHex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `web:${randomHex}`;
+  }
+
+  const timestamp = Date.now().toString(36);
+  const randomPart = Math.random().toString(36).slice(2);
+  return `web:${timestamp}:${randomPart}`;
+}
+
+function showBoardLoading(show) {
+  el["board-loading"].classList.toggle("hidden", !show);
+  if (show) {
+    el["board-error"].classList.add("hidden");
+    el["project-empty"].classList.add("hidden");
+    el["board-empty"].classList.add("hidden");
+    el["quest-board"].classList.add("hidden");
+    el["investigation-board"].classList.add("hidden");
+    el["code-map-board"].classList.add("hidden");
+  }
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  el["refresh-button"].disabled = busy;
+  el["refresh-button"].classList.toggle("spinning", busy);
+}
+
+function setConnection(label) {
+  el["connection-label"].textContent = label;
+}
+
+function fail(error) {
+  console.error(error);
+  setConnection("Local board · attention needed");
+  toast(error instanceof Error ? error.message : String(error), true);
+}
+
+let toastTimer;
+function toast(message, isError = false) {
+  clearTimeout(toastTimer);
+  el.toast.textContent = message;
+  el.toast.classList.toggle("error", isError);
+  el.toast.classList.remove("hidden");
+  toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 3200);
+}
+
+function option(value, label) {
+  const element = document.createElement("option");
+  element.value = value;
+  element.textContent = label;
+  return element;
+}
+
+function node(tag, className, content) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (content !== undefined) element.textContent = content;
+  return element;
+}
+
+function text(value) {
+  return document.createTextNode(value);
+}
+
+function labelForStatus(status) {
+  return STATUSES.find(([value]) => value === status)?.[1] ?? status;
+}
+
+function capitalize(value) {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function shortActor(actorId) {
+  const parts = actorId.split(":");
+  return parts.at(-1) || actorId;
+}
+
+function formatTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  }).format(date);
+}

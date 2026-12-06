@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>QuestBoard</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand-block">
+          <div class="brand-mark">Q</div>
+          <div class="brand-copy">
+            <strong>QuestBoard</strong>
+            <span>Shared work queue</span>
+          </div>
+        </div>
+
+        <section class="sidebar-section project-section">
+          <div class="section-label">Project</div>
+          <select id="project-select" aria-label="Project"></select>
+          <button id="new-project-button" class="button secondary full-width" type="button">New project</button>
+        </section>
+
+        <section class="sidebar-section workspace-nav-section">
+          <div class="section-label">Workspace</div>
+          <nav id="workspace-nav" class="workspace-nav" aria-label="Workspace views">
+            <button class="workspace-nav-button active" type="button" data-board-view="quest" aria-current="page">
+              <span class="workspace-nav-icon" aria-hidden="true">☷</span>
+              <span class="workspace-nav-copy"><strong>Quest</strong><small class="workspace-nav-description">Work queue</small></span>
+            </button>
+            <button class="workspace-nav-button" type="button" data-board-view="investigation">
+              <span class="workspace-nav-icon" aria-hidden="true">⌘</span>
+              <span class="workspace-nav-copy"><strong>Flow</strong><small class="workspace-nav-description">Work map</small></span>
+            </button>
+            <button class="workspace-nav-button" type="button" data-board-view="code-map">
+              <span class="workspace-nav-icon" aria-hidden="true">⌬</span>
+              <span class="workspace-nav-copy"><strong>Code</strong><small class="workspace-nav-description">Code context</small></span>
+            </button>
+          </nav>
+        </section>
+
+        <section class="sidebar-section sidebar-status" aria-label="Connection status">
+          <div class="section-label">Connection</div>
+          <div class="connection-row">
+            <span class="pulse-dot"></span>
+            <strong id="connection-label">Local board</strong>
+          </div>
+          <span class="sidebar-note">Changes are recorded under the active actor.</span>
+        </section>
+
+        <details class="identity-settings sidebar-section">
+          <summary>
+            <span>Actor</span>
+            <span class="actor-summary">identity</span>
+          </summary>
+          <div class="identity-fields">
+            <label>Actor ID <input id="actor-id" autocomplete="off" /></label>
+            <label>Provider <input id="actor-provider" autocomplete="off" /></label>
+            <button id="save-actor-button" class="button secondary" type="button">Save actor</button>
+          </div>
+        </details>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="workspace-heading">
+            <h1 id="workspace-title">Quest</h1>
+            <span id="workspace-context">Work queue</span>
+          </div>
+          <div class="toolbar">
+            <div id="agent-focus-control" class="agent-focus-control hidden" aria-label="Agent focus controls">
+              <span id="agent-focus-status" class="agent-focus-status">Watching</span>
+              <button id="agent-focus-follow" class="button secondary compact" type="button">Follow</button>
+              <button id="agent-focus-free" class="button ghost compact" type="button">Pause</button>
+              <button id="agent-focus-return" class="button ghost compact" type="button">Return to agent</button>
+            </div>
+            <label id="hide-completed-control" class="quest-done-filter" title="Hide reviewed completed tasks on this device">
+              <input id="hide-completed-toggle" type="checkbox" checked />
+              <span>Hide completed</span>
+              <small id="unseen-done-count" class="quest-done-new hidden"></small>
+            </label>
+            <button id="new-task-button" class="button primary" type="button">New task</button>
+            <button id="investigation-add-node" class="button primary hidden" type="button" title="Create a standalone Flow node">+ Node</button>
+            <button id="investigation-add-group" class="button secondary hidden" type="button" title="Create a visual Flow work group">+ Group</button>
+            <button id="code-map-sync" class="button secondary compact hidden" type="button">Sync to Flow</button>
+            <button id="source-structure-open" class="button secondary compact hidden" type="button">Source → Flow</button>
+            <button id="code-map-scope" class="button secondary compact hidden" type="button">Index scope</button>
+            <button id="code-map-refresh" class="button primary compact hidden" type="button">Index code</button>
+            <button id="refresh-button" class="icon-button" type="button" aria-label="Refresh board" title="Refresh">↻</button>
+          </div>
+        </header>
+
+        <main>
+          <section id="board-shell" class="board-shell" aria-live="polite">
+            <div id="board-loading" class="state-card state-card-loading">
+              <div class="state-spinner" aria-hidden="true"></div>
+              <strong>Loading board</strong>
+              <span>Refreshing the current project state…</span>
+            </div>
+            <div id="board-error" class="state-card state-card-error hidden" role="alert">
+              <div class="state-icon state-icon-error">!</div>
+              <strong>Board unavailable</strong>
+              <span id="board-error-message">QuestBoard could not load this project.</span>
+              <button id="board-error-retry" class="button primary" type="button">Retry</button>
+            </div>
+            <div id="board-empty" class="state-card hidden">
+              <div class="state-icon">＋</div>
+              <strong>No tasks yet</strong>
+              <span>Create a task to start this project.</span>
+              <button id="empty-new-task-button" class="button primary" type="button">Create first task</button>
+            </div>
+            <div id="project-empty" class="state-card hidden">
+              <div class="state-icon">◇</div>
+              <strong>No project yet</strong>
+              <span>Create a project to open your first board.</span>
+              <button id="empty-new-project-button" class="button primary" type="button">Create project</button>
+            </div>
+            <div id="quest-board" class="quest-board hidden" aria-label="Quest board">
+              <div id="kanban-board" class="kanban-board"></div>
+            </div>
+            <div id="investigation-board" class="investigation-board hidden" aria-label="Flow board">
+              <div id="investigation-controls" class="investigation-controls hidden" role="group" aria-label="Flow board controls">
+                <div class="flow-zoom-controls" role="group" aria-label="Map zoom">
+                <button id="investigation-zoom-out" class="investigation-control-button" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+                <button id="investigation-zoom-reset" class="investigation-zoom-label" type="button" aria-label="Reset zoom" title="Reset zoom">100%</button>
+                <button id="investigation-zoom-in" class="investigation-control-button" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+                </div>
+                <button id="investigation-fit" class="investigation-fit-button" type="button" title="Fit nodes to view">Fit</button>
+                <details id="flow-display-settings" class="flow-display-settings">
+                  <summary class="investigation-fit-button">View</summary>
+                  <div id="flow-display-options" class="flow-display-options">
+                <label for="flow-zoom-detail">Detail</label>
+                <select id="flow-zoom-detail" class="investigation-fit-button" aria-label="Flow detail mode">
+                  <option value="map">Map auto detail</option>
+                  <option value="50,100">Fixed 50/100% (legacy)</option>
+                  <option value="40,100">Fixed 40/100% (legacy)</option>
+                  <option value="65,125">Fixed 65/125% (legacy)</option>
+                  <option value="full">Full detail</option>
+                </select>
+                <label for="flow-fold-depth">Groups</label>
+                <select id="flow-fold-depth" class="investigation-fit-button" aria-label="Temporary group folding depth" title="Temporary folding; saved group state and semantic zoom remain independent">
+                  <option value="saved">Saved folding</option>
+                </select>
+                <button id="flow-fit-roots" class="investigation-fit-button" type="button" title="Fit top-level groups only">Fit roots</button>
+                <button id="investigation-code-lens" class="investigation-fit-button" type="button" aria-pressed="false" title="Show CodeScopes related to Flow work">Show code</button>
+                  </div>
+                </details>
+                <button id="investigation-edit-mode" class="investigation-fit-button" type="button" aria-pressed="false" title="Enable card moving and group resizing">Edit layout</button>
+                <div id="flow-edit-history" class="flow-edit-history hidden" role="group" aria-label="Layout editing history">
+                  <button id="investigation-undo" class="investigation-control-button" type="button" aria-label="Undo node move" title="Undo node move (⌘/Ctrl+Z)">↶</button>
+                  <button id="investigation-redo" class="investigation-control-button" type="button" aria-label="Redo node move" title="Redo node move (⌘/Ctrl+Shift+Z)">↷</button>
+                </div>
+              </div>
+              <div class="flow-canvas-viewport">
+              <div id="investigation-canvas" class="investigation-canvas">
+                <div id="investigation-groups" class="investigation-groups"></div>
+                <svg id="investigation-edges" class="investigation-edges" aria-label="Flow connections"></svg>
+                <div id="investigation-nodes" class="investigation-nodes"></div>
+              </div>
+              <div id="flow-map-labels" class="flow-map-labels" aria-hidden="true"></div>
+              </div>
+              <nav id="flow-drill-navigation" class="flow-drill-navigation hidden" aria-label="Flow group path"></nav>
+              <nav id="flow-boundary-connections" class="flow-boundary-connections hidden" aria-label="External Flow connections"></nav>
+              <svg id="flow-minimap" class="flow-minimap hidden" viewBox="0 0 180 112" tabindex="0" role="group" aria-label="Flow minimap: click or drag to move, or use arrow keys"></svg>
+              <aside id="investigation-inspector" class="investigation-inspector hidden" aria-label="Flow node inspector">
+                <div class="investigation-inspector-head">
+                  <div>
+                    <span class="investigation-inspector-kicker">Selected node</span>
+                    <strong id="investigation-inspector-title"></strong>
+                  </div>
+                  <div class="investigation-inspector-controls">
+                    <button id="investigation-inspector-toggle" class="button compact secondary" type="button" aria-controls="investigation-inspector-body" aria-expanded="true">Collapse</button>
+                    <button id="investigation-inspector-close" class="button compact secondary" type="button" aria-label="Close inspector">Close</button>
+                  </div>
+                </div>
+                <div id="investigation-inspector-body" class="investigation-inspector-body"></div>
+              </aside>
+            </div>
+            <div id="code-map-board" class="code-map-board hidden" aria-label="Code">
+              <div class="code-map-toolbar">
+                <div class="code-map-heading">
+                  <button id="code-map-back" class="code-map-back" type="button" aria-label="Go back in Code navigation" title="Back" disabled>←</button>
+                  <strong>Source explorer</strong>
+                  <span id="code-map-status" class="code-map-status"></span>
+                </div>
+                <div class="code-map-search-controls" role="search" aria-label="Search Code Map">
+                  <input id="code-map-search" type="search" placeholder="Symbol or path" autocomplete="off" aria-label="Search symbol or path" />
+                  <select id="code-map-kind-filter" aria-label="Filter by code kind"><option value="">All kinds</option></select>
+                  <select id="code-map-language-filter" aria-label="Filter by language"><option value="">All languages</option></select>
+                </div>
+              </div>
+              <div id="code-map-content" class="code-map-content"></div>
+              <aside id="code-map-inspector" class="code-map-inspector hidden" aria-label="Code detail inspector">
+                <div class="code-map-inspector-head">
+                  <div>
+                    <span id="code-map-inspector-kicker" class="code-map-inspector-kicker">Code detail</span>
+                    <strong id="code-map-inspector-title"></strong>
+                  </div>
+                  <button id="code-map-inspector-close" class="graph-icon-button" type="button" aria-label="Close Code inspector">×</button>
+                </div>
+                <div id="code-map-inspector-body" class="code-map-inspector-body"></div>
+              </aside>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <aside id="task-drawer" class="task-drawer" aria-hidden="true">
+      <div class="drawer-header">
+        <div class="drawer-heading-copy">
+          <div id="drawer-status" class="status-kicker"></div>
+          <h2 id="drawer-title">Task details</h2>
+        </div>
+        <button id="close-drawer-button" class="icon-button" type="button" aria-label="Close task detail">×</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+    <div id="drawer-scrim" class="drawer-scrim hidden"></div>
+
+    <dialog id="task-dialog" class="quest-dialog">
+      <form id="task-form" method="dialog">
+        <div class="dialog-header">
+          <div>
+            <div class="dialog-label">Task</div>
+            <h2 id="task-dialog-title">New task</h2>
+          </div>
+          <button class="icon-button" type="button" data-close-dialog="task-dialog" aria-label="Close">×</button>
+        </div>
+        <input id="task-id" type="hidden" />
+        <label class="field wide">Title <input id="task-title" required maxlength="180" /></label>
+        <label class="field wide">Goal <textarea id="task-goal" rows="3" placeholder="What are we trying to achieve?"></textarea></label>
+        <details id="task-more" class="task-more">
+          <summary>More options</summary>
+          <div class="task-more-content">
+            <label class="field wide">Description <textarea id="task-description" rows="4"></textarea></label>
+            <div class="field-grid">
+              <label class="field">Status <select id="task-status"></select></label>
+              <label class="field">Priority <select id="task-priority"></select></label>
+            </div>
+            <label class="field wide">Tags <input id="task-tags" placeholder="api, ui, foundation" /></label>
+          </div>
+        </details>
+        <div class="dialog-actions">
+          <button class="button secondary" type="button" data-close-dialog="task-dialog">Cancel</button>
+          <button class="button primary" type="submit">Save task</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="code-map-sync-dialog" class="quest-dialog code-map-sync-dialog">
+      <div class="code-map-sync-shell">
+        <div class="dialog-header code-map-sync-header">
+          <div>
+            <div class="dialog-label">Code</div>
+            <h2>Sync Code to Flow</h2>
+          </div>
+          <button id="code-map-sync-close" class="icon-button" type="button" aria-label="Close Code sync preview">×</button>
+        </div>
+        <div id="code-map-sync-body" class="code-map-sync-body"></div>
+        <label id="code-map-sync-recreate-row" class="code-map-sync-confirm hidden">
+          <input id="code-map-sync-recreate-detached" type="checkbox" />
+          <span>Recreate detached targets that were previously deleted</span>
+        </label>
+        <div class="dialog-actions code-map-sync-actions">
+          <button id="code-map-sync-open-investigation" class="button secondary hidden" type="button">Open Flow</button>
+          <button id="code-map-sync-apply" class="button primary" type="button">Apply sync</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="source-structure-dialog" class="quest-dialog code-map-sync-dialog">
+      <div class="code-map-sync-shell">
+        <div class="dialog-header code-map-sync-header">
+          <div>
+            <div class="dialog-label">Source Structure</div>
+            <h2>Select source for Flow</h2>
+          </div>
+          <button id="source-structure-close" class="icon-button" type="button" aria-label="Close Source Structure preview">×</button>
+        </div>
+        <div class="source-structure-filter">
+          <label for="source-structure-path">Project-relative directory filter</label>
+          <div class="source-structure-filter-actions">
+            <input id="source-structure-path" type="text" maxlength="256" placeholder="src/ (optional)" autocomplete="off" />
+            <button id="source-structure-search" class="button secondary compact" type="button">Find</button>
+          </div>
+        </div>
+        <p id="source-structure-status" class="source-structure-status" role="status" aria-live="polite"></p>
+        <div id="source-structure-candidates" class="source-structure-candidates"></div>
+        <div class="source-structure-pager">
+          <button id="source-structure-prev" class="button ghost compact" type="button">Previous</button>
+          <span id="source-structure-page" class="source-structure-status"></span>
+          <button id="source-structure-next" class="button ghost compact" type="button">Next</button>
+        </div>
+        <div class="dialog-actions">
+          <button id="source-structure-preview" class="button secondary" type="button" disabled>Preview selected</button>
+        </div>
+        <div id="source-structure-result" class="source-structure-result" aria-live="polite"></div>
+        <div class="source-structure-lock" role="status">
+          <strong>Read-only preview</strong>
+          <span>Applying changes requires server-verified project permission. This runtime has no authorized Apply session. Existing Flow content is untouched.</span>
+        </div>
+        <div class="dialog-actions">
+          <button id="source-structure-apply" class="button primary" type="button" disabled aria-disabled="true" title="Server authorization is not configured">Apply locked</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="project-dialog" class="quest-dialog small">
+      <form id="project-form" method="dialog">
+        <div class="dialog-header">
+          <div>
+            <div class="dialog-label">Project</div>
+            <h2>New project</h2>
+          </div>
+          <button class="icon-button" type="button" data-close-dialog="project-dialog" aria-label="Close">×</button>
+        </div>
+        <label class="field wide">Name <input id="project-name" required maxlength="120" /></label>
+        <label class="field wide">Description <textarea id="project-description" rows="4"></textarea></label>
+        <div class="dialog-actions">
+          <button class="button secondary" type="button" data-close-dialog="project-dialog">Cancel</button>
+          <button class="button primary" type="submit">Create project</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="code-map-scope-dialog" class="quest-dialog small">
+      <form id="code-map-scope-form" method="dialog">
+        <div class="dialog-header">
+          <div><div class="dialog-label">Code Map</div><h2>Index scope</h2></div>
+          <button class="icon-button" type="button" data-close-dialog="code-map-scope-dialog" aria-label="Close">×</button>
+        </div>
+        <label class="field wide">Exclude paths (one per line)
+          <textarea id="code-map-excluded-paths" rows="7" placeholder="Labs/**&#10;docs/evidence/**&#10;Tools/VideoPerfAudit/**"></textarea>
+        </label>
+        <p>Project-relative file or directory prefixes, or globs such as **/*.sql. Literal directories exclude descendants. Changes apply after the next Index code; no files or Git settings are changed.</p>
+        <div class="dialog-actions">
+          <button class="button secondary" type="button" data-close-dialog="code-map-scope-dialog">Cancel</button>
+          <button class="button primary" type="submit">Save scope</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
