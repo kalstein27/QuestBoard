@@ -134,6 +134,9 @@ test("isolated Code Map refresh publishes a pinned file-only snapshot without gr
     const done = await terminal(service, projectId);
     assert.equal(done?.state, "succeeded", JSON.stringify(done?.error));
     assert.ok(done?.indexedAt);
+    assert.ok(done?.diagnostics?.stages.some(stage => stage.stage === "file_inventory"));
+    assert.ok(done?.diagnostics?.stages.some(stage => stage.stage === "snapshot_save"));
+    assert.deepEqual(done?.diagnostics?.indexers, [], "no external indexer executed");
     assert.ok(childMaxRssMiB && childMaxRssMiB > 0, "child process RSS metric is present");
     assert.ok(tracePath, "Opt-in trace path is reported");
     const diagnostics = join(storage, "diagnostics");
@@ -156,6 +159,8 @@ test("isolated Code Map refresh publishes a pinned file-only snapshot without gr
     assert.ok(service.snapshotIdentity(projectId)?.snapshotId);
     assert.equal(service.refreshJob(projectId)?.nodeCount, snapshot.graph.nodes.length);
     const restored = createConfiguredCodeMapRuntime(env, projectReader).service!;
+    assert.deepEqual(restored.refreshJob(projectId)?.diagnostics, done?.diagnostics,
+      "stage diagnostics remain available after a daemon restart");
     assert.equal(restored.snapshotIdentity(projectId)?.snapshotId,
       service.snapshotIdentity(projectId)?.snapshotId, "persisted snapshot is reusable after process exit");
     assert.equal(restored.getCached(projectId)?.graph.nodes.length, snapshot.graph.nodes.length);
@@ -253,6 +258,13 @@ test("isolated Code Map executes a real TypeScript SCIP indexer in the child", {
     const done = await terminal(service, projectId);
     assert.equal(done?.state, "succeeded", JSON.stringify(done?.error));
     assert.ok((done?.nodeCount ?? 0) > 2);
+    assert.ok(done?.diagnostics?.stages.some(stage => stage.stage === "external_indexer"));
+    assert.ok(done?.diagnostics?.stages.some(stage => stage.stage === "scip_normalization"));
+    const indexerRun = done?.diagnostics?.indexers.find(run => run.providerId === "scip-typescript");
+    assert.equal(indexerRun?.exitCode, 0);
+    assert.ok((indexerRun?.elapsedMs ?? 0) > 0);
+    assert.ok((indexerRun?.artifactBytes ?? 0) > 0);
+    assert.match(indexerRun?.artifactSha256 ?? "", /^[0-9a-f]{64}$/);
     const restored = service.getCached(projectId);
     assert.ok(restored);
     assert.ok(restored.graph.nodes.some((node) => node.name === "handler"));

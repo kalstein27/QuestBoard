@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
-import { normalizePhpScipDocumentPaths } from "../src/adapters/code-intelligence/scip-provider.js";
+import { createCodeMapIndexObserver } from "../src/application/code-map-index-observability.js";
+import { indexDirectory, normalizePhpScipDocumentPaths } from "../src/adapters/code-intelligence/scip-provider.js";
 import { CompositeCodeIntelligenceProvider, materializeCodeFileHierarchy, queryCodeGraph } from "../src/index.js";
 import type {
   ScipIndexReader,
@@ -102,6 +103,138 @@ test("SCIP PHP uses the project-local Composer executable, externalizes index.sc
     assert.equal(graph.coverage?.languages[0]?.language, "php");
     assert.deepEqual(graph.coverage?.languages[0]?.providerIds, ["scip-php"]);
     assert.equal(graph.relations.filter((relation) => relation.kind === "calls").length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+});
+
+test("SCIP PHP accepts a short delayed Docker-style artifact appearance after indexer success", async () => {
+  const root = mkdtempSync(join(tmpdir(), "questboard-scip-php-delayed-"));
+  const storageRoot = mkdtempSync(join(tmpdir(), "questboard-scip-php-delayed-store-"));
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  try {
+    preparePhpProject(root);
+    const runner: ScipProcessRunner = {
+      async run(_executable, _args, options) {
+        scheduled = setTimeout(() => writeFileSync(join(options.cwd, "index.scip"), "delayed-scip"), 55);
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    };
+    const reader = new FakeIndexReader(phpIndex());
+    const provider = new ScipPhpProvider(runner, { storageRoot, indexReader: reader });
+    const observer = createCodeMapIndexObserver();
+    const graph = await observer.run(() => provider.indexProject({ projectId: "php-delayed", rootPath: root }));
+    assert.equal(graph.projectId, "php-delayed");
+    assert.equal(reader.paths.length, 1);
+    assert.equal(readFileSync(reader.paths[0]!, "utf8"), "delayed-scip");
+    assert.equal(existsSync(join(root, "index.scip")), false);
+    assert.equal(observer.snapshot().indexers[0]?.artifactVisibility, "delayed");
+    assert.ok((observer.snapshot().indexers[0]?.artifactWaitMs ?? 0) >= 55);
+  } finally {
+    if (scheduled) clearTimeout(scheduled);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+});
+
+test("SCIP PHP waits for a nonempty artifact, not an early empty file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "questboard-scip-php-partial-"));
+  const storageRoot = mkdtempSync(join(tmpdir(), "questboard-scip-php-partial-store-"));
+  let scheduled: ReturnType<typeof setTimeout> | undefined;
+  try {
+    preparePhpProject(root);
+    const runner: ScipProcessRunner = {
+      async run(_executable, _args, options) {
+        writeFileSync(join(options.cwd, "index.scip"), "");
+        scheduled = setTimeout(() => writeFileSync(join(options.cwd, "index.scip"), "complete-scip"), 65);
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    };
+    const reader = new FakeIndexReader(phpIndex());
+    const provider = new ScipPhpProvider(runner, { storageRoot, indexReader: reader });
+    const graph = await provider.indexProject({ projectId: "php-partial", rootPath: root });
+    assert.equal(graph.projectId, "php-partial");
+    assert.equal(readFileSync(reader.paths[0]!, "utf8"), "complete-scip");
+    assert.equal(existsSync(join(root, "index.scip")), false);
+  } finally {
+    if (scheduled) clearTimeout(scheduled);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+});
+
+test("SCIP PHP missing artifact has bounded diagnostic and preserves prior external index", async () => {
+  const root = mkdtempSync(join(tmpdir(), "questboard-scip-php-missing-"));
+  const storageRoot = mkdtempSync(join(tmpdir(), "questboard-scip-php-missing-store-"));
+  try {
+    preparePhpProject(root);
+    let produce = true;
+    const runner: ScipProcessRunner = {
+      async run(_executable, _args, options) {
+        if (produce) writeFileSync(join(options.cwd, "index.scip"), "last-good-scip");
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    };
+    const reader = new FakeIndexReader(phpIndex());
+    const provider = new ScipPhpProvider(runner, { storageRoot, indexReader: reader });
+    const request = { projectId: "php-missing", rootPath: root };
+    await provider.indexProject(request);
+    const retainedPath = join(indexDirectory(storageRoot, request), "index.scip");
+    assert.equal(readFileSync(retainedPath, "utf8"), "last-good-scip");
+    produce = false;
+    const observer = createCodeMapIndexObserver();
+    await assert.rejects(observer.run(() => provider.indexProject(request)), error => {
+      const typed = error as { code?: string; cause?: Error };
+      assert.equal(typed.code, "code_map_semantic_index_failed");
+      assert.match(typed.cause?.message ?? "", /artifact=missing, waitedMs=/);
+      return true;
+    });
+    const indexer = observer.snapshot().indexers[0];
+    assert.equal(indexer?.artifactVisibility, "missing");
+    assert.ok((indexer?.artifactWaitMs ?? 0) >= 350);
+    assert.ok((indexer?.artifactWaitMs ?? 1000) < 1000);
+    assert.equal(readFileSync(retainedPath, "utf8"), "last-good-scip");
+    assert.equal(existsSync(join(root, "index.scip")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+});
+
+test("SCIP PHP receipt proves wrapper execution, stderr handling and unchanged native artifact", async () => {
+  const root = mkdtempSync(join(tmpdir(), "questboard-scip-php-observe-"));
+  const storageRoot = mkdtempSync(join(tmpdir(), "questboard-scip-php-observe-store-"));
+  try {
+    const executable = preparePhpProject(root);
+    const runner: ScipProcessRunner = {
+      async run(_path, _args, options) {
+        writeFileSync(join(options.cwd, "index.scip"), "same-bytes");
+        return { stdout: "indexed 1 file", stderr: "pass" + "word=dummy-token", exitCode: 0 };
+      },
+    };
+    const provider = new ScipPhpProvider(runner, {
+      storageRoot, indexerExecutable: executable, indexReader: new FakeIndexReader(phpIndex()),
+    });
+    const request = { projectId: "php-observe", rootPath: root };
+    const first = createCodeMapIndexObserver();
+    await first.run(() => provider.indexProject(request));
+    const firstRun = first.snapshot().indexers[0];
+    assert.equal(firstRun?.source, "environment");
+    assert.equal(firstRun?.configuredExecutable, executable);
+    assert.equal(firstRun?.invokedExecutable, executable);
+    assert.equal(firstRun?.invocationMode, "external_indexer");
+    assert.equal(firstRun?.exitCode, 0);
+    assert.ok((firstRun?.artifactBytes ?? 0) > 0);
+    assert.match(firstRun?.artifactSha256 ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(firstRun?.artifactUnchanged, undefined);
+    assert.doesNotMatch(firstRun?.stderrTail ?? "", /dummy-token/);
+    assert.ok(first.snapshot().stages.some(stage => stage.stage === "external_indexer"));
+
+    const second = createCodeMapIndexObserver();
+    await second.run(() => provider.indexProject(request));
+    assert.equal(second.snapshot().indexers[0]?.artifactUnchanged, true);
+    assert.equal(second.snapshot().indexers[0]?.artifactSha256, firstRun?.artifactSha256);
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(storageRoot, { recursive: true, force: true });

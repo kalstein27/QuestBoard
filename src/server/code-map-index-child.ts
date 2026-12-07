@@ -8,6 +8,7 @@ import type { QuestBoardRepository } from "../application/quest-board-repository
 import { createConfiguredCodeMapRuntime } from "./code-map-config.js";
 import { isolatedWorkerDiagnostic } from "./code-map-isolated-env.js";
 import { findCodeMapResourceError } from "../application/code-map-resource-error.js";
+import { createCodeMapIndexObserver, type CodeMapIndexDiagnostics } from "../application/code-map-index-observability.js";
 
 /**
  * Dedicated, single-use Code Map index process.
@@ -18,7 +19,7 @@ import { findCodeMapResourceError } from "../application/code-map-resource-error
 type Start = { type: "start"; request: CodeIndexRequest; publicationToken: string };
 type Finish =
   | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
-  | { type: "failed"; code: "index_failed"; message: string; resource?: unknown };
+  | { type: "failed"; code: "index_failed"; message: string; resource?: unknown; diagnostics?: CodeMapIndexDiagnostics };
 
 let started = false;
 function finish(message: Finish): void {
@@ -35,7 +36,8 @@ function finish(message: Finish): void {
 process.once("message", (data: unknown) => {
   if (started) return;
   started = true;
-  void (async () => {
+  const observer = createCodeMapIndexObserver();
+  void observer.run(async () => {
     if (!data || typeof data !== "object" || (data as Start).type !== "start") {
       throw new Error("Invalid isolated Code Map start message");
     }
@@ -75,15 +77,17 @@ process.once("message", (data: unknown) => {
       relationCount: result.graph.relations.length,
       changedCodeNodeCount: result.changedCodeNodeIds.length,
       changedArchitectureNodeCount: result.changedArchitectureNodeIds.length,
+      diagnostics: observer.snapshot(),
     };
     finish({
       type: "complete",
       receipt,
       childMaxRssMiB: +(process.resourceUsage().maxRSS / 1024).toFixed(1),
     });
-  })().catch(error => {
+  }).catch(error => {
     const resource = findCodeMapResourceError(error);
     finish({ type: "failed", code: "index_failed", message: isolatedWorkerDiagnostic(error),
+      diagnostics: observer.snapshot(),
       ...(resource ? { resource: resource.diagnostic } : {}) });
   });
 });

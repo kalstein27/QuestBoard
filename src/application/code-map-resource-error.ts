@@ -1,5 +1,6 @@
 export type CodeMapResourceCode = "read_worker_heap_exhausted" | "refresh_worker_heap_exhausted"
-  | "read_worker_timeout" | "refresh_worker_timeout" | "snapshot_size_limit_exceeded";
+  | "read_worker_timeout" | "refresh_worker_timeout" | "snapshot_size_limit_exceeded"
+  | "code_map_client_request_timeout";
 
 export interface CodeMapResourceDiagnostic {
   code: CodeMapResourceCode;
@@ -39,6 +40,19 @@ export function workerTimeoutError(kind: "read" | "refresh", limitMs: number, el
     code: kind === "read" ? "read_worker_timeout" : "refresh_worker_timeout",
     message: `Isolated Code Map ${kind} timed out after ${limitMs} ms (elapsed ${elapsedMs} ms; ${environmentVariable})`,
     currentValue: limitMs, elapsedMs, environmentVariable,
+    ...(recommendedValue > limitMs ? { recommendedValue } : {}),
+  });
+}
+
+/** Client-side deadline only: never infer that the daemon read worker timed out. */
+export function clientReadTimeoutError(limitMs: number, elapsedMs: number): CodeMapResourceError {
+  const recommendedValue = Math.min(120_000, Math.max(30_000, Math.ceil(limitMs * 1.5)));
+  return new CodeMapResourceError({
+    code: "code_map_client_request_timeout",
+    message: `Code Map client request timed out after ${limitMs} ms; retry the same read shortly. The daemon worker's terminal state is unknown (client setting: QUESTBOARD_DAEMON_REQUEST_TIMEOUT_MS or explicit requestTimeoutMs)`,
+    environmentVariable: "QUESTBOARD_DAEMON_REQUEST_TIMEOUT_MS",
+    currentValue: limitMs,
+    elapsedMs,
     ...(recommendedValue > limitMs ? { recommendedValue } : {}),
   });
 }

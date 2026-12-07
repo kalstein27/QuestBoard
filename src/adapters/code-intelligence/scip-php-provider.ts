@@ -1,5 +1,6 @@
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -11,6 +12,7 @@ import type {
 } from "../../application/code-intelligence.js";
 import { CodeMapSemanticIndexFailureError } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
+import { measureCodeMapIndexStage, observeCodeMapIndexer, recordCodeMapIndexArtifact } from "../../application/code-map-index-observability.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph } from "./scip-normalizer.js";
@@ -118,6 +120,48 @@ async function assertExecutable(path: string): Promise<void> {
   }
 }
 
+// The container/indexer process can exit before its bind-mounted artifact is
+// visible to the daemon. The common already-present path never polls.
+const SCIP_ARTIFACT_VISIBILITY_WAIT_MS = 400;
+const SCIP_ARTIFACT_POLL_MS = 25;
+type PhpScipArtifactVisibility = "immediate" | "delayed" | "missing" | "empty" | "unstable";
+async function awaitPhpScipArtifact(path: string): Promise<{
+  visibility: PhpScipArtifactVisibility;
+  waitMs: number;
+  bytes?: number;
+}> {
+  const started = performance.now();
+  // A synchronous indexer has already completed writing when it exits.
+  if (existsSync(path)) {
+    const bytes = statSync(path).size;
+    if (bytes > 0) return { visibility: "immediate", waitMs: 0, bytes };
+  }
+  let lastSize = -1;
+  let stableReads = 0;
+  let seen = false;
+  let bytes = 0;
+  do {
+    await delay(SCIP_ARTIFACT_POLL_MS);
+    if (!existsSync(path)) {
+      lastSize = -1;
+      stableReads = 0;
+      continue;
+    }
+    bytes = statSync(path).size;
+    seen = true;
+    stableReads = bytes > 0 && bytes === lastSize ? stableReads + 1 : 0;
+    lastSize = bytes;
+    if (stableReads >= 1) {
+      return { visibility: "delayed", waitMs: Math.round(performance.now() - started), bytes };
+    }
+  } while (performance.now() - started < SCIP_ARTIFACT_VISIBILITY_WAIT_MS);
+  return {
+    visibility: !seen ? "missing" : bytes === 0 ? "empty" : "unstable",
+    waitMs: Math.round(performance.now() - started),
+    ...(seen ? { bytes } : {}),
+  };
+}
+
 export class ScipPhpProvider implements CodeIntelligenceProvider {
   readonly providerId = "scip-php";
   readonly languages = ["php"] as const;
@@ -147,7 +191,8 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
     if (!request.rootPath.trim()) throw new Error("SCIP PHP rootPath must not be empty");
-    const inventory = await new FileSystemCodeFileInventory().listFiles(request.rootPath);
+    const inventory = await measureCodeMapIndexStage("file_inventory",
+      () => new FileSystemCodeFileInventory().listFiles(request.rootPath));
     const phpFiles = inventory.filter((entry) => inferCodeLanguageFromPath(entry.path) === "php");
     if (phpFiles.length === 0) {
       return normalizeScipGraph({
@@ -176,6 +221,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     const outputDirectory = indexDirectory(this.#storageRoot, request);
     const indexPath = join(outputDirectory, "index.scip");
     mkdirSync(dirname(indexPath), { recursive: true });
+    const previousArtifactSha256 = scipArtifactSha256(indexPath);
 
     let selectionDirectory: string | undefined;
     let phpNativeSelectionMode: PhpNativeSelectionMode = "external_indexer";
@@ -190,9 +236,20 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         invocation.args.push(selectionPath);
         phpNativeSelectionMode = "explicit_project_files";
       }
-      await this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath });
-      if (!existsSync(generatedIndexPath)) {
-        throw new Error("SCIP PHP completed without producing index.scip");
+      await measureCodeMapIndexStage("external_indexer", () => observeCodeMapIndexer({
+        providerId: this.providerId,
+        configuredExecutable: executable,
+        invokedExecutable: invocation.executable,
+        source: configuredExecutable ? "environment" : "project_local",
+        invocationMode: phpNativeSelectionMode,
+      }, () => this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath })));
+      const artifact = await awaitPhpScipArtifact(generatedIndexPath);
+      recordCodeMapIndexArtifact(this.providerId, {
+        artifactVisibility: artifact.visibility, artifactWaitMs: artifact.waitMs,
+        ...(artifact.bytes !== undefined ? { artifactBytes: artifact.bytes } : {}),
+      });
+      if (artifact.visibility !== "immediate" && artifact.visibility !== "delayed") {
+        throw new Error(`SCIP PHP completed without a stable index.scip (artifact=${artifact.visibility}, waitedMs=${artifact.waitMs})`);
       }
       copyFileSync(generatedIndexPath, indexPath);
     } catch (error) {
@@ -208,6 +265,12 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     try {
       const indexedAt = this.#now();
       const indexArtifactSha256 = scipArtifactSha256(indexPath);
+      recordCodeMapIndexArtifact(this.providerId, {
+        artifactBytes: statSync(indexPath).size,
+        ...(indexArtifactSha256 ? { artifactSha256: indexArtifactSha256 } : {}),
+        ...(previousArtifactSha256 && indexArtifactSha256
+          ? { artifactUnchanged: previousArtifactSha256 === indexArtifactSha256 } : {}),
+      });
       const discoveredPhpPaths = phpFiles.map((entry) => entry.path);
       const declaredRoots = composerPhpSourceRoots(request.rootPath);
       // A Blade view is a template, not a PHP translation unit. Native SCIP

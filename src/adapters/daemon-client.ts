@@ -7,6 +7,7 @@ import {
   type QuestBoardDaemonIdentity,
 } from "../server/daemon-identity.js";
 import { QuestBoardRemoteToolError } from "./agent-tools.js";
+import { clientReadTimeoutError, CodeMapResourceError } from "../application/code-map-resource-error.js";
 
 const configuredTimeoutMs = Number(process.env.QUESTBOARD_DAEMON_REQUEST_TIMEOUT_MS ?? "5000");
 const DEFAULT_REQUEST_TIMEOUT_MS = Number.isSafeInteger(configuredTimeoutMs)
@@ -117,15 +118,34 @@ export class QuestBoardDaemonClient {
   async forwardMcp(sessionId: string, message: unknown): Promise<unknown | null> {
     const tool = mcpToolName(message);
     const timeoutMs = this.requestTimeoutMs(tool);
+    const id = (message as { id?: unknown } | null)?.id;
     const request = async () => {
-      const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs,
-        tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool));
-      return response.status === 204 ? null : await response.json() as unknown;
+      try {
+        const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs,
+          tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool));
+        return response.status === 204 ? null : await response.json() as unknown;
+      } catch (error) {
+        // Preserve the client's own deadline in the same bounded MCP resource
+        // error envelope. A daemon-origin read_worker_timeout is left untouched.
+        if (error instanceof CodeMapResourceError
+          && error.diagnostic.code === "code_map_client_request_timeout"
+          && tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool)
+          && (typeof id === "number" || typeof id === "string")) {
+          return {
+            jsonrpc: "2.0", id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: error.message }],
+              structuredContent: { error: error.diagnostic },
+            },
+          };
+        }
+        throw error;
+      }
     };
     // Only read-only Code Map tools may outlive this MCP reply. A timed-out
     // cold read keeps its HTTP connection and can populate the resident worker.
     // Never replay or detach a mutation.
-    const id = (message as { id?: unknown } | null)?.id;
     if (!tool || !CODE_MAP_READ_AGENT_TOOLS.has(tool) || (typeof id !== "number" && typeof id !== "string")) return request();
     const key = createHash("sha256").update(JSON.stringify([sessionId, (message as { params: unknown }).params])).digest("hex");
     if (this.lateReadFailure && this.lateReadFailure.expiresAt <= Date.now()) this.lateReadFailure = undefined;
@@ -203,6 +223,7 @@ export class QuestBoardDaemonClient {
 
   private async postJson(pathname: string, body: unknown, timeoutMs: number, readOnly = false): Promise<Response> {
     let response: Response;
+    const started = readOnly ? performance.now() : 0;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${pathname}`, {
         method: "POST",
@@ -215,10 +236,10 @@ export class QuestBoardDaemonClient {
       });
     } catch (error) {
       if (error instanceof Error && error.name === "TimeoutError") {
+        if (readOnly) throw clientReadTimeoutError(timeoutMs, Math.round(performance.now() - started));
         throw new Error(
           `QuestBoard daemon request timed out after ${timeoutMs}ms at ${this.baseUrl}${pathname}; `
-          + (readOnly ? "retry the same read shortly"
-            : "the daemon may still be processing the operation and its terminal state is unknown"),
+          + "the daemon may still be processing the operation and its terminal state is unknown",
           { cause: error },
         );
       }

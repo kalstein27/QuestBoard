@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import type {
 } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
+import { measureCodeMapIndexStage, observeCodeMapIndexer, recordCodeMapIndexArtifact } from "../../application/code-map-index-observability.js";
 import { extractPhpLexicalScopes, phpFileStaticReturnContext, type PhpParseFailure } from "./php-lexical-scopes.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "./scip-normalizer.js";
@@ -218,7 +219,8 @@ export function normalizePhpScipDocumentPaths(
 }
 
 export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot> {
-  const nativeIndex = await new BundledScipIndexReader().read(input.indexPath);
+  const nativeIndex = await measureCodeMapIndexStage("scip_normalization",
+    () => new BundledScipIndexReader().read(input.indexPath));
   let index = input.providerId === "scip-php"
     ? normalizePhpScipDocumentPaths(nativeIndex, input.request.rootPath, input.discoveredPhpPaths)
     : nativeIndex;
@@ -230,7 +232,8 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
   const lexicalOptions = { strict: strictSetting === "1",
     onFailures: (items: readonly PhpParseFailure[]) => { for (const item of items) failures.push(item); } };
   const phpLexicalScopes = input.providerId === "scip-php"
-    ? await extractPhpLexicalScopes(input.request.rootPath, nativePaths, lexicalOptions)
+    ? await measureCodeMapIndexStage("php_lexical_ast",
+        () => extractPhpLexicalScopes(input.request.rootPath, nativePaths, lexicalOptions))
     : undefined;
   const nativeSet = new Set(nativePaths);
   const syntaxOnlyPaths = input.providerId === "scip-php"
@@ -242,9 +245,9 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
   const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.length
     ? phpFileStaticReturnContext(phpLexicalScopes) : undefined;
   const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
-    ? await extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, {
+    ? await measureCodeMapIndexStage("php_lexical_ast", () => extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, {
         ...lexicalOptions, ...(fileStaticReturns ? { fileStaticReturns } : {}),
-      })
+      }))
     : undefined;
   if (failures.length) {
     const failed = new Set(failures.map(item => item.path));
@@ -263,7 +266,7 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
         + first.path + ":" + first.line + ": " + first.message);
     }
   }
-  return normalizeScipGraph({
+  return await measureCodeMapIndexStage("scip_normalization", () => normalizeScipGraph({
     projectId: input.request.projectId,
     rootPath: input.request.rootPath,
     indexedAt: input.indexedAt,
@@ -278,7 +281,7 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     ...(failures.length ? { phpParseFailures: failures } : {}),
     providerId: input.providerId,
     indexArtifactSha256: input.indexArtifactSha256,
-  });
+  }));
 }
 
 /** Only the actual provider output bytes qualify as a native artifact digest. */
@@ -407,16 +410,26 @@ export class ScipTypeScriptCodeIntelligenceProvider implements CodeIntelligenceP
     const outputDirectory = indexDirectory(this.#storageRoot, request);
     const indexPath = join(outputDirectory, "index.scip");
     mkdirSync(dirname(indexPath), { recursive: true });
-    const javascriptOverlayProject = await writeJavaScriptOverlayProject(outputDirectory, request);
+    const previousArtifactSha256 = scipArtifactSha256(indexPath);
+    const javascriptOverlayProject = await measureCodeMapIndexStage("file_inventory",
+      () => writeJavaScriptOverlayProject(outputDirectory, request));
     const projectArgs = javascriptOverlayProject ? [".", javascriptOverlayProject] : [];
 
-    await this.#runner.run(
-      this.#indexerExecutable,
-      ["index", "--output", indexPath, ...projectArgs],
-      { cwd: request.rootPath },
-    );
+    await measureCodeMapIndexStage("external_indexer", () => observeCodeMapIndexer({
+      providerId: this.providerId,
+      configuredExecutable: this.#indexerExecutable,
+      invokedExecutable: this.#indexerExecutable,
+      source: process.env.QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE?.trim() ? "environment" : "bundled",
+    }, () => this.#runner.run(this.#indexerExecutable,
+      ["index", "--output", indexPath, ...projectArgs], { cwd: request.rootPath })));
     const indexedAt = this.#now();
     const indexArtifactSha256 = scipArtifactSha256(indexPath);
+    recordCodeMapIndexArtifact(this.providerId, {
+      ...(indexArtifactSha256 ? { artifactBytes: statSync(indexPath).size } : {}),
+      ...(indexArtifactSha256 ? { artifactSha256: indexArtifactSha256 } : {}),
+      ...(previousArtifactSha256 && indexArtifactSha256
+        ? { artifactUnchanged: previousArtifactSha256 === indexArtifactSha256 } : {}),
+    });
     if (this.#graphLoader) {
       return await this.#graphLoader.load({ indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256 });
     }

@@ -10,7 +10,7 @@ import { QuestBoardDaemonClient } from "../src/adapters/daemon-client.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { snapshotSizeErrorFromReply, workerHeapError, workerTimeoutError } from "../src/application/code-map-resource-error.js";
+import { clientReadTimeoutError, snapshotSizeErrorFromReply, workerHeapError, workerTimeoutError } from "../src/application/code-map-resource-error.js";
 import { isolatedWorkerExit } from "../src/server/code-map-isolated-env.js";
 
 test("resource diagnostics have fixed codes, bounded recommendations and no arbitrary stderr",()=>{
@@ -21,6 +21,13 @@ test("resource diagnostics have fixed codes, bounded recommendations and no arbi
   assert.equal(workerTimeoutError("refresh",240000,240005).diagnostic.recommendedValue,360008);
   assert.equal(workerTimeoutError("refresh",900000,900005).diagnostic.recommendedValue,undefined);
   assert.equal(workerTimeoutError("read",20000,20000).diagnostic.environmentVariable,"QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS");
+  const clientDeadline = clientReadTimeoutError(1000,1002).diagnostic;
+  assert.equal(clientDeadline.code,"code_map_client_request_timeout");
+  assert.equal(clientDeadline.environmentVariable,"QUESTBOARD_DAEMON_REQUEST_TIMEOUT_MS");
+  assert.equal(clientDeadline.currentValue,1000);
+  assert.equal(clientDeadline.elapsedMs,1002);
+  assert.equal(clientDeadline.recommendedValue,30000);
+  assert.equal(clientReadTimeoutError(135000,135000).diagnostic.recommendedValue,undefined);
   assert.equal(snapshotSizeErrorFromReply({code:"snapshot_size_limit_exceeded",currentValue:16,snapshotBytes:16*1048576}),undefined);
   assert.equal(snapshotSizeErrorFromReply({code:"snapshot_size_limit_exceeded",currentValue:1,snapshotBytes:1e9}),undefined);
   const reconstructed=snapshotSizeErrorFromReply({code:"snapshot_size_limit_exceeded",currentValue:16,snapshotBytes:20*1048576,message:"untrusted"});

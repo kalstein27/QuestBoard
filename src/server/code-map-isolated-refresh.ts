@@ -7,6 +7,7 @@ import { workerTimeoutError, snapshotSizeErrorFromReply } from "../application/c
 import { resolveIsolatedCodeMapHeapMiB } from "./code-map-isolated-heap.js";
 import { isolatedCodeMapEnv, isolatedWorkerExit, isIsolatedWorkerHeapOom } from "./code-map-isolated-env.js";
 import { startIndexMemoryTrace } from "./code-map-index-memory-trace.js";
+import type { CodeMapIndexDiagnostics } from "../application/code-map-index-observability.js";
 import type { CodeIndexRequest } from "../application/code-intelligence.js";
 import type {
   CodeMapIsolatedRefreshExecutor,
@@ -15,7 +16,7 @@ import type {
 
 type ChildReply =
   | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
-  | { type: "failed"; code: "index_failed"; message: string; resource?: unknown };
+  | { type: "failed"; code: "index_failed"; message: string; resource?: unknown; diagnostics?: CodeMapIndexDiagnostics };
 
 export interface IsolatedCodeMapRefreshOptions {
   timeoutMs?: number;
@@ -163,8 +164,12 @@ async function runOne(
       if (exitCode !== 0 || reply?.type !== "complete") {
         await trace?.finish({ state: "failed" });
         const resource = reply?.type === "failed" ? snapshotSizeErrorFromReply(reply.resource) : undefined;
-        finish(!detectedOom && !isIsolatedWorkerHeapOom(stderr) && resource ? resource :
-          isolatedWorkerExit("refresh", exitCode, signal, stderr, reply?.type === "failed" ? reply.message : undefined, detectedOom, heapMiB, Math.round(performance.now() - started)));
+        const failure = !detectedOom && !isIsolatedWorkerHeapOom(stderr) && resource ? resource :
+          isolatedWorkerExit("refresh", exitCode, signal, stderr, reply?.type === "failed" ? reply.message : undefined, detectedOom, heapMiB, Math.round(performance.now() - started));
+        if (reply?.type === "failed" && reply.diagnostics) {
+          Object.assign(failure, { indexDiagnostics: reply.diagnostics });
+        }
+        finish(failure);
         return;
       }
       try {

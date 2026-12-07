@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { writeCodeMapRefreshLog } from "./code-map-refresh-log.js";
 import { mkdirSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { QuestBoardService } from "../application/quest-board-service.js";
@@ -52,6 +53,7 @@ const service = new QuestBoardService(repository, undefined, undefined, createSt
 service.setDiagnosticContext({ daemonGenerationId, databaseId: repository.databaseId });
 const codeMapEnv = withManagedServiceCodeMapDefault(process.env, managedServiceMode);
 const codeMapRuntime = createConfiguredCodeMapRuntime(codeMapEnv, repository);
+codeMapRuntime.service?.setRefreshLogSink(writeCodeMapRefreshLog);
 // Heavy background refreshes run in a disposable process. Keep direct service
 // APIs unchanged and allow an explicit opt-out during phased rollout.
 if (codeMapRuntime.service && codeMapEnv.QUESTBOARD_CODE_MAP_ISOLATED_REFRESH !== "0") {

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { measureCodeMapIndexStage } from "./code-map-index-observability.js";
 import { projectCodeMapExclusionPrefixes, isConfiguredCodeMapExcluded } from "./code-map-exclusions.js";
 import { normalizeCodeMapExcludedPaths, scopedCodeMapFiles, scopedCodeMapGraph } from "./code-map-path-scope.js";
 import {
@@ -379,7 +380,8 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
     const rootIdentity = this.#resolveRoot(request.rootPath);
-    const allFiles = await this.#fileInventory.listFiles(request.rootPath);
+    const allFiles = await measureCodeMapIndexStage("file_inventory",
+      () => this.#fileInventory.listFiles(request.rootPath));
     const inventory = scopedCodeMapFiles(allFiles, request);
     const prefixes = allFiles.truncated ? [] : projectCodeMapExclusionPrefixes(request.rootPath);
     const scope = JSON.stringify([rootIdentity, request.rootPath, normalizeCodeMapExcludedPaths(request.excludedPaths ?? []), [...prefixes].sort()]);
@@ -463,11 +465,11 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     if (rootIdentity !== undefined && this.#resolveRoot(request.rootPath) !== rootIdentity) {
       throw new Error("Code Map project root changed during provider indexing");
     }
-    const merged = mergeProviderGraphs(request, contributions);
-    const withFiles = materializeCodeFileHierarchy(
+    const merged = measureCodeMapIndexStage("scip_normalization", () => mergeProviderGraphs(request, contributions));
+    const withFiles = measureCodeMapIndexStage("scip_normalization", () => materializeCodeFileHierarchy(
       { ...merged, indexedAt: this.#now() },
       inventory,
-    );
+    ));
     const withStructure = await addConservativeSourceDeclarations(withFiles, inventory, request.rootPath);
     const coverage = makeCoverage(withStructure, providerCoverage, contributions, excludedLanguages);
     const snapshot: CodeGraphSnapshot = { ...withStructure, coverage };

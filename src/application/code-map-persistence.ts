@@ -106,6 +106,8 @@ export interface CodeMapRefreshJobReceipt {
   relationCount?: number;
   changedCodeNodeCount?: number;
   changedArchitectureNodeCount?: number;
+  /** Bounded OS-independent timings and external indexer execution evidence. */
+  diagnostics?: import("./code-map-index-observability.js").CodeMapIndexDiagnostics;
   error?: CodeMapResourceDiagnostic | {
     code: "refresh_failed" | "refresh_interrupted";
     message: string;

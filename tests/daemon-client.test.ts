@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { QuestBoardDaemonClient, resolveQuestBoardDaemonUrl } from "../src/adapters/daemon-client.js";
+import { CodeMapResourceError } from "../src/application/code-map-resource-error.js";
 import {
   pinQuestBoardDaemonIdentity,
   QUESTBOARD_DAEMON_PROTOCOL,
@@ -157,6 +158,90 @@ test("Code Map read timeout permits retry but mutation timeout preserves unknown
   const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl);
   await assert.rejects(client.callAgentTool("questboard_get_code_map_provider_capabilities"), /retry the same read/);
   await assert.rejects(client.callAgentTool("questboard_update_task"), /terminal state is unknown/);
+});
+
+test("client read deadline is a typed client diagnostic, never a read worker timeout", async () => {
+  const fetchImpl = (async () => {
+    throw new DOMException("timeout", "TimeoutError");
+  }) as typeof fetch;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl, { requestTimeoutMs: 1000 });
+  await assert.rejects(
+    client.callAgentTool("questboard_query_code_map", { projectId: "a" }),
+    error => {
+      assert.ok(error instanceof CodeMapResourceError);
+      assert.equal(error.diagnostic.code, "code_map_client_request_timeout");
+      assert.equal(error.diagnostic.environmentVariable, "QUESTBOARD_DAEMON_REQUEST_TIMEOUT_MS");
+      assert.equal(error.diagnostic.currentValue, 1000);
+      assert.ok((error.diagnostic.elapsedMs ?? -1) >= 0);
+      assert.ok((error.diagnostic.recommendedValue ?? 0) > 1000);
+      assert.match(error.message, /retry the same read/);
+      assert.doesNotMatch(error.message, /read_worker_timeout/);
+      return true;
+    },
+  );
+  const message = { jsonrpc: "2.0", id: 7, method: "tools/call",
+    params: { name: "questboard_query_code_map", arguments: { projectId: "a" } } };
+  const forwarded = await client.forwardMcp("client-timeout", message) as any;
+  assert.equal(forwarded.id, 7);
+  assert.equal(forwarded.result.isError, true);
+  assert.equal(forwarded.result.structuredContent.error.code, "code_map_client_request_timeout");
+  assert.equal(forwarded.result.structuredContent.error.currentValue, 1000);
+});
+
+test("late client deadline is replayed once to the same MCP read without repeating the timed-out request", async () => {
+  let calls = 0;
+  let signalAborted!: () => void;
+  const aborted = new Promise<void>(resolve => { signalAborted = resolve; });
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    if (calls === 1) {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          signalAborted();
+          reject(init.signal?.reason);
+        }, { once: true });
+      });
+    }
+    const { message } = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({
+      jsonrpc: "2.0", id: message.id, result: { structuredContent: { ready: true } },
+    }));
+  }) as typeof fetch;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl, { requestTimeoutMs: 1000 });
+  const msg = (id: number, projectId = "a") => ({ jsonrpc: "2.0", id, method: "tools/call",
+    params: { name: "questboard_query_code_map", arguments: { projectId } } });
+  const first = await client.forwardMcp("session-r3", msg(1)) as any;
+  assert.equal(first.result.structuredContent.error.code, "code_map_read_pending");
+  await aborted;
+  await new Promise(resolve => setImmediate(resolve));
+  const retry = await client.forwardMcp("session-r3", msg(2)) as any;
+  assert.equal(retry.id, 2);
+  assert.equal(retry.result.structuredContent.error.code, "code_map_client_request_timeout");
+  assert.equal(retry.result.structuredContent.error.currentValue, 1000);
+  assert.equal(calls, 1, "the deadline is reported without starting another expensive read");
+  const next = await client.forwardMcp("session-r3", msg(3)) as any;
+  assert.equal(next.result.structuredContent.ready, true);
+  assert.equal(calls, 2, "the failed read can be retried after its one-shot error is consumed");
+});
+
+test("daemon read worker timeout remains unchanged when the client receives a response", async () => {
+  const workerError = {
+    code: "read_worker_timeout",
+    environmentVariable: "QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS",
+    currentValue: 20000, elapsedMs: 20004, recommendedValue: 30006,
+  };
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const { message } = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({
+      jsonrpc: "2.0", id: message.id,
+      result: { isError: true, structuredContent: { error: workerError } },
+    }));
+  }) as typeof fetch;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl, { requestTimeoutMs: 1000 });
+  const response = await client.forwardMcp("worker-r3", { jsonrpc: "2.0", id: 2,
+    method: "tools/call", params: { name: "questboard_query_code_map", arguments: { projectId: "a" } },
+  }) as any;
+  assert.deepEqual(response.result.structuredContent.error, workerError);
 });
 
 test("daemon identity pin refuses a different database for the same profile", async () => {

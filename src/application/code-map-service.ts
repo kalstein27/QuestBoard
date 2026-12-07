@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { createCodeMapIndexObserver, indexDiagnosticsFromError, measureCodeMapIndexStage,
+  type CodeMapIndexDiagnostics } from "./code-map-index-observability.js";
 import { findCodeMapResourceError } from "./code-map-resource-error.js";
 import type { CodeMapSnapshotSize } from "./code-map-persistence.js";
 import { computeCodeMapSnapshotIdentity, type CodeMapSnapshotIdentity } from "./code-map-snapshot-identity.js";
@@ -80,6 +82,11 @@ import {
   type CodeMapSourceTreePage,
 } from "./code-map-web-read.js";
 
+/** Bounded daemon event. Never passes request paths, worker output, or error messages. */
+export type CodeMapRefreshLogEvent = Readonly<Pick<
+  CodeMapRefreshJobReceipt, "jobId" | "projectId" | "state" | "phase"
+> & { elapsedMs: number; errorCode?: string }>;
+
 export type CodeMapRefreshMode = "full" | "incremental" | "cache-hit";
 export type CodeMapIsolatedReadOperation =
   "query" | "continuations" | "subsystems" | "subsystem_read" | "status"
@@ -140,6 +147,7 @@ export interface CodeMapIsolatedRefreshReceipt {
   relationCount: number;
   changedCodeNodeCount: number;
   changedArchitectureNodeCount: number;
+  diagnostics?: CodeMapIndexDiagnostics;
 }
 export type CodeMapIsolatedRefreshExecutor =
   (request: CodeIndexRequest, assertCurrent?: () => void) => Promise<CodeMapIsolatedRefreshReceipt>;
@@ -364,6 +372,7 @@ export class CodeMapService {
   readonly #refreshJobs = new Map<string, CodeMapRefreshJobReceipt>();
   readonly #refreshTasks = new Map<string, Promise<void>>();
   readonly #refreshScopes = new Map<string, string>();
+  #refreshLogSink: ((event: CodeMapRefreshLogEvent) => void) | undefined;
   #isolatedRefreshExecutor: CodeMapIsolatedRefreshExecutor | undefined;
   #isolatedReadExecutor: CodeMapIsolatedReadExecutor | undefined;
   #prewarmOnRefresh = false;
@@ -387,6 +396,32 @@ export class CodeMapService {
   setIsolatedRefreshExecutor(executor: CodeMapIsolatedRefreshExecutor): void {
     if (this.#isolatedRefreshExecutor) throw new Error("Code Map isolated refresh executor already configured");
     this.#isolatedRefreshExecutor = executor;
+  }
+
+  /** The daemon alone owns logging; standalone services stay silent. */
+  setRefreshLogSink(sink: (event: CodeMapRefreshLogEvent) => void): void {
+    if (this.#refreshLogSink) throw new Error("Code Map refresh log sink already configured");
+    this.#refreshLogSink = sink;
+  }
+
+  #emitRefreshLog(receipt: CodeMapRefreshJobReceipt, monotonicElapsedMs?: number): void {
+    if (!this.#refreshLogSink) return;
+    const started = Date.parse(receipt.startedAt);
+    const ended = Date.parse(receipt.finishedAt ?? receipt.updatedAt);
+    const elapsedMs = monotonicElapsedMs ?? (Number.isFinite(started) && Number.isFinite(ended)
+      ? Math.max(0, ended - started) : 0);
+    try {
+      this.#refreshLogSink({
+        jobId: receipt.jobId,
+        projectId: receipt.projectId,
+        state: receipt.state,
+        phase: receipt.phase,
+        elapsedMs,
+        ...(receipt.error ? { errorCode: receipt.error.code } : {}),
+      });
+    } catch {
+      // Logging must never change refresh status or replace a last-good snapshot.
+    }
   }
 
   /** Isolate graph-heavy *read* work while preserving existing sync domain APIs. */
@@ -850,6 +885,7 @@ export class CodeMapService {
         },
       };
       this.#persistRefreshJob(parsed);
+      this.#emitRefreshLog(parsed);
     }
     this.#refreshJobs.set(projectId, parsed);
     return parsed;
@@ -874,6 +910,7 @@ export class CodeMapService {
     }
 
     const now = this.#now();
+    const startedMonotonic = performance.now();
     const receipt: CodeMapRefreshJobReceipt = {
       jobId: `refresh_${randomUUID()}`,
       projectId: request.projectId,
@@ -886,9 +923,10 @@ export class CodeMapService {
     this.#refreshJobs.set(request.projectId, receipt);
     this.#refreshScopes.set(request.projectId, scope);
     this.#persistRefreshJob(receipt);
+    this.#emitRefreshLog(receipt, 0);
 
     queueMicrotask(() => {
-      const task = this.#runRefreshJob(request, receipt.jobId, assertCurrent);
+      const task = this.#runRefreshJob(request, receipt.jobId, assertCurrent, startedMonotonic);
       this.#refreshTasks.set(request.projectId, task);
       void task.finally(() => {
         if (this.#refreshTasks.get(request.projectId) === task) {
@@ -966,8 +1004,10 @@ export class CodeMapService {
     let before: string | undefined;
     let beforeTruncated = false;
     try {
-      const manifest = sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths);
-      before = manifest?.fingerprint ?? sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths);
+      const manifest = measureCodeMapIndexStage("file_inventory",
+        () => sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths));
+      before = manifest?.fingerprint ?? measureCodeMapIndexStage("file_inventory",
+        () => sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths));
       beforeTruncated = manifest?.truncated ?? false;
     } catch { /* No verified baseline: persist unknown, not current. */ }
     const providerGraph = scopedCodeMapGraph(await this.#provider.indexProject(request), request);
@@ -984,20 +1024,21 @@ export class CodeMapService {
     assertValidCodeGraphSnapshot(providerGraph);
 
     const graph = this.#fileInventory
-      ? materializeCodeFileHierarchy(
+      ? await measureCodeMapIndexStage("file_inventory", async () => materializeCodeFileHierarchy(
           providerGraph,
-          scopedCodeMapFiles(await this.#fileInventory.listFiles(request.rootPath), request),
-        )
+          scopedCodeMapFiles(await this.#fileInventory!.listFiles(request.rootPath), request),
+        ))
       : providerGraph;
 
-    const projection = projectCodeArchitecture(graph);
-    const changedRawNodeIds = changedCodeNodeIds(cached?.graph, graph);
-    const changedMacroNodeIds = changedArchitectureNodeIds(cached?.projection, projection);
+    const projection = measureCodeMapIndexStage("scip_normalization", () => projectCodeArchitecture(graph));
+    const changedRawNodeIds = measureCodeMapIndexStage("scip_normalization", () => changedCodeNodeIds(cached?.graph, graph));
+    const changedMacroNodeIds = measureCodeMapIndexStage("scip_normalization", () => changedArchitectureNodeIds(cached?.projection, projection));
     const snapshot: CodeMapSnapshot = { graph, projection };
     // Publish only after a durable write succeeds. Otherwise a restart
     // exposes the previous snapshot while the daemon claims "current".
     assertCurrent();
-    this.#recordFreshIndex(request.projectId, request.rootPath, graph, request.excludedPaths ?? [], before, beforeTruncated, assertCurrent);
+    await measureCodeMapIndexStage("snapshot_save", () => this.#recordFreshIndex(
+      request.projectId, request.rootPath, graph, request.excludedPaths ?? [], before, beforeTruncated, assertCurrent));
     this.#cache.set(request.projectId, snapshot);
     this.#hydrationAttempted.add(request.projectId);
     this.#hydrationDiagnostics.delete(request.projectId);
@@ -1010,7 +1051,9 @@ export class CodeMapService {
     };
   }
 
-  async #runRefreshJob(request: CodeIndexRequest, jobId: string, assertCurrent: () => void): Promise<void> {
+  async #runRefreshJob(
+    request: CodeIndexRequest, jobId: string, assertCurrent: () => void, startedMonotonic: number,
+  ): Promise<void> {
     const current = this.#refreshJobs.get(request.projectId);
     if (!current || current.jobId !== jobId) return;
     const indexing: CodeMapRefreshJobReceipt = {
@@ -1020,6 +1063,7 @@ export class CodeMapService {
     };
     this.#refreshJobs.set(request.projectId, indexing);
     this.#persistRefreshJob(indexing);
+    const observer = createCodeMapIndexObserver();
 
     try {
       assertCurrent();
@@ -1039,7 +1083,8 @@ export class CodeMapService {
         }
         this.invalidate(request.projectId);
       }
-      const refreshed = isolated ? undefined : await this.refresh(request);
+      const refreshed = isolated ? undefined : await observer.run(() => this.refresh(request));
+      const diagnostics = isolated?.diagnostics ?? observer.snapshot();
       const finishedAt = this.#now();
       const completed: CodeMapRefreshJobReceipt = {
         ...indexing,
@@ -1053,18 +1098,22 @@ export class CodeMapService {
         relationCount: isolated?.relationCount ?? refreshed!.graph.relations.length,
         changedCodeNodeCount: isolated?.changedCodeNodeCount ?? refreshed!.changedCodeNodeIds.length,
         changedArchitectureNodeCount: isolated?.changedArchitectureNodeCount ?? refreshed!.changedArchitectureNodeIds.length,
+        ...(diagnostics.stages.length || diagnostics.indexers.length ? { diagnostics } : {}),
       };
       this.#refreshJobs.set(request.projectId, completed);
       this.#persistRefreshJob(completed);
+      this.#emitRefreshLog(completed, performance.now() - startedMonotonic);
       if (this.#prewarmOnRefresh) void this.prewarmIsolatedRead([request.projectId]).catch(() => {});
     } catch (error) {
       const finishedAt = this.#now();
+      const diagnostics = indexDiagnosticsFromError(error) ?? observer.snapshot();
       const failed: CodeMapRefreshJobReceipt = {
         ...indexing,
         state: "failed",
         phase: "complete",
         updatedAt: finishedAt,
         finishedAt,
+        ...(diagnostics.stages.length || diagnostics.indexers.length ? { diagnostics } : {}),
         error: findCodeMapResourceError(error)?.diagnostic ?? {
           code: "refresh_failed",
           message: (error instanceof Error ? error.message : String(error)).slice(0, 500),
@@ -1072,6 +1121,7 @@ export class CodeMapService {
       };
       this.#refreshJobs.set(request.projectId, failed);
       this.#persistRefreshJob(failed);
+      this.#emitRefreshLog(failed, performance.now() - startedMonotonic);
     }
   }
 
