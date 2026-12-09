@@ -802,6 +802,12 @@ export class SqliteQuestBoardRepository implements QuestBoardRepository {
     return (this.db.prepare("SELECT * FROM investigation_item_links WHERE project_id = ? ORDER BY created_at ASC, id ASC").all(projectId) as InvestigationItemLinkRow[])
       .map(mapInvestigationItemLink);
   }
+  listInvestigationNodeItemLinks(nodeId: string): InvestigationItemLink[] {
+    return (this.db.prepare(`SELECT l.* FROM investigation_item_links l
+      JOIN investigation_items i ON i.id = l.from_item_id
+      WHERE i.node_id = ? ORDER BY l.created_at ASC, l.id ASC`)
+      .all(nodeId) as InvestigationItemLinkRow[]).map(mapInvestigationItemLink);
+  }
 
   deleteInvestigationItemLink(linkId: string): void {
     this.db.prepare("DELETE FROM investigation_item_links WHERE id = ?").run(linkId);

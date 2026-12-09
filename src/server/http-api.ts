@@ -398,7 +398,7 @@ async function handleRequest(
     }
   }
 
-  const structureMatch = pathname.match(/^\/projects\/([^/]+)\/source-structure\/flow-sync\/(candidates|preview|apply)$/);
+  const structureMatch = pathname.match(/^\/projects\/([^/]+)\/source-structure\/flow-sync\/(candidates|preview|apply|relabel)$/);
   if (structureMatch) {
     const projectId = decodePathPart(structureMatch[1]);
     const action = structureMatch[2];
@@ -430,11 +430,16 @@ async function handleRequest(
         }));
       return;
     }
-    if ((action === "preview" || action === "apply") && method === "POST") {
+    if ((action === "preview" || action === "apply" || action === "relabel") && method === "POST") {
       const body = await readJsonObject(request);
       if (action === "preview") {
         sendJson(response, 200, await executeQuestBoardAgentTool(runtime,
           "questboard_preview_source_structure_flow_sync", { ...body, projectId }));
+        return;
+      }
+      if (action === "relabel" && body.mode === "preview") {
+        sendJson(response, 200, await executeQuestBoardAgentTool(runtime,
+          "questboard_relabel_source_structure_flow", { ...body, projectId }));
         return;
       }
       // Only the host-injected verifier may authenticate a mutation.
@@ -450,7 +455,8 @@ async function handleRequest(
           authority(request, p, claimed) } : {}),
       };
       sendJson(response, 200, await executeQuestBoardAgentTool(context,
-        "questboard_apply_source_structure_flow_sync", {
+        action === "relabel" ? "questboard_relabel_source_structure_flow"
+          : "questboard_apply_source_structure_flow_sync", {
           ...body, projectId, actor: claimedActor, requestId: id,
         }));
       return;

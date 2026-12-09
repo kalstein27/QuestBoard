@@ -159,6 +159,98 @@ test("S4 localized relation labels preserve provenance kind and bounded represen
       item.title.startsWith("부름 → ") && item.description.includes(".php:")));
   });
 });
+test("Source Structure existing relations can be relabeled without touching manually moved cards", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const first = sync.preview(projectId, "relabel-existing", selection);
+    const created = sync.apply(input(first, selection, "s4-existing-label-initial"));
+    const nodeId = created.nodeIds[0]!;
+    repo.upsertBoardPosition({ projectId, entityType: "investigation_node",
+      entityId: nodeId, x: 4400, y: 220, updatedAt: indexedAt, updatedBy: actor.id });
+    const before = repo.listBoardPositions(projectId);
+    const preview = sync.previewRelabel(projectId, "relabel-existing", { calls: "부름" });
+    assert.equal(preview.changed, 2);
+    assert.ok(repo.listInvestigationItemLinks(projectId).every(link => link.label === "calls (1)"));
+    const change = { projectId, selectionKey: "relabel-existing", relationLabels: { calls: "부름" },
+      actor, requestId: "s4-existing-label-update", approved: true as const };
+    const applied = sync.applyRelabel(change);
+    assert.equal(applied.changed, 2);
+    assert.equal(sync.applyRelabel(change).replayed, true);
+    assert.equal(sync.previewRelabel(projectId, "relabel-existing", { calls: "부름" }).changed, 0);
+    assert.deepEqual(repo.listBoardPositions(projectId), before);
+    assert.ok(repo.listInvestigationItemLinks(projectId).every(link =>
+      link.kind === "source-structure/calls" && link.label === "부름 (1)"));
+    assert.ok(repo.listInvestigationItems(projectId).every(item =>
+      item.title.startsWith("부름 → ") && item.description.includes("Representative calls")));
+    service.updateInvestigationItem(applied.changes[0]!.itemId, { title: "Human label" }, actor);
+    rejects("manual_edit_conflict", () => sync.applyRelabel({ ...change,
+      relationLabels: { calls: "호출" }, requestId: "s4-existing-label-conflict" }));
+    assert.ok(repo.listInvestigationItemLinks(projectId).every(link => link.label === "부름 (1)"));
+  });
+});
+test("S4 relabel replaces the complete prior display label even when it contains an arrow", async () => {
+  await fixture(({ repo, sync, selection, projectId }) => {
+    const preview = sync.preview(projectId, "arrow-in-label", selection);
+    sync.apply(input(preview, selection, "s4-arrow-label-initial"));
+    sync.applyRelabel({ projectId, selectionKey: "arrow-in-label",
+      relationLabels: { calls: "요청 → 연결" }, actor,
+      requestId: "s4-arrow-label-first", approved: true });
+    assert.ok(repo.listInvestigationItems(projectId).every(item =>
+      item.title.startsWith("요청 → 연결 → ")));
+    sync.applyRelabel({ projectId, selectionKey: "arrow-in-label",
+      relationLabels: { calls: "호출" }, actor,
+      requestId: "s4-arrow-label-second", approved: true });
+    assert.ok(repo.listInvestigationItems(projectId).every(item =>
+      item.title.startsWith("호출 → ") && !item.title.includes("연결 → ")));
+    assert.ok(repo.listInvestigationItemLinks(projectId).every(link =>
+      link.label === "호출 (1)" && link.kind === "source-structure/calls"));
+    assert.equal(sync.previewRelabel(projectId, "arrow-in-label", { calls: "호출" }).changed, 0);
+  });
+});
+test("Source Structure anchor and group creation support later placement in the same group", async () => {
+  await fixture(({ repo, service, sync, current, projectId }) => {
+    const selection = chosen(current.graph, ["Application", "Service"]);
+    const p = sync.preview(projectId, "batch-a", selection, {
+      anchor: { x: 1200, y: 400 }, createGroup: { title: "Source regions" },
+    });
+    assert.equal(p.placement.mode, "created_group");
+    const first = sync.apply({ ...input(p, selection, "s4-anchor-create-group"),
+      placement: { anchor: { x: 1200, y: 400 }, createGroup: { title: "Source regions" } } });
+    assert.equal(first.placement.mode, "created_group");
+    assert.equal(first.placement.placedNodes.length, 2);
+    const groupId = first.placement.groupId!;
+    const group = repo.getFlowWorkGroup(groupId)!;
+    assert.equal(group.title, "Source regions");
+    assert.deepEqual(first.placement.placedNodes.map(p => p.x), [1240, 1240]);
+    assert.equal(repo.listFlowWorkGroupMemberships(projectId).filter(m => m.groupId === groupId).length, 2);
+    const selection2 = chosen(current.graph, ["Storage"]);
+    const nextPreview = sync.preview(projectId, "batch-b", selection2, { groupId });
+    assert.equal(nextPreview.placement.mode, "existing_group");
+    const next = sync.apply({ ...input(nextPreview, selection2, "s4-anchor-existing-group"),
+      placement: { groupId } });
+    assert.equal(next.createdNodes, 1);
+    assert.ok(next.placement.placedNodes[0]!.y > first.placement.placedNodes[1]!.y);
+    assert.equal(repo.listFlowWorkGroupMemberships(projectId).filter(m => m.groupId === groupId).length, 3);
+    assert.deepEqual(repo.getFlowWorkGroup(groupId), group);
+    const manual = service.createInvestigationNode({ projectId, title: "Unaffected" }, actor);
+    repo.upsertBoardPosition({ projectId, entityType: "investigation_node",
+      entityId: manual.id, x: 5000, y: 100, updatedAt: indexedAt, updatedBy: actor.id });
+    const alreadyApplied = chosen(current.graph, ["Storage"]);
+    const noNewNodes = sync.preview(projectId, "bad-group", alreadyApplied,
+      { anchor: { x: 5000, y: 100 }, createGroup: { title: "Unused" } });
+    assert.equal(noNewNodes.placement.newNodesUnplaced, 0);
+  });
+});
+test("S4 rejects a new group's overlapping anchor before any Flow writes", async () => {
+  await fixture(({ service, repo, sync, selection, projectId }) => {
+    const manual = service.createInvestigationNode({ projectId, title: "Manual" }, actor);
+    repo.upsertBoardPosition({ projectId, entityType: "investigation_node",
+      entityId: manual.id, x: 600, y: 200, updatedAt: indexedAt, updatedBy: actor.id });
+    rejects("placement_group_overlap", () => sync.preview(projectId, "invalid-overlap",
+      selection, { anchor: { x: 600, y: 200 }, createGroup: { title: "Blocked" } }));
+    assert.equal(repo.listFlowWorkGroups(projectId).length, 0);
+    assert.equal(repo.listInvestigationNodes(projectId).length, 1);
+  });
+});
 test("S4 exact retry replays and a second approved request does not duplicate Flow", async () => {
   await fixture(({ repo, sync, selection, projectId }) => {
     const preview = sync.preview(projectId, "alpha", selection);

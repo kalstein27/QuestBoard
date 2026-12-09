@@ -5,6 +5,7 @@ import type { CodeGraphSnapshot } from "./code-intelligence.js";
 import { SourceStructureBindingConflict, type SourceStructureBinding, type SourceStructureWrite } from "./source-structure-binding.js";
 import type { MutationRequest } from "./quest-board-repository.js";
 import { SqliteQuestBoardRepository } from "../storage/sqlite/sqlite-quest-board-repository.js";
+import type { SourceStructurePlacementInput } from "./source-structure-channel.js";
 
 /**
  * S4-only local domain service. S5 owns external authorization and the transport
@@ -51,11 +52,11 @@ export interface SourceStructureFlowPreview {
   warnings: string[];
   /** These are honest layout facts; unplaced new nodes have no collision-free coordinates yet. */
   placement: {
-    mode: "right_of_existing";
+    mode: "right_of_existing" | "anchor" | "existing_group" | "created_group" | "selection_continuation";
     estimatedFirstNode: { x: number; y: number };
     existingPlacedNodes: number;
     existingFlowGroups: number;
-    proposedGroupId: null;
+    proposedGroupId: string | null;
     newNodesUnplaced: number;
     overlapRisk: "unknown_until_flow_layout";
   };
@@ -76,6 +77,7 @@ export interface SourceStructureApplyInput {
   approved: true;
   /** Optional human-readable relation labels; canonical kind stays unchanged. */
   relationLabels?: Readonly<Record<string, string>>;
+  placement?: SourceStructurePlacementInput;
 }
 export interface SourceStructureApplyResult {
   preview: SourceStructureFlowPreview;
@@ -85,7 +87,8 @@ export interface SourceStructureApplyResult {
   nodeIds: string[];
   itemIds: string[];
   linkIds: string[];
-  placement: { mode: "right_of_existing"; placedNodes: { nodeId: string; x: number; y: number }[] };
+  placement: { mode: "right_of_existing" | "anchor" | "existing_group" | "created_group" | "selection_continuation";
+    groupId?: string; placedNodes: { nodeId: string; x: number; y: number }[] };
   replayed: boolean;
 }
 const fingerprint = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
@@ -106,15 +109,90 @@ export class SourceStructureFlowSyncService {
     private readonly now: () => string = () => new Date().toISOString(),
     private readonly newId: () => string = randomUUID,
   ) {}
-  /** Conservative world-space placement; this deliberately does not move any existing entity. */
-  private placementOrigin(projectId: string) {
+  previewRelabel(projectId: string, selectionKey: string, labels: Readonly<Record<string, string>>) {
+    if (!this.repository.getProject(projectId)) deny("project_not_found", "Unknown project");
+    return this.repository.sourceStructureBindings.relabelSelection(projectId, selectionKey,
+      labels, { id: "preview", provider: "internal" }, this.now(), false);
+  }
+  applyRelabel(input: { projectId: string; selectionKey: string;
+    relationLabels: Readonly<Record<string, string>>; actor: ActorRef; requestId: string; approved: true }) {
+    if (input.approved !== true || !input.requestId?.trim() || !input.actor?.id?.trim()) {
+      deny("explicit_approval_required", "Relabel requires authenticated actor, request ID and explicit approval");
+    }
+    if (!this.repository.getProject(input.projectId)) deny("project_not_found", "Unknown project");
+    const mutation: MutationRequest = {
+      operation: "source-structure.flow-sync.relabel", requestId: input.requestId,
+      actorId: input.actor.id, createdAt: this.now(),
+      fingerprint: fingerprint({ projectId: input.projectId, selectionKey: input.selectionKey,
+        relationLabels: input.relationLabels, actor: input.actor }),
+    };
+    const execution = this.repository.runIdempotentMutation(mutation, () =>
+      this.repository.sourceStructureBindings.relabelSelection(input.projectId,
+        input.selectionKey, input.relationLabels, input.actor, this.now(), true));
+    return { ...execution.value, replayed: execution.replayed };
+  }
+  /** Conservative world-space layout. Occupancy is estimated, never DOM-measured. */
+  private planPlacement(projectId: string, selectionKey: string,
+    options: SourceStructurePlacementInput, count: number) {
     const positions = this.repository.listBoardPositions(projectId);
     const groups = this.repository.listFlowWorkGroups(projectId);
     const rightEdge = Math.max(0, ...positions.map(position => position.x + 460),
       ...groups.map(group => group.x + group.width));
-    return { x: Math.ceil((rightEdge + 120) / 20) * 20, y: 140,
-      positionsCount: positions.filter(position => position.entityType === "investigation_node").length,
-      groupCount: groups.length };
+    const group = options.groupId ? this.repository.getFlowWorkGroup(options.groupId) : undefined;
+    if (options.groupId && (!group || group.projectId !== projectId))
+      deny("placement_group_not_found", "Placement group does not belong to this project");
+    if (options.groupId && options.createGroup)
+      deny("source_structure_bad_request", "Choose existing group or new group");
+    const previous = !group && !options.anchor && !options.createGroup
+      ? this.repository.sourceStructureBindings.getSelection(projectId, selectionKey) : undefined;
+    const priorPositions = previous?.selectedNodeIds.flatMap(id => {
+      const nodeId = this.repository.sourceStructureBindings.getBinding(projectId, id)?.target.investigationNodeId;
+      return nodeId ? positions.filter(p => p.entityType === "investigation_node" && p.entityId === nodeId) : [];
+    }) ?? [];
+    const mode: SourceStructureApplyResult["placement"]["mode"] = options.createGroup ? "created_group" : group ? "existing_group" : options.anchor
+      ? "anchor" : priorPositions.length ? "selection_continuation" : "right_of_existing";
+    const start = group ? { x: group.x + 40, y: group.y + 120 } : options.anchor
+      ?? (priorPositions.length
+        ? { x: priorPositions[0]!.x, y: Math.max(...priorPositions.map(p => p.y)) + 320 }
+        : { x: Math.ceil((rightEdge + 120) / 20) * 20, y: 140 });
+    const origin = options.createGroup ? { x: start.x + 40, y: start.y + 120 } : start;
+    const groupSpec = options.createGroup && count > 0
+      ? { title: options.createGroup.title, x: start.x, y: start.y,
+        width: 560, height: Math.max(1200, (count + 2) * 320 + 160) } : undefined;
+    if (groupSpec && (groups.some(other => groupSpec.x < other.x + other.width
+      && groupSpec.x + groupSpec.width > other.x
+      && groupSpec.y < other.y + other.height
+      && groupSpec.y + groupSpec.height > other.y)
+      || positions.some(p => p.entityType === "investigation_node"
+        && groupSpec.x < p.x + 480 && groupSpec.x + groupSpec.width > p.x
+        && groupSpec.y < p.y + 300 && groupSpec.y + groupSpec.height > p.y))) {
+      deny("placement_group_overlap", "New group's estimated bounds overlap existing Flow elements");
+    }
+    const coordinates: { x: number; y: number }[] = [];
+    const occupied = positions.filter(p => p.entityType === "investigation_node")
+      .map(p => ({ x: p.x, y: p.y }));
+    const collides = (p: { x: number; y: number }) => {
+      const intersect = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+        a.x < b.x + 480 && a.x + 480 > b.x && a.y < b.y + 300 && a.y + 300 > b.y;
+      if ([...occupied, ...coordinates].some(other => intersect(p, other))) return true;
+      // An anchor may never place a card inside an unrelated existing group.
+      return !group && !groupSpec && groups.some(other => p.x < other.x + other.width
+        && p.x + 480 > other.x && p.y < other.y + other.height && p.y + 300 > other.y);
+    };
+    for (let index = 0; index < count; index++) {
+      const horizontal = mode === "right_of_existing";
+      const columns = group ? Math.max(1, Math.floor((group.width - 80) / 520)) : 1;
+      const cell = { x: origin.x + (horizontal ? index * 520 : (index % columns) * 520),
+        y: origin.y + (horizontal ? 0 : Math.floor(index / columns) * 320) };
+      let attempts = 0;
+      while (collides(cell) && attempts++ < 1000) cell.y += 320;
+      if (attempts >= 1000) deny("placement_no_room", "No unoccupied bounded placement near anchor");
+      if (group && (cell.x + 480 > group.x + group.width || cell.y + 300 > group.y + group.height))
+        deny("placement_group_no_room", "Existing group has no room for these cards; choose an anchor or create a group");
+      coordinates.push(cell);
+    }
+    return { mode, coordinates, group, groupSpec,
+      existingPlacedNodes: occupied.length, existingFlowGroups: groups.length };
   }
 
   private derive(projectId: string, selection: SourceStructureSelection): SourceStructureSyncGraph {
@@ -124,8 +202,9 @@ export class SourceStructureFlowSyncService {
     return deriveSourceStructureSyncGraph(fresh.graph, selection, fresh.snapshotId);
   }
 
-  preview(projectId: string, selectionKey: string, selection: SourceStructureSelection): SourceStructureFlowPreview {
-    return this.previewGraph(this.derive(projectId, selection), selectionKey);
+  preview(projectId: string, selectionKey: string, selection: SourceStructureSelection,
+    placement: SourceStructurePlacementInput = {}): SourceStructureFlowPreview {
+    return this.previewGraph(this.derive(projectId, selection), selectionKey, placement);
   }
 
   /** Trusted server-only projection from the pinned P2 read child. No raw graph
@@ -133,15 +212,17 @@ export class SourceStructureFlowSyncService {
    * inside the SQLite transaction and preserves its original strict CAS. */
   previewTrustedProjection(
     projectId: string, selectionKey: string, graph: SourceStructureSyncGraph,
+    placement: SourceStructurePlacementInput = {},
   ): SourceStructureFlowPreview {
     if (!this.repository.getProject(projectId)) deny("project_not_found", "Unknown project");
     if (graph.projectId !== projectId || !graph.snapshotId || !graph.sourceIndexedAt) {
       deny("source_project_mismatch", "Trusted Source Structure preview identity mismatch");
     }
-    return this.previewGraph(graph, selectionKey);
+    return this.previewGraph(graph, selectionKey, placement);
   }
 
-  private previewGraph(graph: SourceStructureSyncGraph, selectionKey: string): SourceStructureFlowPreview {
+  private previewGraph(graph: SourceStructureSyncGraph, selectionKey: string,
+    options: SourceStructurePlacementInput = {}): SourceStructureFlowPreview {
     if (!selectionKey.trim()) deny("selection_key_required", "Selection key is mandatory");
     const previousSelection = this.repository.sourceStructureBindings.getSelection(graph.projectId, selectionKey);
     const counts = states();
@@ -231,18 +312,19 @@ export class SourceStructureFlowSyncService {
       warnings.push("Review protected bindings; apply refuses unresolved conflicts");
     for (const node of nodes) if (!relations.some((r) => r.fromBindingId === node.bindingId || r.toBindingId === node.bindingId))
       warnings.push("Isolated selected source node: " + node.bindingId);
-    const origin = this.placementOrigin(graph.projectId);
+    const plan = this.planPlacement(graph.projectId, selectionKey, options,
+      nodes.filter(node => node.state === "create").length);
     const placement = {
-      mode: "right_of_existing" as const,
-      estimatedFirstNode: { x: origin.x, y: origin.y },
-      existingPlacedNodes: origin.positionsCount,
-      existingFlowGroups: origin.groupCount,
-      proposedGroupId: null,
+      mode: plan.mode,
+      estimatedFirstNode: plan.coordinates[0] ?? { x: 0, y: 0 },
+      existingPlacedNodes: plan.existingPlacedNodes,
+      existingFlowGroups: plan.existingFlowGroups,
+      proposedGroupId: plan.group?.id ?? null,
       newNodesUnplaced: nodes.filter((node) => node.state === "create").length,
       overlapRisk: "unknown_until_flow_layout" as const,
     };
     if (placement.newNodesUnplaced) warnings.push(
-      "Apply will place new cards to the right of existing groups/cards. These estimated coordinates are not browser-measured.");
+      "New cards will use the specified placement/continuation, with estimated dimensions rather than browser measurement.");
     // Even a valid marker is not permission to claim an unbound manual target.
     return { projectId: graph.projectId, snapshotId: graph.snapshotId,
       sourceIndexedAt: graph.sourceIndexedAt, selectionFingerprint: graph.selectionFingerprint,
@@ -272,7 +354,7 @@ export class SourceStructureFlowSyncService {
         selection: input.selection, snapshotId: input.expectedSnapshotId,
         indexedAt: input.expectedSourceIndexedAt, fingerprint: input.expectedSelectionFingerprint,
         revision: input.expectedSelectionRevision, actor: input.actor,
-        relationLabels: input.relationLabels ?? {} }),
+        relationLabels: input.relationLabels ?? {}, placement: input.placement ?? {} }),
     };
     if (trusted && (trusted.graph.projectId !== input.projectId
       || trusted.graph.snapshotId !== input.expectedSnapshotId
@@ -290,7 +372,7 @@ export class SourceStructureFlowSyncService {
         graph.selectionFingerprint !== input.expectedSelectionFingerprint) {
         deny("preview_stale", "Current trusted source no longer matches approved preview");
       }
-      const preview = this.previewGraph(graph, input.selectionKey);
+      const preview = this.previewGraph(graph, input.selectionKey, input.placement);
       if (preview.expectedSelectionRevision !== input.expectedSelectionRevision)
         deny("selection_revision_conflict", "Selected Flow binding changed since preview");
       const conflicts = preview.nodes.concat(preview.relations).filter((entry) =>
@@ -300,10 +382,15 @@ export class SourceStructureFlowSyncService {
       const nodeMap = new Map<string, string>();
       const writes: SourceStructureWrite[] = [];
       const nodeIds: string[] = [], itemIds: string[] = [], linkIds: string[] = [];
-      // Place new cards outside the current scene, never moving existing manual
-      // positions or groups. A single horizontal row avoids inter-new-card overlap
-      // even when one card contains many relation items.
-      const startX = this.placementOrigin(graph.projectId).x;
+      const plan = this.planPlacement(graph.projectId, input.selectionKey, input.placement ?? {},
+        preview.nodes.filter(node => node.state === "create").length);
+      const createdGroup = plan.groupSpec ? {
+        id: this.newId(), projectId: graph.projectId, ...plan.groupSpec,
+        goal: "", collapsed: false, createdBy: input.actor.id,
+        createdAt: timestamp, updatedAt: timestamp, revision: 1,
+      } : undefined;
+      if (createdGroup) this.repository.createFlowWorkGroup(createdGroup);
+      const groupId = plan.group?.id ?? createdGroup?.id;
       const placedNodes: { nodeId: string; x: number; y: number }[] = [];
       for (const entry of preview.nodes) {
         if (entry.state === "unchanged") {
@@ -320,10 +407,14 @@ export class SourceStructureFlowSyncService {
           createdAt: timestamp, updatedAt: timestamp, revision: 1,
         };
         this.repository.createInvestigationNode(node);
-        const x = startX + placedNodes.length * 520, y = 140;
+        const { x, y } = plan.coordinates[placedNodes.length]!;
         this.repository.upsertBoardPosition({
           projectId: graph.projectId, entityType: "investigation_node", entityId: id,
           x, y, updatedBy: input.actor.id, updatedAt: timestamp,
+        });
+        if (groupId) this.repository.setFlowWorkGroupMembership({
+          projectId: graph.projectId, groupId, entityType: "investigation_node",
+          entityId: id, createdBy: input.actor.id, createdAt: timestamp,
         });
         placedNodes.push({ nodeId: id, x, y });
         nodeMap.set(entry.bindingId, id);
@@ -374,7 +465,7 @@ export class SourceStructureFlowSyncService {
       trusted?.assertCurrent();
       return { preview, createdNodes: nodeIds.length, createdRelationItems: itemIds.length,
         createdRelationLinks: linkIds.length, nodeIds, itemIds, linkIds,
-        placement: { mode: "right_of_existing" as const, placedNodes }, replayed: false };
+        placement: { mode: plan.mode, ...(groupId ? { groupId } : {}), placedNodes }, replayed: false };
     });
     return { ...execution.value, replayed: execution.replayed };
   }

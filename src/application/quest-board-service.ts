@@ -1122,6 +1122,22 @@ export class QuestBoardService {
     if (!node) throw new EntityNotFoundError("InvestigationNode", nodeId);
     return node;
   }
+  /** Bounded one-card read, including ungrouped cards, without hydrating the project Flow. */
+  getInvestigationNodeDetail(nodeId: string) {
+    const node = this.getInvestigationNode(nodeId);
+    const items = this.repository.listInvestigationNodeItems(nodeId);
+    const itemLinks = this.repository.listInvestigationNodeItemLinks(nodeId);
+    const position = this.repository.listBoardPositions(node.projectId)
+      .find(p => p.entityType === "investigation_node" && p.entityId === nodeId) ?? null;
+    const memberships = this.repository.listFlowWorkGroupMemberships(node.projectId)
+      .filter(m => m.entityType === "investigation_node" && m.entityId === nodeId);
+    const result = { node, items, itemLinks, position, memberships };
+    if (items.length > 128 || itemLinks.length > 128
+      || Buffer.byteLength(JSON.stringify(result), "utf8") > 64 * 1024) {
+      throw new RangeError("Investigation node detail exceeds 64 KiB/128 item limit");
+    }
+    return result;
+  }
 
   listInvestigationNodes(projectId: string): InvestigationNode[] {
     this.getProject(projectId);

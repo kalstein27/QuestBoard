@@ -18,6 +18,9 @@ const LONG_RUNNING_REQUEST_TIMEOUT_MS = 120_000;
 const CODE_MAP_READ_REQUEST_TIMEOUT_MS = 135_000;
 const DAEMON_CLIENT_HEADER = "x-questboard-daemon-client";
 const SOURCE_STRUCTURE_APPLY_TOOL = "questboard_apply_source_structure_flow_sync";
+const SOURCE_STRUCTURE_RELABEL_TOOL = "questboard_relabel_source_structure_flow";
+const isSourceStructureMutation = (name: string | undefined) =>
+  name === SOURCE_STRUCTURE_APPLY_TOOL || name === SOURCE_STRUCTURE_RELABEL_TOOL;
 const LONG_RUNNING_AGENT_TOOLS = new Set([
   "questboard_refresh_code_map",
   "questboard_capture_flow_view",
@@ -103,7 +106,7 @@ export class QuestBoardDaemonClient {
       { name, arguments: input },
       this.requestTimeoutMs(name),
       CODE_MAP_READ_AGENT_TOOLS.has(name),
-      name === SOURCE_STRUCTURE_APPLY_TOOL,
+      isSourceStructureMutation(name),
     );
     const payload = await response.json() as {
       result?: unknown;
@@ -112,7 +115,7 @@ export class QuestBoardDaemonClient {
     if (payload.error) {
       const code = typeof payload.error.code === "string" ? payload.error.code : "internal_error";
       const message = typeof payload.error.message === "string" ? payload.error.message : "QuestBoard daemon tool call failed";
-      const diagnostic = name === SOURCE_STRUCTURE_APPLY_TOOL && code === "source_structure_apply_unauthorized"
+      const diagnostic = isSourceStructureMutation(name) && code === "source_structure_apply_unauthorized"
         ? ` (client token: ${this.applyTokenDiagnostic().clientToken}; header sent: ${this.applyTokenDiagnostic().tokenHeaderSent}; check daemon status with questboard_get_code_map_runtime_settings)`
         : "";
       throw new QuestBoardRemoteToolError(code, message + diagnostic);
@@ -128,10 +131,10 @@ export class QuestBoardDaemonClient {
       try {
         const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs,
           tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool),
-          tool === SOURCE_STRUCTURE_APPLY_TOOL);
+          isSourceStructureMutation(tool));
         if (response.status === 204) return null;
         const body = await response.json() as { result?: { isError?: boolean; structuredContent?: Record<string, unknown> } };
-        if (tool === SOURCE_STRUCTURE_APPLY_TOOL && body.result?.isError === true) {
+        if (isSourceStructureMutation(tool) && body.result?.isError === true) {
           const structured = body.result.structuredContent ?? {};
           return { ...body, result: { ...body.result,
             structuredContent: { ...structured, clientApplyTokenDiagnostic: this.applyTokenDiagnostic() } } };

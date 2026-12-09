@@ -212,6 +212,73 @@ export class SqliteSourceStructureBindingStore {
       throw error;
     }
   }
+  /**
+   * Relabel previously attached Source Structure relations only. This deliberately
+   * does not touch source evidence, endpoints, node positions or memberships.
+   * Caller owns the outer idempotent SQLite transaction for apply mode.
+   */
+  relabelSelection(projectId: string, selectionKey: string,
+    labels: Readonly<Record<string, string>>, actor: { id: string; provider: string },
+    timestamp: string, apply: boolean) {
+    const selection = this.getSelection(projectId, selectionKey);
+    if (!selection) return fail("selection_not_found", "No existing Source Structure selection for this key");
+    const changes: Array<{ bindingId: string; itemId: string; linkId: string;
+      previousLabel: string; nextLabel: string; itemTitle: string }> = [];
+    for (const bindingId of selection.selectedRelationIds) {
+      const binding = this.getBinding(projectId, bindingId);
+      if (!binding || binding.entityType !== "relation" || binding.state !== "active"
+        || !binding.target.investigationItemId || !binding.target.investigationItemLinkId) {
+        return fail("protected_binding_conflict", "Selected relation binding is not an active owned target");
+      }
+      const label = binding.relationKind ? labels[binding.relationKind] : undefined;
+      if (label === undefined) continue;
+      const inspection = this.inspectTarget(binding);
+      if (!inspection.intact || inspection.manuallyChanged) {
+        return fail("manual_edit_conflict", "Relation item or link changed since binding; preserve user edits");
+      }
+      const item = this.db.prepare("SELECT * FROM investigation_items WHERE id = ?")
+        .get(binding.target.investigationItemId) as Row | undefined;
+      const link = this.db.prepare("SELECT * FROM investigation_item_links WHERE id = ? AND project_id = ?")
+        .get(binding.target.investigationItemLinkId, projectId) as Row | undefined;
+      if (!item || !link) return fail("target_missing", "Selected relation target no longer exists");
+      const oldTitle = String(item.title);
+      const countSuffix = " (" + binding.evidenceCount.toLocaleString("en-US") + ")";
+      const oldLinkLabel = String(link.label);
+      const oldLabel = oldLinkLabel.endsWith(countSuffix)
+        ? oldLinkLabel.slice(0, -countSuffix.length) : oldLinkLabel;
+      const titlePrefix = oldLabel + " → ";
+      if (!oldLabel || !oldTitle.startsWith(titlePrefix)) {
+        return fail("manual_edit_conflict", "Source Structure relation title format is no longer recognized");
+      }
+      const newTitle = label + " → " + oldTitle.slice(titlePrefix.length);
+      const newLinkLabel = label + countSuffix;
+      if (newTitle === oldTitle && newLinkLabel === String(link.label)) continue;
+      changes.push({ bindingId, itemId: String(item.id), linkId: String(link.id),
+        previousLabel: String(link.label), nextLabel: newLinkLabel, itemTitle: newTitle });
+    }
+    if (apply) for (const change of changes) {
+      const binding = this.getBinding(projectId, change.bindingId)!;
+      const current = this.db.prepare("SELECT revision FROM investigation_items WHERE id = ?")
+        .get(change.itemId) as Row | undefined;
+      if (!current) return fail("target_missing", "Selected relation item missing");
+      const update = this.db.prepare(`UPDATE investigation_items
+        SET title = ?, revision = revision + 1, updated_at = ?
+        WHERE id = ? AND revision = ?`)
+        .run(change.itemTitle, timestamp, change.itemId, Number(current.revision));
+      if (Number(update.changes) !== 1) return fail("target_revision_conflict", "Relation item changed during relabel");
+      this.db.prepare("UPDATE investigation_item_links SET label = ? WHERE id = ? AND project_id = ?")
+        .run(change.nextLabel, change.linkId, projectId);
+      const nextBaseline = this.targetBaseline(projectId, "relation", binding.target);
+      const saved = this.db.prepare(`UPDATE source_structure_bindings
+        SET baseline_json = ?, revision = revision + 1,
+          last_actor_id = ?, last_actor_provider = ?, last_synced_at = ?
+        WHERE project_id = ? AND binding_id = ? AND revision = ?`)
+        .run(JSON.stringify(nextBaseline), actor.id, actor.provider, timestamp,
+          projectId, binding.bindingId, binding.revision);
+      if (Number(saved.changes) !== 1) return fail("binding_revision_conflict", "Source binding changed during relabel");
+    }
+    return { projectId, selectionKey, changed: changes.length, changes };
+  }
 
   private targetBaseline(
     projectId: string, type: "node" | "relation", target: SourceStructureTarget,

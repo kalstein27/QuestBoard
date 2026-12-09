@@ -207,6 +207,7 @@ export async function runQuestBoardCli(
       case "source-structure-preview":
         result = await execute("questboard_preview_source_structure_flow_sync",
           { ...sourceStructureFlags(parsed.flags),
+            ...sourceStructurePlacementFlags(parsed.flags),
             ...(parsed.flags.has("summary-only") ? { summaryOnly: true } : {}) });
         break;
       case "source-structure-apply": {
@@ -223,12 +224,32 @@ export async function runQuestBoardCli(
         }
         result = await execute("questboard_apply_source_structure_flow_sync", {
           ...sourceStructureFlags(parsed.flags),
+          ...sourceStructurePlacementFlags(parsed.flags),
           expectedSelectionFingerprint: requiredFlag(parsed.flags, "selection-fingerprint"),
           expectedSelectionRevision: newSelection ? null : requiredPositiveIntegerFlag(parsed.flags, "selection-revision"),
           ...(parsed.flags.has("include-preview") ? { includePreview: true } : {}),
           ...(parsed.flags.has("relation-labels")
             ? { relationLabels: JSON.parse(requiredFlag(parsed.flags, "relation-labels")) as unknown } : {}),
           actor, requestId: requiredFlag(parsed.flags, "request-id"), approved: true,
+        });
+        break;
+      }
+      case "flow-node":
+        result = await execute("questboard_get_investigation_node",
+          { nodeId: positional(parsed.positionals, 1, "node id") });
+        break;
+      case "source-structure-relabel": {
+        const mode = parsed.flags.get("mode") ?? "preview";
+        if (!["preview", "apply"].includes(mode)) throw new TypeError("--mode must be preview or apply");
+        if (mode === "apply" && (!parsed.flags.has("approved") || !parsed.flags.has("request-id"))) {
+          throw new TypeError("Relabel apply requires --approved and --request-id");
+        }
+        result = await execute("questboard_relabel_source_structure_flow", {
+          projectId: requiredFlag(parsed.flags, "project"),
+          selectionKey: requiredFlag(parsed.flags, "selection-key"),
+          mode, relationLabels: JSON.parse(requiredFlag(parsed.flags, "relation-labels")) as unknown,
+          ...(mode === "apply" ? { approved: true, actor,
+            requestId: requiredFlag(parsed.flags, "request-id") } : {}),
         });
         break;
       }
@@ -322,6 +343,16 @@ function sourceStructureFlags(flags: Map<string, string>): Record<string, unknow
     expectedSourceIndexedAt: requiredFlag(flags, "indexed-at"),
   });
 }
+function sourceStructurePlacementFlags(flags: Map<string, string>): Record<string, unknown> {
+  const hasX = flags.has("anchor-x"), hasY = flags.has("anchor-y");
+  if (hasX !== hasY) throw new TypeError("--anchor-x and --anchor-y must be used together");
+  return compact({
+    anchor: hasX ? { x: Number(requiredFlag(flags, "anchor-x")),
+      y: Number(requiredFlag(flags, "anchor-y")) } : undefined,
+    groupId: flags.get("group-id"),
+    createGroup: flags.has("create-group") ? { title: requiredFlag(flags, "create-group") } : undefined,
+  });
+}
 
 function checkpointClearableFlag(
   flags: Map<string, string>,
@@ -383,6 +414,9 @@ function helpText(): string {
     "  source-structure-candidates --project ID [--offset N --limit N --path-prefix RELATIVE --snapshot PIN --indexed-at TIME]",
     "  source-structure-preview --project ID --selection-key KEY --subsystems ID[,ID] --snapshot PIN --indexed-at TIME [--anchors ID[,ID] --relations ID[,ID] --offset N --limit N --path-prefix RELATIVE --summary-only]",
     "  source-structure-apply (same selection flags) --selection-fingerprint SHA256 (--new-selection | --selection-revision N) --approved --request-id ID [--include-preview] [--relation-labels JSON]",
+    "    Placement: [--anchor-x NUMBER --anchor-y NUMBER | --group-id ID | --create-group TITLE]. Use matching options for preview/apply.",
+    "  source-structure-relabel --project ID --selection-key KEY --relation-labels JSON [--mode preview|apply] [--approved --request-id ID]",
+    "  flow-node NODE_ID  (one node, its item descriptions and outbound links)",
     "  Source Structure apply additionally requires a separately authenticated daemon-side permission. CLI --actor-* flags alone are never authorization.",
     "",
     "  Mutations generate an idempotency request id automatically. Use --request-id ID only to replay/debug an exact request.",

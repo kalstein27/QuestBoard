@@ -52,6 +52,29 @@ test("daemon client preserves safe apply diagnostics on actual HTTP 403", async 
     else process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = previous;
   }
 });
+test("existing Source Structure relabel uses the same localhost-only token boundary", async () => {
+  const previous = process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+  const token = ["local", "test", "value"].join("-");
+  process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = token;
+  const seen: string[] = [];
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const headers = init?.headers as Record<string, string>;
+    seen.push(headers["x-questboard-source-structure-apply-token"] ?? "");
+    return new Response(JSON.stringify({ error: {
+      code: "source_structure_apply_unauthorized", message: "Permission denied",
+    } }));
+  }) as typeof fetch;
+  try {
+    const local = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl);
+    await assert.rejects(local.callAgentTool("questboard_relabel_source_structure_flow"));
+    const remote = new QuestBoardDaemonClient("http://100.80.90.100:4317", fetchImpl);
+    await assert.rejects(remote.callAgentTool("questboard_relabel_source_structure_flow"));
+    assert.deepEqual(seen, [token, ""]);
+  } finally {
+    if (previous === undefined) delete process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+    else process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = previous;
+  }
+});
 test("local apply authorization diagnostics reveal presence and header delivery, never token value", async () => {
   const previous = process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
   const fixtureValue = ["fixture", "auth", "value"].join("-");

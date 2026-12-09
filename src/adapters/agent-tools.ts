@@ -93,7 +93,7 @@ import {
   type SourceStructureApplyAuthority,
 } from "../application/source-structure-channel.js";
 import { SourceStructureSelectionError } from "../application/source-structure-sync-graph.js";
-import { sourceStructurePreviewOptions, sourceStructureApplyOptions } from "../application/source-structure-channel.js";
+import { sourceStructurePreviewOptions, sourceStructureApplyOptions, sourceStructurePlacementOptions } from "../application/source-structure-channel.js";
 import { SourceStructureBindingConflict } from "../application/source-structure-binding.js";
 
 
@@ -620,6 +620,12 @@ export const QUESTBOARD_AGENT_TOOLS = [
       properties: { projectId: { type: "string", minLength: 1 } },
       required: ["projectId"],
     },
+  },
+  {
+    name: "questboard_get_investigation_node",
+    description: "Read one Investigation/Source Structure Flow node, its item descriptions and outbound links without reading the full project graph; supports ungrouped nodes.",
+    inputSchema: { type: "object", additionalProperties: false,
+      properties: { nodeId: { type: "string", minLength: 1 } }, required: ["nodeId"] },
   },
   {
     name: "questboard_list_flow_work_groups",
@@ -1445,6 +1451,11 @@ export const QUESTBOARD_AGENT_TOOLS = [
         selectedRelationIds: { type: "array", maxItems: 24,
           uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 512 } },
         summaryOnly: { type: "boolean" },
+        anchor: { type: "object", additionalProperties: false, required: ["x", "y"],
+          properties: { x: { type: "number" }, y: { type: "number" } } },
+        groupId: { type: "string", minLength: 1, maxLength: 128 },
+        createGroup: { type: "object", additionalProperties: false, required: ["title"],
+          properties: { title: { type: "string", minLength: 1, maxLength: 120 } } },
         expectedSnapshotId: { type: "string", minLength: 1, maxLength: 256 },
         expectedSourceIndexedAt: { type: "string", minLength: 1, maxLength: 128 },
       },
@@ -1478,12 +1489,34 @@ export const QUESTBOARD_AGENT_TOOLS = [
         approved: { const: true },
         includePreview: { type: "boolean" },
         relationLabels: { type: "object", additionalProperties: { type: "string", minLength: 1, maxLength: 64 }, maxProperties: 12 },
+        anchor: { type: "object", additionalProperties: false, required: ["x", "y"],
+          properties: { x: { type: "number" }, y: { type: "number" } } },
+        groupId: { type: "string", minLength: 1, maxLength: 128 },
+        createGroup: { type: "object", additionalProperties: false, required: ["title"],
+          properties: { title: { type: "string", minLength: 1, maxLength: 120 } } },
         requestId: { type: "string", minLength: 8, maxLength: 128 },
         actor: actorSchema,
       },
       required: ["projectId", "selectionKey", "selectedSubsystemIds", "expectedSnapshotId",
         "expectedSourceIndexedAt", "expectedSelectionFingerprint",
         "expectedSelectionRevision", "approved", "requestId", "actor"],
+    },
+  },
+  {
+    name: "questboard_relabel_source_structure_flow",
+    description: "Preview or explicitly apply display-label-only changes to existing Source Structure relation items/links under one selectionKey. No Code Map graph download, relinking, layout changes or ownership takeover. Apply requires the same transport authentication as Source Structure apply.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        projectId: { type: "string", minLength: 1 },
+        selectionKey: { type: "string", minLength: 1, maxLength: 512 },
+        mode: { type: "string", enum: ["preview", "apply"] },
+        relationLabels: { type: "object", minProperties: 1, maxProperties: 12,
+          additionalProperties: { type: "string", minLength: 1, maxLength: 64 } },
+        approved: { const: true }, requestId: { type: "string", minLength: 8, maxLength: 128 },
+        actor: actorSchema,
+      },
+      required: ["projectId", "selectionKey", "mode", "relationLabels"],
     },
   },
   {
@@ -1748,6 +1781,8 @@ export function executeQuestBoardAgentTool(
       return { deleted: true };
     case "questboard_get_investigation_graph":
       return service.getInvestigationGraph(requireString(args, "projectId"));
+    case "questboard_get_investigation_node":
+      return service.getInvestigationNodeDetail(requireString(args, "nodeId"));
     case "questboard_list_flow_work_groups":
       return agentListPage("groups", service.listFlowWorkGroups(requireString(args, "projectId")).map(group => ({
         id: group.id, ...compactTitle(group.title), parentGroupId: group.parentGroupId,
@@ -2361,6 +2396,7 @@ export function executeQuestBoardAgentTool(
     case "questboard_preview_source_structure_flow_sync": {
       const selection = sourceStructureChannelSelection(args);
       const view = sourceStructurePreviewOptions(args);
+      const placement = sourceStructurePlacementOptions(args);
       const shape = (preview: import("../application/source-structure-flow-sync.js").SourceStructureFlowPreview) =>
         view.summaryOnly ? compactSourceStructurePreview(preview) : preview;
       service.getProject(selection.projectId);
@@ -2369,17 +2405,18 @@ export function executeQuestBoardAgentTool(
       if (codeMap.isolatedReadsEnabled) {
         return codeMap.sourceStructurePreviewGraphAsync(selection.projectId, selection, context.readAbortSignal)
           .then((graph) => ({
-            preview: shape(sync.previewTrustedProjection(selection.projectId, selection.selectionKey, graph)),
+            preview: shape(sync.previewTrustedProjection(selection.projectId, selection.selectionKey, graph, placement)),
           }));
       }
       const pinned = resolveSourceStructureSelection(codeMap, selection);
       return {
-        preview: shape(sync.preview(selection.projectId, selection.selectionKey, pinned)),
+        preview: shape(sync.preview(selection.projectId, selection.selectionKey, pinned, placement)),
       };
     }
     case "questboard_apply_source_structure_flow_sync": {
       const selection = sourceStructureChannelSelection(args);
       const view = sourceStructureApplyOptions(args);
+      const placement = sourceStructurePlacementOptions(args);
       const shape = (result: import("../application/source-structure-flow-sync.js").SourceStructureApplyResult) => {
         if (view.includePreview) return result;
         const { preview: _preview, ...summary } = result;
@@ -2404,7 +2441,8 @@ export function executeQuestBoardAgentTool(
               selection: pinned,
               expectedSnapshotId: selection.expectedSnapshotId,
               expectedSourceIndexedAt: selection.expectedSourceIndexedAt,
-              ...fields, actor, ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
+              ...fields, actor, placement,
+              ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
             }, { graph, assertCurrent })) };
           });
       }
@@ -2415,9 +2453,24 @@ export function executeQuestBoardAgentTool(
           selection: pinned,
           expectedSnapshotId: selection.expectedSnapshotId,
           expectedSourceIndexedAt: selection.expectedSourceIndexedAt,
-          ...fields, actor, ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
+          ...fields, actor, placement,
+          ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
         })),
       };
+    }
+    case "questboard_relabel_source_structure_flow": {
+      const projectId = requireString(args, "projectId");
+      const selectionKey = requireString(args, "selectionKey");
+      const labels = sourceStructureApplyOptions(args).relationLabels;
+      if (!labels || !Object.keys(labels).length) throw new TypeError("relationLabels must not be empty");
+      const sync = requireSourceStructureFlowSync(context);
+      const mode = requireEnum(args, "mode", ["preview", "apply"] as const);
+      if (mode === "preview") return { preview: sync.previewRelabel(projectId, selectionKey, labels) };
+      if (args.approved !== true) throw new TypeError("Relabel requires approved:true");
+      const actor = sourceStructureApplyActor(context.sourceStructureApplyAuthority,
+        projectId, requireActor(args));
+      return { result: sync.applyRelabel({ projectId, selectionKey, relationLabels: labels,
+        approved: true, actor, requestId: requireString(args, "requestId") }) };
     }
     case "questboard_preview_code_map_investigation_sync": {
       const sync = requireCodeMapInvestigationSyncService(context);

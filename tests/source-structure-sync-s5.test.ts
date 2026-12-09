@@ -264,6 +264,84 @@ test("S5 summary-only preview and default apply omit evidence and repeated previ
     assert.ok(JSON.stringify(result).length < JSON.stringify(full.preview).length);
   });
 });
+test("S5 bounded ungrouped node lookup exposes representative calls without full Flow graph", async () => {
+  await fixture(async ctx => {
+    const p = prepare(ctx, "single-node-lookup");
+    const created = (executeQuestBoardAgentTool(authorize(ctx),
+      "questboard_apply_source_structure_flow_sync",
+      applyFields(p, "s5-node-detail-apply")) as any).result;
+    const withItems = created.nodeIds.find((nodeId: string) =>
+      ctx.repository.listInvestigationNodeItems(nodeId).length > 0);
+    assert.ok(withItems);
+    const result = await mcpCall(ctx.runtime, "questboard_get_investigation_node",
+      { nodeId: withItems });
+    assert.notEqual(result.isError, true);
+    assert.equal(result.body.node.id, withItems);
+    assert.equal(result.body.memberships.length, 0);
+    assert.equal(result.body.position.entityId, withItems);
+    assert.ok(result.body.items.some((item: any) => item.description.includes("Representative calls:")));
+    assert.ok(result.body.itemLinks.length > 0);
+    assert.equal(result.body.tasks, undefined);
+    assert.ok(JSON.stringify(result.body).length < 64 * 1024);
+  });
+});
+test("S5 relabel preview is read-only and authorized apply only changes attached labels", async () => {
+  await fixture(ctx => {
+    const p = prepare(ctx, "mcp-existing-labels");
+    const created = (executeQuestBoardAgentTool(authorize(ctx),
+      "questboard_apply_source_structure_flow_sync",
+      applyFields(p, "s5-existing-labels-initial")) as any).result;
+    const args = { projectId: ctx.projectId, selectionKey: p.args.selectionKey,
+      relationLabels: { calls: "부름" }, mode: "preview" };
+    const preview = tool<any>(ctx, "questboard_relabel_source_structure_flow", args);
+    assert.equal(preview.preview.changed, 2);
+    assert.ok(ctx.repository.listInvestigationItemLinks(ctx.projectId).every(link => link.label === "calls (1)"));
+    assert.throws(() => tool(ctx, "questboard_relabel_source_structure_flow", {
+      ...args, mode: "apply", actor, approved: true, requestId: "s5-relabel-no-authority",
+    }), (error: unknown) => error instanceof Error && "code" in error
+      && error.code === "source_structure_apply_unauthorized");
+    const applied = executeQuestBoardAgentTool(authorize(ctx), "questboard_relabel_source_structure_flow", {
+      ...args, mode: "apply", actor, approved: true, requestId: "s5-relabel-authorized",
+    }) as any;
+    assert.equal(applied.result.changed, 2);
+    assert.equal(applied.result.replayed, false);
+    const replay = executeQuestBoardAgentTool(authorize(ctx), "questboard_relabel_source_structure_flow", {
+      ...args, mode: "apply", actor, approved: true, requestId: "s5-relabel-authorized",
+    }) as any;
+    assert.equal(replay.result.replayed, true);
+    assert.ok(ctx.repository.listInvestigationItemLinks(ctx.projectId).every(link => link.label === "부름 (1)"));
+    assert.deepEqual(created.nodeIds.slice().sort(),
+      ctx.repository.listInvestigationNodes(ctx.projectId).map(n => n.id).sort());
+  });
+});
+test("S5 HTTP relabel preview stays public-read while applying needs transport authority", async () => {
+  await fixture(async ctx => {
+    const p = prepare(ctx, "s5-http-existing-labels");
+    executeQuestBoardAgentTool(authorize(ctx), "questboard_apply_source_structure_flow_sync",
+      applyFields(p, "s5-http-relabel-first"));
+    const h = await http(ctx, true);
+    try {
+      const args = { selectionKey: p.args.selectionKey,
+        relationLabels: { calls: "호출" }, mode: "preview" };
+      const path = route(ctx.projectId, "relabel");
+      const preview = await h.post(path, args);
+      assert.equal(preview.status, 200);
+      assert.equal(preview.body.preview.changed, 2);
+      const mutation = { ...args, mode: "apply", approved: true };
+      const headers = {
+        "x-questboard-actor-id": actor.id, "x-questboard-actor-provider": actor.provider,
+        "x-questboard-request-id": "s5-http-relabel-auth",
+      };
+      const denied = await h.post(path, mutation, headers);
+      assert.equal(denied.status, 403);
+      assert.equal(denied.body.error.code, "source_structure_apply_unauthorized");
+      const accepted = await h.post(path, mutation,
+        { ...headers, "x-s5-fixture-auth": "trusted-session" });
+      assert.equal(accepted.status, 200);
+      assert.equal(accepted.body.result.changed, 2);
+    } finally { await h.close(); }
+  });
+});
 test("S5 CLI compact preview and explicitly requested full apply preview preserve labels and pins", async () => {
   await fixture(async (ctx) => {
     const p = prepare(ctx, "s5-cli-compact-v2");

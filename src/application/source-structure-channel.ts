@@ -240,6 +240,43 @@ export function sourceStructurePreviewOptions(raw: unknown): { summaryOnly: bool
     return denied("source_structure_bad_request", "summaryOnly must be a boolean");
   return { summaryOnly: args.summaryOnly === true };
 }
+export interface SourceStructurePlacementInput {
+  anchor?: { x: number; y: number };
+  groupId?: string;
+  createGroup?: { title: string };
+}
+export function sourceStructurePlacementOptions(raw: unknown): SourceStructurePlacementInput {
+  const args = sourceStructureObject(raw);
+  const placement: SourceStructurePlacementInput = {};
+  if (args.anchor !== undefined) {
+    const anchor = args.anchor;
+    if (!anchor || typeof anchor !== "object" || Array.isArray(anchor)) {
+      return denied("source_structure_bad_request", "anchor must be a coordinate pair");
+    }
+    const coords = anchor as Record<string, unknown>;
+    if (Object.keys(coords).some(key => key !== "x" && key !== "y")
+      || typeof coords.x !== "number" || typeof coords.y !== "number"
+      || !Number.isFinite(coords.x) || !Number.isFinite(coords.y)
+      || Math.abs(coords.x) > 1_000_000 || Math.abs(coords.y) > 1_000_000) {
+      return denied("source_structure_bad_request", "anchor.x/y must be finite coordinates within ±1000000");
+    }
+    placement.anchor = { x: coords.x, y: coords.y };
+  }
+  if (args.groupId !== undefined) placement.groupId = text(args.groupId, "groupId", 128);
+  if (args.createGroup !== undefined) {
+    if (!args.createGroup || typeof args.createGroup !== "object" || Array.isArray(args.createGroup))
+      return denied("source_structure_bad_request", "createGroup must contain a title");
+    const group = args.createGroup as Record<string, unknown>;
+    if (Object.keys(group).some(key => key !== "title"))
+      return denied("source_structure_bad_request", "createGroup only supports title");
+    placement.createGroup = { title: text(group.title, "createGroup.title", 120) };
+  }
+  if (placement.groupId && placement.createGroup)
+    return denied("source_structure_bad_request", "Choose groupId or createGroup, not both");
+  if (placement.groupId && placement.anchor)
+    return denied("source_structure_bad_request", "Use groupId without anchor; the group determines its own origin");
+  return placement;
+}
 export function sourceStructureApplyOptions(raw: unknown): {
   includePreview: boolean; relationLabels?: Record<string, string>;
 } {

@@ -92,6 +92,7 @@ export interface QuestBoardRepository {
 
   createInvestigationItemLink(link: InvestigationItemLink): void;
   listInvestigationItemLinks(projectId: string): InvestigationItemLink[];
+  listInvestigationNodeItemLinks(nodeId: string): InvestigationItemLink[];
   deleteInvestigationItemLink(linkId: string): void;
 
   createInvestigationItemTaskLink(link: InvestigationItemTaskLink): InvestigationItemTaskLink;
