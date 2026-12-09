@@ -51,6 +51,8 @@ export interface SourceStructureFlowPreview {
   warnings: string[];
   /** These are honest layout facts; unplaced new nodes have no collision-free coordinates yet. */
   placement: {
+    mode: "right_of_existing";
+    estimatedFirstNode: { x: number; y: number };
     existingPlacedNodes: number;
     existingFlowGroups: number;
     proposedGroupId: null;
@@ -72,6 +74,8 @@ export interface SourceStructureApplyInput {
   actor: ActorRef;
   /** Distinct acknowledgement of the exact preview; never a default. */
   approved: true;
+  /** Optional human-readable relation labels; canonical kind stays unchanged. */
+  relationLabels?: Readonly<Record<string, string>>;
 }
 export interface SourceStructureApplyResult {
   preview: SourceStructureFlowPreview;
@@ -81,6 +85,7 @@ export interface SourceStructureApplyResult {
   nodeIds: string[];
   itemIds: string[];
   linkIds: string[];
+  placement: { mode: "right_of_existing"; placedNodes: { nodeId: string; x: number; y: number }[] };
   replayed: boolean;
 }
 const fingerprint = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
@@ -101,6 +106,16 @@ export class SourceStructureFlowSyncService {
     private readonly now: () => string = () => new Date().toISOString(),
     private readonly newId: () => string = randomUUID,
   ) {}
+  /** Conservative world-space placement; this deliberately does not move any existing entity. */
+  private placementOrigin(projectId: string) {
+    const positions = this.repository.listBoardPositions(projectId);
+    const groups = this.repository.listFlowWorkGroups(projectId);
+    const rightEdge = Math.max(0, ...positions.map(position => position.x + 460),
+      ...groups.map(group => group.x + group.width));
+    return { x: Math.ceil((rightEdge + 120) / 20) * 20, y: 140,
+      positionsCount: positions.filter(position => position.entityType === "investigation_node").length,
+      groupCount: groups.length };
+  }
 
   private derive(projectId: string, selection: SourceStructureSelection): SourceStructureSyncGraph {
     if (!this.repository.getProject(projectId)) deny("project_not_found", "Unknown project");
@@ -216,16 +231,18 @@ export class SourceStructureFlowSyncService {
       warnings.push("Review protected bindings; apply refuses unresolved conflicts");
     for (const node of nodes) if (!relations.some((r) => r.fromBindingId === node.bindingId || r.toBindingId === node.bindingId))
       warnings.push("Isolated selected source node: " + node.bindingId);
+    const origin = this.placementOrigin(graph.projectId);
     const placement = {
-      existingPlacedNodes: this.repository.listBoardPositions(graph.projectId)
-        .filter((item) => item.entityType === "investigation_node").length,
-      existingFlowGroups: this.repository.listFlowWorkGroups(graph.projectId).length,
+      mode: "right_of_existing" as const,
+      estimatedFirstNode: { x: origin.x, y: origin.y },
+      existingPlacedNodes: origin.positionsCount,
+      existingFlowGroups: origin.groupCount,
       proposedGroupId: null,
       newNodesUnplaced: nodes.filter((node) => node.state === "create").length,
       overlapRisk: "unknown_until_flow_layout" as const,
     };
     if (placement.newNodesUnplaced) warnings.push(
-      "New Flow nodes have no assigned coordinates/group; check placement and overlap in the Flow layout before applying");
+      "Apply will place new cards to the right of existing groups/cards. These estimated coordinates are not browser-measured.");
     // Even a valid marker is not permission to claim an unbound manual target.
     return { projectId: graph.projectId, snapshotId: graph.snapshotId,
       sourceIndexedAt: graph.sourceIndexedAt, selectionFingerprint: graph.selectionFingerprint,
@@ -254,7 +271,8 @@ export class SourceStructureFlowSyncService {
       fingerprint: fingerprint({ projectId: input.projectId, selectionKey: input.selectionKey,
         selection: input.selection, snapshotId: input.expectedSnapshotId,
         indexedAt: input.expectedSourceIndexedAt, fingerprint: input.expectedSelectionFingerprint,
-        revision: input.expectedSelectionRevision, actor: input.actor }),
+        revision: input.expectedSelectionRevision, actor: input.actor,
+        relationLabels: input.relationLabels ?? {} }),
     };
     if (trusted && (trusted.graph.projectId !== input.projectId
       || trusted.graph.snapshotId !== input.expectedSnapshotId
@@ -282,6 +300,11 @@ export class SourceStructureFlowSyncService {
       const nodeMap = new Map<string, string>();
       const writes: SourceStructureWrite[] = [];
       const nodeIds: string[] = [], itemIds: string[] = [], linkIds: string[] = [];
+      // Place new cards outside the current scene, never moving existing manual
+      // positions or groups. A single horizontal row avoids inter-new-card overlap
+      // even when one card contains many relation items.
+      const startX = this.placementOrigin(graph.projectId).x;
+      const placedNodes: { nodeId: string; x: number; y: number }[] = [];
       for (const entry of preview.nodes) {
         if (entry.state === "unchanged") {
           if (!entry.targetId) deny("missing_owned_target", "Existing node binding is missing target");
@@ -297,6 +320,12 @@ export class SourceStructureFlowSyncService {
           createdAt: timestamp, updatedAt: timestamp, revision: 1,
         };
         this.repository.createInvestigationNode(node);
+        const x = startX + placedNodes.length * 520, y = 140;
+        this.repository.upsertBoardPosition({
+          projectId: graph.projectId, entityType: "investigation_node", entityId: id,
+          x, y, updatedBy: input.actor.id, updatedAt: timestamp,
+        });
+        placedNodes.push({ nodeId: id, x, y });
         nodeMap.set(entry.bindingId, id);
         nodeIds.push(id);
         writes.push({ bindingId: entry.bindingId, target: { investigationNodeId: id }, expectedRevision: null });
@@ -307,16 +336,27 @@ export class SourceStructureFlowSyncService {
         const from = nodeMap.get(sourceRel.from), to = nodeMap.get(sourceRel.to);
         if (!from || !to) deny("relation_endpoint_missing", "An unselected or detached endpoint cannot be linked");
         const id = this.newId(), linkId = this.newId();
+        const count = sourceRel.sourceRelationCount.toLocaleString("en-US");
+        const label = input.relationLabels?.[sourceRel.kind] ?? sourceRel.kind;
+        const samples = sourceRel.evidence.slice(0, 3).map((sample) => {
+          const fromName = sample.fromSymbolName ?? sample.fromRawNodeId;
+          const toName = sample.toSymbolName ?? sample.toRawNodeId;
+          const where = sample.sourceLocation
+            ? ` (${sample.sourceLocation.path}:${sample.sourceLocation.startLine ?? "?"})`
+            : "";
+          return `${fromName} → ${toName}${where}`;
+        });
         const item: InvestigationItem = {
-          id, nodeId: from, title: sourceRel.kind + " → " + graph.nodes.find((n) => n.id === sourceRel.to)!.title,
-          description: "Source Structure directed " + sourceRel.kind + "; raw facts: " + sourceRel.rawRelationIds.join(", "),
+          id, nodeId: from, title: label + " → " + graph.nodes.find((n) => n.id === sourceRel.to)!.title + " (" + count + ")",
+          description: "Source Structure " + sourceRel.kind + "; evidence count: " + count
+            + (samples.length ? "\nRepresentative calls:\n" + samples.join("\n") : ""),
           sortOrder: this.repository.listInvestigationNodeItems(from).length,
           createdAt: timestamp, updatedAt: timestamp, revision: 1,
         };
         this.repository.createInvestigationItem(item);
         const link: InvestigationItemLink = {
           id: linkId, projectId: graph.projectId, fromItemId: id, toNodeId: to,
-          label: sourceRel.kind, kind: "source-structure/" + sourceRel.kind,
+          label: label + " (" + count + ")", kind: "source-structure/" + sourceRel.kind,
           createdBy: input.actor.id, createdAt: timestamp,
         };
         this.repository.createInvestigationItemLink(link);
@@ -333,7 +373,8 @@ export class SourceStructureFlowSyncService {
       // throw before SQLite commit so none of the Flow writes survive.
       trusted?.assertCurrent();
       return { preview, createdNodes: nodeIds.length, createdRelationItems: itemIds.length,
-        createdRelationLinks: linkIds.length, nodeIds, itemIds, linkIds, replayed: false };
+        createdRelationLinks: linkIds.length, nodeIds, itemIds, linkIds,
+        placement: { mode: "right_of_existing" as const, placedNodes }, replayed: false };
     });
     return { ...execution.value, replayed: execution.replayed };
   }

@@ -76,6 +76,7 @@ export interface QuestBoardHttpServerOptions {
   codeMapService?: CodeMapService;
   codeMapInvestigationSyncService?: CodeMapInvestigationSyncService;
   sourceStructureFlowSyncService?: SourceStructureFlowSyncService;
+  sourceStructureApplyTokenState?: "configured" | "unset";
   /** Must authenticate the actual request and project. Actor headers alone do not grant access. */
   authorizeSourceStructureApply?: (
     request: IncomingMessage, projectId: string, claimedActor: ActorRef,
@@ -168,6 +169,8 @@ async function handleRequest(
             ...(options.sourceStructureFlowSyncService
               ? { sourceStructureFlowSyncService: options.sourceStructureFlowSyncService }
               : {}),
+            ...(options.sourceStructureApplyTokenState
+              ? { sourceStructureApplyTokenState: options.sourceStructureApplyTokenState } : {}),
             ...(options.authorizeSourceStructureApply
               ? { sourceStructureApplyAuthority: (projectId: string, claimed: ActorRef) =>
                 options.authorizeSourceStructureApply!(request, projectId, claimed) }
@@ -204,6 +207,8 @@ async function handleRequest(
         ...(options.sourceStructureFlowSyncService
           ? { sourceStructureFlowSyncService: options.sourceStructureFlowSyncService }
           : {}),
+        ...(options.sourceStructureApplyTokenState
+          ? { sourceStructureApplyTokenState: options.sourceStructureApplyTokenState } : {}),
         ...(options.authorizeSourceStructureApply
           ? { sourceStructureApplyAuthority: (projectId: string, claimed: ActorRef) =>
             options.authorizeSourceStructureApply!(request, projectId, claimed) }

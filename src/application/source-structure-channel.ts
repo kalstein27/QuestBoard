@@ -233,6 +233,29 @@ export function sourceStructureApplyActor(
   }
   return trusted;
 }
+/** Presentation options never grant apply authority or alter pinned source facts. */
+export function sourceStructurePreviewOptions(raw: unknown): { summaryOnly: boolean } {
+  const args = sourceStructureObject(raw);
+  if (args.summaryOnly !== undefined && typeof args.summaryOnly !== "boolean")
+    return denied("source_structure_bad_request", "summaryOnly must be a boolean");
+  return { summaryOnly: args.summaryOnly === true };
+}
+export function sourceStructureApplyOptions(raw: unknown): {
+  includePreview: boolean; relationLabels?: Record<string, string>;
+} {
+  const args = sourceStructureObject(raw);
+  if (args.includePreview !== undefined && typeof args.includePreview !== "boolean")
+    return denied("source_structure_bad_request", "includePreview must be a boolean");
+  if (args.relationLabels === undefined) return { includePreview: args.includePreview === true };
+  if (!args.relationLabels || typeof args.relationLabels !== "object"
+    || Array.isArray(args.relationLabels))
+    return denied("source_structure_bad_request", "relationLabels must be an object");
+  const labels = Object.entries(args.relationLabels);
+  if (labels.length > 12 || labels.some(([kind]) => !/^[a-z_]{1,32}$/.test(kind)))
+    return denied("source_structure_bad_request", "relationLabels has too many or invalid relation kinds");
+  return { includePreview: args.includePreview === true,
+    relationLabels: Object.fromEntries(labels.map(([kind, value]) => [kind, text(value, "relationLabels." + kind, 64)])) };
+}
 export function sourceStructureApplyRequestFields(raw: unknown): {
   approved: true; requestId: string; expectedSelectionFingerprint: string;
   expectedSelectionRevision: number | null;

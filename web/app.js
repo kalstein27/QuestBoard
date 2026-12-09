@@ -2711,7 +2711,7 @@ function renderSourceStructure() {
   if (selection.subsystemPage?.truncated) warnings.push("More source directories exist on other pages of this snapshot.");
   if (preview.placement) warnings.push(
     `Existing Flow: ${preview.placement.existingPlacedNodes ?? 0} positioned nodes, ${preview.placement.existingFlowGroups ?? 0} groups. `
-    + `${preview.placement.newNodesUnplaced ?? 0} new nodes have no coordinates or group yet; overlap risk is not verified.`);
+    + `${preview.placement.newNodesUnplaced ?? 0} new cards will be placed to the right starting near (${preview.placement.estimatedFirstNode?.x ?? "?"}, ${preview.placement.estimatedFirstNode?.y ?? "?"}); browser overlap is not verified.`);
   for (const warning of new Set(warnings)) notices.append(node("p", "source-structure-warning", warning));
   result.append(notices);
   const rows = node("div", "code-map-sync-list");

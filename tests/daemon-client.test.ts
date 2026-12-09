@@ -28,6 +28,71 @@ test("daemon client auto-discovers the active Tailnet address", () => {
 test("daemon client falls back to localhost when Tailnet is unavailable", () => {
   assert.equal(resolveQuestBoardDaemonUrl({}, null), "http://127.0.0.1:4317");
 });
+test("daemon client preserves safe apply diagnostics on actual HTTP 403", async () => {
+  const previous = process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+  const fixtureValue = ["local", "fixture", "token"].join("-");
+  process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = fixtureValue;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", (async (
+    _url: string | URL | Request, init?: RequestInit,
+  ) => {
+    assert.equal((init?.headers as Record<string, string>)["x-questboard-source-structure-apply-token"], fixtureValue);
+    return new Response(JSON.stringify({ error: {
+      code: "source_structure_apply_unauthorized", message: "Not authorized",
+    } }), { status: 403, headers: { "content-type": "application/json" } });
+  }) as typeof fetch);
+  try {
+    await assert.rejects(client.callAgentTool("questboard_apply_source_structure_flow_sync"),
+      (error: unknown) => error instanceof Error
+        && "code" in error && error.code === "source_structure_apply_unauthorized"
+        && error.message.includes("client token: configured")
+        && error.message.includes("header sent: true")
+        && !error.message.includes(fixtureValue));
+  } finally {
+    if (previous === undefined) delete process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+    else process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = previous;
+  }
+});
+test("local apply authorization diagnostics reveal presence and header delivery, never token value", async () => {
+  const previous = process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+  const fixtureValue = ["fixture", "auth", "value"].join("-");
+  const seen: Array<Record<string, string>> = [];
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    seen.push(init?.headers as Record<string, string>);
+    if (String(init?.body).includes("mcp-proxy")) throw new Error("Unexpected payload");
+    if (String(init?.body).includes("sessionId")) return new Response(JSON.stringify({
+      jsonrpc: "2.0", id: 1, result: {
+        isError: true, structuredContent: { error: { code: "source_structure_apply_unauthorized" } },
+      },
+    }));
+    return new Response(JSON.stringify({ error: {
+      code: "source_structure_apply_unauthorized", message: "Apply permission denied",
+    } }));
+  }) as typeof fetch;
+  try {
+    process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = fixtureValue;
+    const local = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl);
+    await assert.rejects(local.callAgentTool("questboard_apply_source_structure_flow_sync"),
+      error => error instanceof Error && error.message.includes("header sent: true")
+        && !error.message.includes(fixtureValue));
+    assert.equal(seen[0]!["x-questboard-source-structure-apply-token"], fixtureValue);
+    const msg = { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "questboard_apply_source_structure_flow_sync", arguments: {} } };
+    const mcp = await local.forwardMcp("auth-diagnostic", msg) as any;
+    assert.equal(mcp.result.structuredContent.clientApplyTokenDiagnostic.clientToken, "configured");
+    assert.equal(mcp.result.structuredContent.clientApplyTokenDiagnostic.tokenHeaderSent, true);
+    const remote = new QuestBoardDaemonClient("http://100.64.80.90:4317", fetchImpl);
+    const denied = await remote.forwardMcp("auth-diagnostic", msg) as any;
+    assert.equal(denied.result.structuredContent.clientApplyTokenDiagnostic.tokenHeaderSent, false);
+    assert.equal(seen[2]!["x-questboard-source-structure-apply-token"], undefined);
+    delete process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+    await assert.rejects(local.callAgentTool("questboard_apply_source_structure_flow_sync"),
+      error => error instanceof Error && error.message.includes("client token: unset")
+        && error.message.includes("header sent: false"));
+  } finally {
+    if (previous === undefined) delete process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+    else process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = previous;
+  }
+});
 
 test("daemon client keeps Code Map refresh alive beyond the ordinary request timeout", async () => {
   const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => await new Promise<Response>((resolve, reject) => {

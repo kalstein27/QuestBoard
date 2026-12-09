@@ -206,7 +206,8 @@ export async function runQuestBoardCli(
         break;
       case "source-structure-preview":
         result = await execute("questboard_preview_source_structure_flow_sync",
-          sourceStructureFlags(parsed.flags));
+          { ...sourceStructureFlags(parsed.flags),
+            ...(parsed.flags.has("summary-only") ? { summaryOnly: true } : {}) });
         break;
       case "source-structure-apply": {
         if (!parsed.flags.has("approved")) {
@@ -224,6 +225,9 @@ export async function runQuestBoardCli(
           ...sourceStructureFlags(parsed.flags),
           expectedSelectionFingerprint: requiredFlag(parsed.flags, "selection-fingerprint"),
           expectedSelectionRevision: newSelection ? null : requiredPositiveIntegerFlag(parsed.flags, "selection-revision"),
+          ...(parsed.flags.has("include-preview") ? { includePreview: true } : {}),
+          ...(parsed.flags.has("relation-labels")
+            ? { relationLabels: JSON.parse(requiredFlag(parsed.flags, "relation-labels")) as unknown } : {}),
           actor, requestId: requiredFlag(parsed.flags, "request-id"), approved: true,
         });
         break;
@@ -256,7 +260,8 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     const key = token.slice(2);
-    if (["help", "clear-blocked", "clear-guardrail", "approved", "new-selection"].includes(key)) {
+    if (["help", "clear-blocked", "clear-guardrail", "approved", "new-selection",
+      "summary-only", "include-preview"].includes(key)) {
       flags.set(key, "true");
       continue;
     }
@@ -376,8 +381,8 @@ function helpText(): string {
     "  relations TASK_ID",
     "  add-relation --from-type task|artifact --from ID --to-type task|artifact --to ID --kind KIND [--label TEXT]",
     "  source-structure-candidates --project ID [--offset N --limit N --path-prefix RELATIVE --snapshot PIN --indexed-at TIME]",
-    "  source-structure-preview --project ID --selection-key KEY --subsystems ID[,ID] --snapshot PIN --indexed-at TIME [--anchors ID[,ID] --relations ID[,ID] --offset N --limit N --path-prefix RELATIVE]",
-    "  source-structure-apply (same selection flags) --selection-fingerprint SHA256 (--new-selection | --selection-revision N) --approved --request-id ID",
+    "  source-structure-preview --project ID --selection-key KEY --subsystems ID[,ID] --snapshot PIN --indexed-at TIME [--anchors ID[,ID] --relations ID[,ID] --offset N --limit N --path-prefix RELATIVE --summary-only]",
+    "  source-structure-apply (same selection flags) --selection-fingerprint SHA256 (--new-selection | --selection-revision N) --approved --request-id ID [--include-preview] [--relation-labels JSON]",
     "  Source Structure apply additionally requires a separately authenticated daemon-side permission. CLI --actor-* flags alone are never authorization.",
     "",
     "  Mutations generate an idempotency request id automatically. Use --request-id ID only to replay/debug an exact request.",

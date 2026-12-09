@@ -74,6 +74,7 @@ export async function startQuestBoardHttpRuntime(
     ...(options.codeMapService ? { codeMapService: options.codeMapService } : {}),
     ...(options.codeMapInvestigationSyncService ? { codeMapInvestigationSyncService: options.codeMapInvestigationSyncService } : {}),
     ...(options.sourceStructureFlowSyncService ? { sourceStructureFlowSyncService: options.sourceStructureFlowSyncService } : {}),
+    sourceStructureApplyTokenState: expectedToken ? "configured" : "unset",
     ...(expectedToken ? { authorizeSourceStructureApply: (
       request: IncomingMessage, _projectId: string, actor: ActorRef,
     ) => {

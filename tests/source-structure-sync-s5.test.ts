@@ -239,6 +239,50 @@ test("S5 candidate/list and preview parity across HTTP, MCP, CLI and direct agen
     } finally { await h.close(); }
   });
 });
+test("S5 summary-only preview and default apply omit evidence and repeated preview", async () => {
+  await fixture((ctx) => {
+    const p = prepare(ctx, "compact-v2");
+    const full = tool<PreviewResult>(ctx,
+      "questboard_preview_source_structure_flow_sync", p.args);
+    const compact = tool<any>(ctx,
+      "questboard_preview_source_structure_flow_sync", { ...p.args, summaryOnly: true });
+    assert.equal(compact.preview.selectionFingerprint, p.preview.selectionFingerprint);
+    assert.equal(compact.preview.nodes.length, full.preview.nodes.length);
+    assert.equal(compact.preview.relations.length, full.preview.relations.length);
+    assert.ok(compact.preview.relations.every((r: any) =>
+      r.fromPathPrefix && r.toPathPrefix && r.kind && r.evidenceCount));
+    assert.equal(compact.preview.relations[0].evidenceSample, undefined);
+    assert.equal(compact.preview.relations[0].rawRelationIds, undefined);
+    assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length);
+    const req = applyFields(p, "s5-compact-apply-01");
+    const result = (executeQuestBoardAgentTool(authorize(ctx),
+      "questboard_apply_source_structure_flow_sync", req) as any).result;
+    assert.equal(result.preview, undefined);
+    assert.equal(result.createdNodes, 3);
+    assert.equal(result.placement.placedNodes.length, 3);
+    assert.equal(result.linkIds.length, 2);
+    assert.ok(JSON.stringify(result).length < JSON.stringify(full.preview).length);
+  });
+});
+test("S5 CLI compact preview and explicitly requested full apply preview preserve labels and pins", async () => {
+  await fixture(async (ctx) => {
+    const p = prepare(ctx, "s5-cli-compact-v2");
+    const small = await cli(ctx.runtime, ["source-structure-preview", ...flags(p.args),
+      "--summary-only"]);
+    assert.equal(small.exitCode, 0);
+    assert.equal(small.body.preview.selectionFingerprint, p.preview.selectionFingerprint);
+    assert.equal(small.body.preview.relations[0].rawRelationIds, undefined);
+    const applied = await cli(authorize(ctx), ["source-structure-apply", ...flags(p.args),
+      "--selection-fingerprint", p.preview.selectionFingerprint, "--new-selection",
+      "--approved", "--request-id", "s5-cli-full-apply-v2",
+      "--include-preview", "--relation-labels", '{"calls":"부름"}']);
+    assert.equal(applied.exitCode, 0);
+    assert.equal(applied.body.result.preview.selectionFingerprint, p.preview.selectionFingerprint);
+    assert.equal(applied.body.result.placement.placedNodes.length, 3);
+    assert.ok(ctx.repository.listInvestigationItemLinks(ctx.projectId).every(link =>
+      link.label === "부름 (1)" && link.kind === "source-structure/calls"));
+  });
+});
 test("explicit grouping depth is consistent across HTTP, MCP, CLI and Flow preview", async () => {
   await fixture(async ctx => {
     const h = await http(ctx);
@@ -349,6 +393,8 @@ test("single-operator localhost token enables only explicitly approved Source St
       process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = token;
       try {
         const client = new QuestBoardDaemonClient(runtime.url);
+        const settings = await client.callAgentTool("questboard_get_code_map_runtime_settings") as any;
+        assert.equal(settings.runtimeSettings.sourceStructureApply.daemonToken, "configured");
         const cliReplay = await client.callAgentTool(
           "questboard_apply_source_structure_flow_sync", request) as any;
         assert.equal(cliReplay.result.replayed, true);

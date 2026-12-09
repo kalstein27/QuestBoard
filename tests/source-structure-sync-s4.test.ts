@@ -113,11 +113,50 @@ test("S4 apply creates exactly source owned nodes/directed relation items and li
     assert.equal(repo.listInvestigationItemLinks(projectId).length, 2);
     assert.ok(repo.listInvestigationNodes(projectId).every((n) => n.kind?.startsWith("source-structure/")));
     assert.ok(repo.listInvestigationItemLinks(projectId).every((l) =>
-      l.kind === "source-structure/calls" && l.label === "calls"));
+      l.kind === "source-structure/calls" && l.label === "calls (1)"));
+    assert.ok(repo.listInvestigationItems(projectId).every((item) =>
+      item.title.includes("(1)") && item.description.includes("Representative calls:")));
+    assert.equal(result.placement.mode, "right_of_existing");
+    assert.equal(result.placement.placedNodes.length, 3);
+    assert.deepEqual(repo.listBoardPositions(projectId).map(p => p.entityId).sort(), result.nodeIds.slice().sort());
     assert.deepEqual(repo.sourceStructureBindings.listBindings(projectId)
       .filter((b) => b.entityType === "relation").map((b) => b.rawRelationIds).flat().sort(),
       ["code:relation:call-1", "code:relation:call-2"]);
     assert.equal(repo.sourceStructureBindings.getSelection(projectId, "alpha")?.revision, 1);
+  });
+});
+test("S4 new cards occupy vacant area right of existing groups and manual cards", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const manual = service.createInvestigationNode({ projectId, title: "Existing manual card" }, actor);
+    service.setBoardPosition(projectId,
+      { entityType: "investigation_node", entityId: manual.id, x: 2000, y: 420 }, actor);
+    const group = service.createFlowWorkGroup({ projectId, title: "Existing group",
+      x: 3000, y: 70, width: 700, height: 800 }, actor);
+    const before = repo.listBoardPositions(projectId);
+    const p = sync.preview(projectId, "safe-placement", selection);
+    const result = sync.apply(input(p, selection, "s4-placement-test-01"));
+    assert.equal(p.placement.mode, "right_of_existing");
+    assert.deepEqual(p.placement.estimatedFirstNode,
+      { x: result.placement.placedNodes[0]!.x, y: result.placement.placedNodes[0]!.y });
+    assert.equal(result.placement.placedNodes.length, 3);
+    assert.ok(result.placement.placedNodes[0]!.x > group.x + group.width);
+    assert.deepEqual(result.placement.placedNodes.map(p => p.x),
+      result.placement.placedNodes.map((_, index) => result.placement.placedNodes[0]!.x + index * 520));
+    assert.deepEqual(repo.listBoardPositions(projectId).filter(p => p.entityId === manual.id), before);
+    assert.deepEqual(repo.getFlowWorkGroup(group.id), group);
+    assert.deepEqual(result.placement.placedNodes.map(p => p.nodeId), result.nodeIds);
+  });
+});
+test("S4 localized relation labels preserve provenance kind and bounded representative calls", async () => {
+  await fixture(({ repo, sync, selection, projectId }) => {
+    const p = sync.preview(projectId, "localized", selection);
+    const result = sync.apply({ ...input(p, selection, "s4-label-test-01"),
+      relationLabels: { calls: "부름" } });
+    assert.equal(result.createdRelationItems, 2);
+    assert.ok(repo.listInvestigationItemLinks(projectId).every(link =>
+      link.kind === "source-structure/calls" && link.label === "부름 (1)"));
+    assert.ok(repo.listInvestigationItems(projectId).every(item =>
+      item.title.startsWith("부름 → ") && item.description.includes(".php:")));
   });
 });
 test("S4 exact retry replays and a second approved request does not duplicate Flow", async () => {

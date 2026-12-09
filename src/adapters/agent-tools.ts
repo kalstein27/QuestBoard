@@ -93,10 +93,31 @@ import {
   type SourceStructureApplyAuthority,
 } from "../application/source-structure-channel.js";
 import { SourceStructureSelectionError } from "../application/source-structure-sync-graph.js";
+import { sourceStructurePreviewOptions, sourceStructureApplyOptions } from "../application/source-structure-channel.js";
 import { SourceStructureBindingConflict } from "../application/source-structure-binding.js";
 
 
 const CLIENT_ACTIVITY_TYPES = ["note_added", "agent_handoff"] as const satisfies readonly ActivityType[];
+/** Small transport-only representations; full preview remains available on request. */
+function compactSourceStructurePreview(preview: import("../application/source-structure-flow-sync.js").SourceStructureFlowPreview) {
+  return {
+    projectId: preview.projectId, snapshotId: preview.snapshotId,
+    sourceIndexedAt: preview.sourceIndexedAt, selectionKey: preview.selectionKey,
+    selectionFingerprint: preview.selectionFingerprint,
+    expectedSelectionRevision: preview.expectedSelectionRevision,
+    counts: preview.counts, placement: preview.placement,
+    omittedEligibleRelationCount: preview.selection.omittedEligibleRelationCount,
+    nodes: preview.nodes.map(node => ({
+      state: node.state, pathPrefix: node.pathPrefix ?? node.title,
+      fileCount: node.fileCount, symbolCount: node.symbolCount,
+    })),
+    relations: preview.relations.map(relation => ({
+      state: relation.state, fromPathPrefix: relation.fromPathPrefix,
+      toPathPrefix: relation.toPathPrefix, kind: relation.relationKind,
+      evidenceCount: relation.evidenceCount,
+    })),
+  };
+}
 
 // Leave room for MCP's compatibility text and structured representations.
 const AGENT_LIST_MAX_BYTES = 128 * 1024;
@@ -147,6 +168,8 @@ export interface QuestBoardAgentToolContext {
   codeMapService?: CodeMapService;
   codeMapInvestigationSyncService?: CodeMapInvestigationSyncService;
   sourceStructureFlowSyncService?: SourceStructureFlowSyncService;
+  /** Snapshot of the daemon's startup authentication configuration; no secret. */
+  sourceStructureApplyTokenState?: "configured" | "unset";
   /** Trusted runtime-only permission. Never constructed from an MCP tool argument. */
   sourceStructureApplyAuthority?: SourceStructureApplyAuthority;
   codeMapAugmentationService?: CodeMapAugmentationService;
@@ -1421,6 +1444,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
           uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 512 } },
         selectedRelationIds: { type: "array", maxItems: 24,
           uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 512 } },
+        summaryOnly: { type: "boolean" },
         expectedSnapshotId: { type: "string", minLength: 1, maxLength: 256 },
         expectedSourceIndexedAt: { type: "string", minLength: 1, maxLength: 128 },
       },
@@ -1452,6 +1476,8 @@ export const QUESTBOARD_AGENT_TOOLS = [
         expectedSelectionFingerprint: { type: "string", pattern: "^[a-f0-9]{64}$" },
         expectedSelectionRevision: { oneOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
         approved: { const: true },
+        includePreview: { type: "boolean" },
+        relationLabels: { type: "object", additionalProperties: { type: "string", minLength: 1, maxLength: 64 }, maxProperties: 12 },
         requestId: { type: "string", minLength: 8, maxLength: 128 },
         actor: actorSchema,
       },
@@ -1556,7 +1582,8 @@ export function executeQuestBoardAgentTool(
       return { project: service.updateProject(requireString(args, "projectId"), patch, requireActor(args), mutationOptions(args)) };
     }
     case "questboard_get_code_map_runtime_settings": {
-      return { runtimeSettings: codeMapRuntimeSettings(context.codeMapService) };
+      return { runtimeSettings: codeMapRuntimeSettings(context.codeMapService,
+        context.sourceStructureApplyTokenState ?? "unknown") };
     }
     case "questboard_set_code_map_excluded_paths": {
       const excludedPaths = args.excludedPaths;
@@ -2333,22 +2360,31 @@ export function executeQuestBoardAgentTool(
     }
     case "questboard_preview_source_structure_flow_sync": {
       const selection = sourceStructureChannelSelection(args);
+      const view = sourceStructurePreviewOptions(args);
+      const shape = (preview: import("../application/source-structure-flow-sync.js").SourceStructureFlowPreview) =>
+        view.summaryOnly ? compactSourceStructurePreview(preview) : preview;
       service.getProject(selection.projectId);
       const codeMap = requireCodeMapService(context);
       const sync = requireSourceStructureFlowSync(context);
       if (codeMap.isolatedReadsEnabled) {
         return codeMap.sourceStructurePreviewGraphAsync(selection.projectId, selection, context.readAbortSignal)
           .then((graph) => ({
-            preview: sync.previewTrustedProjection(selection.projectId, selection.selectionKey, graph),
+            preview: shape(sync.previewTrustedProjection(selection.projectId, selection.selectionKey, graph)),
           }));
       }
       const pinned = resolveSourceStructureSelection(codeMap, selection);
       return {
-        preview: sync.preview(selection.projectId, selection.selectionKey, pinned),
+        preview: shape(sync.preview(selection.projectId, selection.selectionKey, pinned)),
       };
     }
     case "questboard_apply_source_structure_flow_sync": {
       const selection = sourceStructureChannelSelection(args);
+      const view = sourceStructureApplyOptions(args);
+      const shape = (result: import("../application/source-structure-flow-sync.js").SourceStructureApplyResult) => {
+        if (view.includePreview) return result;
+        const { preview: _preview, ...summary } = result;
+        return summary;
+      };
       service.getProject(selection.projectId);
       const claimedActor = requireActor(args);
       const actor = sourceStructureApplyActor(context.sourceStructureApplyAuthority,
@@ -2363,24 +2399,24 @@ export function executeQuestBoardAgentTool(
             context.readAbortSignal?.throwIfAborted();
             const assertCurrent = () => codeMap.assertSnapshotRevision(selection.projectId, revision);
             assertCurrent();
-            return { result: sync.apply({
+            return { result: shape(sync.apply({
               projectId: selection.projectId, selectionKey: selection.selectionKey,
               selection: pinned,
               expectedSnapshotId: selection.expectedSnapshotId,
               expectedSourceIndexedAt: selection.expectedSourceIndexedAt,
-              ...fields, actor,
-            }, { graph, assertCurrent }) };
+              ...fields, actor, ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
+            }, { graph, assertCurrent })) };
           });
       }
       const pinned = resolveSourceStructureSelection(codeMap, selection);
       return {
-        result: sync.apply({
+        result: shape(sync.apply({
           projectId: selection.projectId, selectionKey: selection.selectionKey,
           selection: pinned,
           expectedSnapshotId: selection.expectedSnapshotId,
           expectedSourceIndexedAt: selection.expectedSourceIndexedAt,
-          ...fields, actor,
-        }),
+          ...fields, actor, ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
+        })),
       };
     }
     case "questboard_preview_code_map_investigation_sync": {
@@ -2691,7 +2727,8 @@ const CODE_MAP_QUERY_INPUT_DIRECTIONS = [
 ] as const;
 
 /** Deliberately report configuration indicators rather than raw paths or arbitrary env values. */
-function codeMapRuntimeSettings(codeMap: CodeMapService | undefined) {
+function codeMapRuntimeSettings(codeMap: CodeMapService | undefined,
+  sourceStructureApplyTokenState: "configured" | "unset" | "unknown") {
   const numeric = (key: string, min: number, max: number, defaultValue: number) => {
     const raw = process.env[key]?.trim();
     if (!raw) return { state: "unset", defaultValue };
@@ -2712,6 +2749,10 @@ function codeMapRuntimeSettings(codeMap: CodeMapService | undefined) {
     capabilities: codeMap?.capabilities ?? null,
     isolatedReadEnabled: codeMap?.isolatedReadsEnabled ?? false,
     isolatedRefreshEnabled: codeMap?.isolatedRefreshEnabled ?? false,
+    sourceStructureApply: {
+      daemonToken: sourceStructureApplyTokenState,
+      note: "This reports the daemon startup state, never the token value or client delivery state.",
+    },
     // These are current process environment indicators, not a claim about
     // startup-captured settings or options supplied by another process.
     environment: {

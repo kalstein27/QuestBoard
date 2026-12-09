@@ -112,7 +112,10 @@ export class QuestBoardDaemonClient {
     if (payload.error) {
       const code = typeof payload.error.code === "string" ? payload.error.code : "internal_error";
       const message = typeof payload.error.message === "string" ? payload.error.message : "QuestBoard daemon tool call failed";
-      throw new QuestBoardRemoteToolError(code, message);
+      const diagnostic = name === SOURCE_STRUCTURE_APPLY_TOOL && code === "source_structure_apply_unauthorized"
+        ? ` (client token: ${this.applyTokenDiagnostic().clientToken}; header sent: ${this.applyTokenDiagnostic().tokenHeaderSent}; check daemon status with questboard_get_code_map_runtime_settings)`
+        : "";
+      throw new QuestBoardRemoteToolError(code, message + diagnostic);
     }
     return payload.result;
   }
@@ -126,7 +129,14 @@ export class QuestBoardDaemonClient {
         const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs,
           tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool),
           tool === SOURCE_STRUCTURE_APPLY_TOOL);
-        return response.status === 204 ? null : await response.json() as unknown;
+        if (response.status === 204) return null;
+        const body = await response.json() as { result?: { isError?: boolean; structuredContent?: Record<string, unknown> } };
+        if (tool === SOURCE_STRUCTURE_APPLY_TOOL && body.result?.isError === true) {
+          const structured = body.result.structuredContent ?? {};
+          return { ...body, result: { ...body.result,
+            structuredContent: { ...structured, clientApplyTokenDiagnostic: this.applyTokenDiagnostic() } } };
+        }
+        return body;
       } catch (error) {
         // Preserve the client's own deadline in the same bounded MCP resource
         // error envelope. A daemon-origin read_worker_timeout is left untouched.
@@ -245,6 +255,15 @@ export class QuestBoardDaemonClient {
       ? (this.options.longRunningRequestTimeoutMs ?? LONG_RUNNING_REQUEST_TIMEOUT_MS)
       : (this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   }
+  private applyTokenDiagnostic(): { clientToken: "configured" | "unset"; tokenHeaderSent: boolean } {
+    const target = new URL(this.baseUrl);
+    return {
+      clientToken: process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN ? "configured" : "unset",
+      tokenHeaderSent: Boolean(process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN
+        && target.protocol === "http:"
+        && ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname)),
+    };
+  }
 
   private async postJson(pathname: string, body: unknown, timeoutMs: number, readOnly = false,
     sourceStructureApply = false): Promise<Response> {
@@ -256,11 +275,8 @@ export class QuestBoardDaemonClient {
         headers: {
           "content-type": "application/json",
           [DAEMON_CLIENT_HEADER]: "1",
-          ...(sourceStructureApply && ["127.0.0.1", "localhost", "[::1]"]
-            .includes(new URL(this.baseUrl).hostname)
-            && new URL(this.baseUrl).protocol === "http:"
-            && process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN
-            ? { "x-questboard-source-structure-apply-token": process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN }
+          ...(sourceStructureApply && this.applyTokenDiagnostic().tokenHeaderSent
+            ? { "x-questboard-source-structure-apply-token": process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN! }
             : {}),
         },
         body: JSON.stringify(body),
@@ -278,6 +294,17 @@ export class QuestBoardDaemonClient {
       throw daemonUnavailable(this.baseUrl, error);
     }
     if (!response.ok) {
+      if (sourceStructureApply && response.status === 403) {
+        const payload = await response.json().catch(() => undefined) as
+          | { error?: { code?: unknown } } | undefined;
+        if (payload?.error?.code === "source_structure_apply_unauthorized") {
+          const diagnostic = this.applyTokenDiagnostic();
+          throw new QuestBoardRemoteToolError("source_structure_apply_unauthorized",
+            "Source Structure apply denied"
+            + ` (client token: ${diagnostic.clientToken}; header sent: ${diagnostic.tokenHeaderSent}; `
+            + "check daemon status with questboard_get_code_map_runtime_settings)");
+        }
+      }
       throw new Error(`QuestBoard daemon request failed with HTTP ${response.status} at ${this.baseUrl}${pathname}`);
     }
     return response;
