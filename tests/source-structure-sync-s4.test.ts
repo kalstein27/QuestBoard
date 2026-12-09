@@ -311,6 +311,128 @@ test("S4 removed bound target is detached; recreation and accidental reuse are b
     assert.equal(repo.listInvestigationNodes(projectId).length, 2);
   });
 });
+test("S4 explicit recreateDetached restores fully deleted cards and directed links with new IDs", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const first = sync.preview(projectId, "rebuild", selection);
+    const original = sync.apply(input(first, selection, "s4-rebuild-first"));
+    for (const nodeId of original.nodeIds) service.deleteInvestigationNode(nodeId, actor);
+    const ordinary = sync.preview(projectId, "rebuild", selection);
+    assert.equal(ordinary.counts.detached, 3);
+    assert.equal(ordinary.counts.blocked, 2);
+    rejects("protected_binding_conflict", () => sync.apply(input(ordinary, selection, "s4-no-rebuild")));
+    const planned = sync.preview(projectId, "rebuild", selection, {}, true);
+    assert.equal(planned.counts.recreate, 5);
+    assert.equal(planned.placement.newNodesUnplaced, 3);
+    assert.equal(repo.listInvestigationNodes(projectId).length, 0);
+    const request = { ...input(planned, selection, "s4-rebuild-explicit"),
+      recreateDetached: true };
+    const restored = sync.apply(request);
+    assert.equal(restored.createdNodes, 3);
+    assert.equal(restored.createdRelationItems, 2);
+    assert.equal(restored.createdRelationLinks, 2);
+    assert.ok(restored.nodeIds.every(nodeId => !original.nodeIds.includes(nodeId)));
+    assert.ok(restored.linkIds.every(linkId => !original.linkIds.includes(linkId)));
+    assert.ok(repo.listInvestigationItems(projectId).every(item =>
+      item.title.includes("(1)") && item.description.includes("Representative calls")));
+    assert.ok(repo.sourceStructureBindings.listBindings(projectId).every(binding =>
+      binding.state === "active" && Object.values(binding.target).some(Boolean)));
+    assert.equal(sync.apply(request).replayed, true);
+    assert.equal(repo.listInvestigationNodes(projectId).length, 3);
+    const followup = sync.preview(projectId, "rebuild", selection);
+    assert.equal(followup.counts.unchanged, 5);
+    assert.equal(sync.preview(projectId, "another-key", selection, {}, true).counts.recreate, 0);
+  });
+});
+test("S4 explicit recreate refuses manually edited surviving relation items and preserves survivors", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const first = sync.preview(projectId, "partial-rebuild", selection);
+    sync.apply(input(first, selection, "s4-partial-first"));
+    const source = repo.listInvestigationNodes(projectId).find(n => n.title.includes("Application"))!;
+    const destination = repo.listInvestigationNodes(projectId).find(n => n.title.includes("Service"))!;
+    const preserved = source.id;
+    const item = repo.listInvestigationNodeItems(preserved)[0]!;
+    service.updateInvestigationItem(item.id, { title: "Manually edited relation item" }, actor);
+    service.updateInvestigationNode(preserved, { title: "Manually renamed" }, actor);
+    service.deleteInvestigationNode(destination.id, actor);
+    const preview = sync.preview(projectId, "partial-rebuild", selection, {}, true);
+    assert.equal(preview.nodes.some(node => node.state === "recreate"), true);
+    assert.equal(preview.relations.some(relation => relation.state === "blocked"
+      && relation.reason === "detached_target_partially_retained_or_edited"), true);
+    rejects("protected_binding_conflict", () =>
+      sync.apply({ ...input(preview, selection, "s4-partial-protected"), recreateDetached: true }));
+    assert.equal(service.getInvestigationNode(preserved).title, "Manually renamed");
+    assert.equal(service.getInvestigationItem(item.id).title, "Manually edited relation item");
+    assert.equal(repo.listInvestigationNodes(projectId).length, 2);
+  });
+});
+test("S4 deleting only a destination card recreates its links while retaining source items and manual positions", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const first = sync.preview(projectId, "partial-links", selection);
+    const applied = sync.apply(input(first, selection, "s4-partial-links-original"));
+    const source = repo.listInvestigationNodes(projectId).find(n => n.title.includes("Application"))!;
+    const destination = repo.listInvestigationNodes(projectId).find(n => n.title.includes("Service"))!;
+    const sourceItem = repo.listInvestigationNodeItems(source.id)[0]!;
+    service.updateInvestigationNode(source.id, { title: "User's Application" }, actor);
+    repo.upsertBoardPosition({ projectId, entityType: "investigation_node",
+      entityId: source.id, x: 888, y: 444, updatedAt: indexedAt, updatedBy: actor.id });
+    service.deleteInvestigationNode(destination.id, actor);
+    const before = repo.getInvestigationNode(source.id)!;
+    const preview = sync.preview(projectId, "partial-links", selection, {}, true);
+    assert.equal(preview.nodes.filter(n => n.state === "recreate").length, 1);
+    assert.equal(preview.relations.filter(r => r.state === "recreate").length, 2);
+    const restored = sync.apply({ ...input(preview, selection, "s4-partial-links-recover"),
+      recreateDetached: true });
+    assert.equal(restored.createdNodes, 1);
+    assert.equal(restored.createdRelationItems, 1);
+    assert.equal(restored.createdRelationLinks, 2);
+    assert.equal(repo.listInvestigationNodeItems(source.id)[0]!.id, sourceItem.id);
+    assert.deepEqual(repo.getInvestigationNode(source.id), before);
+    assert.equal(repo.listBoardPositions(projectId).find(p => p.entityId === source.id)!.x, 888);
+    assert.equal(repo.listInvestigationItemLinks(projectId).length, 2);
+    assert.equal(sync.preview(projectId, "partial-links", selection, {}, true).counts.recreate, 0);
+    assert.equal(applied.nodeIds.length, 3);
+  });
+});
+test("S4 recreate flag alone does not bypass manual edits when nothing was deleted", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const initial = sync.preview(projectId, "not-deleted", selection);
+    const first = sync.apply(input(initial, selection, "s4-no-deletion-first"));
+    service.updateInvestigationNode(first.nodeIds[0]!, { title: "User-owned title" }, actor);
+    const preview = sync.preview(projectId, "not-deleted", selection, {}, true);
+    assert.equal(preview.counts.recreate, 0);
+    assert.equal(preview.counts.blocked >= 1, true);
+    rejects("protected_binding_conflict", () => sync.apply({
+      ...input(preview, selection, "s4-no-deletion-recreate"), recreateDetached: true,
+    }));
+    assert.equal(service.getInvestigationNode(first.nodeIds[0]!).title, "User-owned title");
+    assert.equal(repo.listInvestigationNodes(projectId).length, 3);
+  });
+});
+test("S4 partial-link reconstruction rolls back cleanly if binding persistence fails", async () => {
+  await fixture(({ repo, service, sync, selection, projectId }) => {
+    const first = sync.preview(projectId, "rebuild-rollback", selection);
+    sync.apply(input(first, selection, "s4-link-rollback-first"));
+    const source = repo.listInvestigationNodes(projectId).find(n => n.title.includes("Application"))!;
+    const dest = repo.listInvestigationNodes(projectId).find(n => n.title.includes("Service"))!;
+    const itemId = repo.listInvestigationNodeItems(source.id)[0]!.id;
+    service.deleteInvestigationNode(dest.id, actor);
+    const preview = sync.preview(projectId, "rebuild-rollback", selection, {}, true);
+    const request = { ...input(preview, selection, "s4-link-rollback-retry"),
+      recreateDetached: true };
+    const beforeBindings = repo.sourceStructureBindings.listBindings(projectId);
+    const original = repo.sourceStructureBindings.record.bind(repo.sourceStructureBindings);
+    repo.sourceStructureBindings.record = () => { throw new Error("synthetic metadata failure"); };
+    try { assert.throws(() => sync.apply(request), /synthetic metadata failure/); }
+    finally { repo.sourceStructureBindings.record = original; }
+    assert.equal(repo.listInvestigationNodes(projectId).length, 2);
+    assert.equal(repo.listInvestigationItemLinks(projectId).length, 0);
+    assert.equal(repo.listInvestigationNodeItems(source.id)[0]!.id, itemId);
+    assert.deepEqual(repo.sourceStructureBindings.listBindings(projectId), beforeBindings);
+    const restored = sync.apply(request);
+    assert.equal(restored.createdNodes, 1);
+    assert.equal(restored.createdRelationLinks, 2);
+  });
+});
 test("S4 current trusted snapshot drift rejects apply without writes", async () => {
   await fixture(({ sync, current, selection, repo, projectId }) => {
     const p = sync.preview(projectId, "alpha", selection);

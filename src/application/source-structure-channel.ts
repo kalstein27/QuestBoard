@@ -240,6 +240,12 @@ export function sourceStructurePreviewOptions(raw: unknown): { summaryOnly: bool
     return denied("source_structure_bad_request", "summaryOnly must be a boolean");
   return { summaryOnly: args.summaryOnly === true };
 }
+export function sourceStructureRecreateDetachedOption(raw: unknown): boolean {
+  const args = sourceStructureObject(raw);
+  if (args.recreateDetached !== undefined && typeof args.recreateDetached !== "boolean")
+    return denied("source_structure_bad_request", "recreateDetached must be a boolean");
+  return args.recreateDetached === true;
+}
 export interface SourceStructurePlacementInput {
   anchor?: { x: number; y: number };
   groupId?: string;

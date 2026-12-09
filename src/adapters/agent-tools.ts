@@ -93,7 +93,7 @@ import {
   type SourceStructureApplyAuthority,
 } from "../application/source-structure-channel.js";
 import { SourceStructureSelectionError } from "../application/source-structure-sync-graph.js";
-import { sourceStructurePreviewOptions, sourceStructureApplyOptions, sourceStructurePlacementOptions } from "../application/source-structure-channel.js";
+import { sourceStructurePreviewOptions, sourceStructureApplyOptions, sourceStructurePlacementOptions, sourceStructureRecreateDetachedOption } from "../application/source-structure-channel.js";
 import { SourceStructureBindingConflict } from "../application/source-structure-binding.js";
 
 
@@ -110,11 +110,13 @@ function compactSourceStructurePreview(preview: import("../application/source-st
     nodes: preview.nodes.map(node => ({
       state: node.state, pathPrefix: node.pathPrefix ?? node.title,
       fileCount: node.fileCount, symbolCount: node.symbolCount,
+      ...(node.reason ? { reason: node.reason } : {}),
     })),
     relations: preview.relations.map(relation => ({
       state: relation.state, fromPathPrefix: relation.fromPathPrefix,
       toPathPrefix: relation.toPathPrefix, kind: relation.relationKind,
       evidenceCount: relation.evidenceCount,
+      ...(relation.reason ? { reason: relation.reason } : {}),
     })),
   };
 }
@@ -891,7 +893,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_delete_investigation_node",
-    description: "Delete an Investigation Node and its contained Items/graph links; linked canonical Tasks are preserved.",
+    description: "Delete an Investigation Node and its contained Items/graph links; linked canonical Tasks are preserved. Source Structure nodes become detached and require an explicit recreateDetached:true preview/apply to restore.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1451,6 +1453,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
         selectedRelationIds: { type: "array", maxItems: 24,
           uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 512 } },
         summaryOnly: { type: "boolean" },
+        recreateDetached: { type: "boolean", description: "Explicitly preview recreating only fully detached Source Structure owned cards and relations." },
         anchor: { type: "object", additionalProperties: false, required: ["x", "y"],
           properties: { x: { type: "number" }, y: { type: "number" } } },
         groupId: { type: "string", minLength: 1, maxLength: 128 },
@@ -1488,6 +1491,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
         expectedSelectionRevision: { oneOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
         approved: { const: true },
         includePreview: { type: "boolean" },
+        recreateDetached: { type: "boolean", description: "Explicitly replace only fully detached Source Structure targets; never modify surviving manual Flow objects." },
         relationLabels: { type: "object", additionalProperties: { type: "string", minLength: 1, maxLength: 64 }, maxProperties: 12 },
         anchor: { type: "object", additionalProperties: false, required: ["x", "y"],
           properties: { x: { type: "number" }, y: { type: "number" } } },
@@ -2031,12 +2035,19 @@ export function executeQuestBoardAgentTool(
       };
       return { node: service.updateInvestigationNode(requireString(args, "nodeId"), patch, requireActor(args), mutationOptions(args)) };
     }
-    case "questboard_delete_investigation_node":
-      service.deleteInvestigationNode(requireString(args, "nodeId"), requireActor(args), {
+    case "questboard_delete_investigation_node": {
+      const nodeId = requireString(args, "nodeId");
+      const sourceOwned = service.getInvestigationNode(nodeId).kind?.startsWith("source-structure/") === true;
+      service.deleteInvestigationNode(nodeId, requireActor(args), {
         ...mutationOptions(args),
         ...optionalPositiveIntegerProperty(args, "expectedRevision"),
       });
-      return { deleted: true };
+      return { deleted: true, ...(sourceOwned ? {
+        warning: "This Source Structure card is now detached. A normal sync will not restore it. "
+          + "To rebuild only fully deleted owned cards and links, preview and apply the same pinned selection "
+          + "with recreateDetached:true and explicit authorization.",
+      } : {}) };
+    }
     case "questboard_add_investigation_item": {
       const inputValue: CreateInvestigationItemInput = {
         nodeId: requireString(args, "nodeId"),
@@ -2397,6 +2408,7 @@ export function executeQuestBoardAgentTool(
       const selection = sourceStructureChannelSelection(args);
       const view = sourceStructurePreviewOptions(args);
       const placement = sourceStructurePlacementOptions(args);
+      const recreateDetached = sourceStructureRecreateDetachedOption(args);
       const shape = (preview: import("../application/source-structure-flow-sync.js").SourceStructureFlowPreview) =>
         view.summaryOnly ? compactSourceStructurePreview(preview) : preview;
       service.getProject(selection.projectId);
@@ -2405,18 +2417,19 @@ export function executeQuestBoardAgentTool(
       if (codeMap.isolatedReadsEnabled) {
         return codeMap.sourceStructurePreviewGraphAsync(selection.projectId, selection, context.readAbortSignal)
           .then((graph) => ({
-            preview: shape(sync.previewTrustedProjection(selection.projectId, selection.selectionKey, graph, placement)),
+            preview: shape(sync.previewTrustedProjection(selection.projectId, selection.selectionKey, graph, placement, recreateDetached)),
           }));
       }
       const pinned = resolveSourceStructureSelection(codeMap, selection);
       return {
-        preview: shape(sync.preview(selection.projectId, selection.selectionKey, pinned, placement)),
+        preview: shape(sync.preview(selection.projectId, selection.selectionKey, pinned, placement, recreateDetached)),
       };
     }
     case "questboard_apply_source_structure_flow_sync": {
       const selection = sourceStructureChannelSelection(args);
       const view = sourceStructureApplyOptions(args);
       const placement = sourceStructurePlacementOptions(args);
+      const recreateDetached = sourceStructureRecreateDetachedOption(args);
       const shape = (result: import("../application/source-structure-flow-sync.js").SourceStructureApplyResult) => {
         if (view.includePreview) return result;
         const { preview: _preview, ...summary } = result;
@@ -2441,7 +2454,7 @@ export function executeQuestBoardAgentTool(
               selection: pinned,
               expectedSnapshotId: selection.expectedSnapshotId,
               expectedSourceIndexedAt: selection.expectedSourceIndexedAt,
-              ...fields, actor, placement,
+              ...fields, actor, placement, recreateDetached,
               ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
             }, { graph, assertCurrent })) };
           });
@@ -2453,7 +2466,7 @@ export function executeQuestBoardAgentTool(
           selection: pinned,
           expectedSnapshotId: selection.expectedSnapshotId,
           expectedSourceIndexedAt: selection.expectedSourceIndexedAt,
-          ...fields, actor, placement,
+          ...fields, actor, placement, recreateDetached,
           ...(view.relationLabels ? { relationLabels: view.relationLabels } : {}),
         })),
       };

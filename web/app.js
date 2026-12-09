@@ -2697,7 +2697,8 @@ function renderSourceStructure() {
   }
   const heading = node("h3", "", "Flow change preview");
   const counts = codeMapSyncSummary([
-    ["Create", preview.counts.create], ["Unchanged", preview.counts.unchanged],
+    ["Create", preview.counts.create], ["Recreate", preview.counts.recreate ?? 0],
+    ["Unchanged", preview.counts.unchanged],
     ["Evidence changed", preview.counts.evidence_changed], ["Stale", preview.counts.stale],
     ["Detached", preview.counts.detached], ["Blocked", preview.counts.blocked],
   ]);

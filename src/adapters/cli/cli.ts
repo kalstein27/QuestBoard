@@ -208,7 +208,8 @@ export async function runQuestBoardCli(
         result = await execute("questboard_preview_source_structure_flow_sync",
           { ...sourceStructureFlags(parsed.flags),
             ...sourceStructurePlacementFlags(parsed.flags),
-            ...(parsed.flags.has("summary-only") ? { summaryOnly: true } : {}) });
+            ...(parsed.flags.has("summary-only") ? { summaryOnly: true } : {}),
+            ...(parsed.flags.has("recreate-detached") ? { recreateDetached: true } : {}) });
         break;
       case "source-structure-apply": {
         if (!parsed.flags.has("approved")) {
@@ -225,6 +226,7 @@ export async function runQuestBoardCli(
         result = await execute("questboard_apply_source_structure_flow_sync", {
           ...sourceStructureFlags(parsed.flags),
           ...sourceStructurePlacementFlags(parsed.flags),
+          ...(parsed.flags.has("recreate-detached") ? { recreateDetached: true } : {}),
           expectedSelectionFingerprint: requiredFlag(parsed.flags, "selection-fingerprint"),
           expectedSelectionRevision: newSelection ? null : requiredPositiveIntegerFlag(parsed.flags, "selection-revision"),
           ...(parsed.flags.has("include-preview") ? { includePreview: true } : {}),
@@ -282,7 +284,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     const key = token.slice(2);
     if (["help", "clear-blocked", "clear-guardrail", "approved", "new-selection",
-      "summary-only", "include-preview"].includes(key)) {
+      "summary-only", "include-preview", "recreate-detached"].includes(key)) {
       flags.set(key, "true");
       continue;
     }
@@ -412,8 +414,8 @@ function helpText(): string {
     "  relations TASK_ID",
     "  add-relation --from-type task|artifact --from ID --to-type task|artifact --to ID --kind KIND [--label TEXT]",
     "  source-structure-candidates --project ID [--offset N --limit N --path-prefix RELATIVE --snapshot PIN --indexed-at TIME]",
-    "  source-structure-preview --project ID --selection-key KEY --subsystems ID[,ID] --snapshot PIN --indexed-at TIME [--anchors ID[,ID] --relations ID[,ID] --offset N --limit N --path-prefix RELATIVE --summary-only]",
-    "  source-structure-apply (same selection flags) --selection-fingerprint SHA256 (--new-selection | --selection-revision N) --approved --request-id ID [--include-preview] [--relation-labels JSON]",
+    "  source-structure-preview --project ID --selection-key KEY --subsystems ID[,ID] --snapshot PIN --indexed-at TIME [--anchors ID[,ID] --relations ID[,ID] --offset N --limit N --path-prefix RELATIVE --summary-only --recreate-detached]",
+    "  source-structure-apply (same selection flags) --selection-fingerprint SHA256 (--new-selection | --selection-revision N) --approved --request-id ID [--include-preview] [--relation-labels JSON] [--recreate-detached]",
     "    Placement: [--anchor-x NUMBER --anchor-y NUMBER | --group-id ID | --create-group TITLE]. Use matching options for preview/apply.",
     "  source-structure-relabel --project ID --selection-key KEY --relation-labels JSON [--mode preview|apply] [--approved --request-id ID]",
     "  flow-node NODE_ID  (one node, its item descriptions and outbound links)",

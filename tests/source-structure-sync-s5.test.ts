@@ -264,6 +264,67 @@ test("S5 summary-only preview and default apply omit evidence and repeated previ
     assert.ok(JSON.stringify(result).length < JSON.stringify(full.preview).length);
   });
 });
+test("S5 explicitly recreates deleted Source Structure cards across MCP, HTTP and CLI without bypassing auth", async () => {
+  await fixture(async ctx => {
+    const prepared = prepare(ctx, "s5-recreate-cards");
+    const first = (executeQuestBoardAgentTool(authorize(ctx),
+      "questboard_apply_source_structure_flow_sync",
+      applyFields(prepared, "s5-recreate-original")) as any).result;
+    for (const nodeId of first.nodeIds) {
+      const deletion = executeQuestBoardAgentTool(ctx.runtime,
+        "questboard_delete_investigation_node", { nodeId, actor,
+          requestId: "s5-delete-" + nodeId }) as any;
+      assert.equal(deletion.deleted, true);
+      assert.match(deletion.warning, /detached/);
+      assert.match(deletion.warning, /recreateDetached:true/);
+    }
+    const ordinary = tool<any>(ctx, "questboard_preview_source_structure_flow_sync",
+      prepared.args).preview;
+    assert.equal(ordinary.counts.detached, 3);
+    assert.equal(ordinary.counts.blocked, 2);
+    const explicitArgs = { ...prepared.args, recreateDetached: true };
+    const preview = tool<any>(ctx, "questboard_preview_source_structure_flow_sync",
+      { ...explicitArgs, summaryOnly: true }).preview;
+    assert.equal(preview.counts.recreate, 5);
+    const viaCli = await cli(ctx.runtime, ["source-structure-preview", ...flags(prepared.args),
+      "--recreate-detached", "--summary-only"]);
+    assert.equal(viaCli.exitCode, 0);
+    assert.equal(viaCli.body.preview.counts.recreate, 5);
+    const replayRequest = {
+      ...explicitArgs, expectedSelectionFingerprint: preview.selectionFingerprint,
+      expectedSelectionRevision: preview.expectedSelectionRevision, approved: true, actor,
+      requestId: "s5-recreate-authorized",
+    };
+    const h = await http(ctx, true);
+    try {
+      const headers = { "x-questboard-actor-id": actor.id,
+        "x-questboard-actor-provider": actor.provider,
+        "x-questboard-request-id": replayRequest.requestId };
+      const denied = await h.post(route(ctx.projectId, "apply"), replayRequest, headers);
+      assert.equal(denied.status, 403);
+      assert.equal(ctx.repository.listInvestigationNodes(ctx.projectId).length, 0);
+      const accepted = await h.post(route(ctx.projectId, "apply"), replayRequest,
+        { ...headers, "x-s5-fixture-auth": "trusted-session" });
+      assert.equal(accepted.status, 200);
+      assert.equal(accepted.body.result.createdNodes, 3);
+      assert.equal(accepted.body.result.createdRelationLinks, 2);
+      assert.ok(accepted.body.result.nodeIds.every((id: string) => !first.nodeIds.includes(id)));
+      const mcpReplay = await mcpCall(authorize(ctx),
+        "questboard_apply_source_structure_flow_sync", replayRequest);
+      assert.equal(mcpReplay.isError, false);
+      assert.equal(mcpReplay.body.result.replayed, true);
+      const cliReplay = await cli(authorize(ctx), ["source-structure-apply",
+        ...flags(prepared.args), "--recreate-detached",
+        "--selection-fingerprint", preview.selectionFingerprint,
+        "--selection-revision", String(preview.expectedSelectionRevision),
+        "--approved", "--request-id", replayRequest.requestId]);
+      assert.equal(cliReplay.exitCode, 0);
+      assert.equal(cliReplay.body.result.replayed, true);
+      assert.equal(ctx.repository.listInvestigationNodes(ctx.projectId).length, 3);
+      assert.equal(ctx.repository.listInvestigationItemLinks(ctx.projectId).length, 2);
+    } finally { await h.close(); }
+  });
+});
 test("S5 bounded ungrouped node lookup exposes representative calls without full Flow graph", async () => {
   await fixture(async ctx => {
     const p = prepare(ctx, "single-node-lookup");

@@ -213,6 +213,39 @@ export class SqliteSourceStructureBindingStore {
     }
   }
   /**
+   * A deleted destination cascades the old link but may leave an intact source
+   * item. Reuse that item without changing its title/description or its owner.
+   * Any user edit, unexpected endpoint or additional link forbids recovery.
+   */
+  detachedRecreationMode(binding: SourceStructureBinding, newLinkId?: string):
+    "full" | "reuse_item" | "blocked" {
+    if (binding.state !== "detached") return "blocked";
+    const { investigationNodeId, investigationItemId, investigationItemLinkId } = binding.target;
+    if (!investigationNodeId && !investigationItemId && !investigationItemLinkId) return "full";
+    if (binding.entityType !== "relation" || !investigationItemId
+      || investigationNodeId || investigationItemLinkId || !binding.fromBindingId) return "blocked";
+    const sourceNodeId = this.getBinding(binding.projectId, binding.fromBindingId)?.target.investigationNodeId;
+    if (!sourceNodeId) return "blocked";
+    const row = this.db.prepare(
+      "SELECT node_id FROM investigation_items WHERE id = ?",
+    ).get(investigationItemId) as { node_id: string } | undefined;
+    if (row?.node_id !== sourceNodeId) return "blocked";
+    if (this.db.prepare(
+      "SELECT 1 FROM investigation_item_links WHERE from_item_id = ? AND id <> ? LIMIT 1",
+    ).get(investigationItemId, newLinkId ?? "") !== undefined) return "blocked";
+    try {
+      const current = this.targetBaseline(binding.projectId, "relation", { investigationItemId });
+      if (current.title !== binding.baseline.title
+        || current.description !== binding.baseline.description
+        || current.revision !== binding.baseline.revision
+        || current.contentSignature !== binding.baseline.contentSignature) return "blocked";
+    } catch (error) {
+      if (error instanceof SourceStructureBindingConflict) return "blocked";
+      throw error;
+    }
+    return "reuse_item";
+  }
+  /**
    * Relabel previously attached Source Structure relations only. This deliberately
    * does not touch source evidence, endpoints, node positions or memberships.
    * Caller owns the outer idempotent SQLite transaction for apply mode.
@@ -401,6 +434,7 @@ export class SqliteSourceStructureBindingStore {
       graph, selectionKey: request.selectionKey, expectedSelectionRevision: request.expectedSelectionRevision,
       currentSnapshotId: request.currentSnapshotId, currentIndexedAt: request.currentIndexedAt,
       writes, actor, recordedAt: request.recordedAt,
+      recreateDetached: request.recreateDetached === true,
     });
     // S4 may compose Flow creation and binding metadata inside the repository's
     // already-open BEGIN IMMEDIATE transaction. A nested savepoint shares the
@@ -453,36 +487,69 @@ export class SqliteSourceStructureBindingStore {
         if ((prior?.revision ?? null) !== write.expectedRevision) {
           return fail("binding_revision_conflict", "Source binding CAS mismatch");
         }
+        const recreateMode = prior && request.recreateDetached === true && write.recreateDetached === true
+          ? this.detachedRecreationMode(prior, write.target?.investigationItemLinkId ?? undefined)
+          : "blocked";
+        const explicitRecreate = recreateMode !== "blocked";
+        if (write.recreateDetached && !explicitRecreate) {
+          return fail("detached_protected", "Only an explicitly requested, fully detached source target may be recreated");
+        }
         const identityKey = node?.identityKey ?? relation!.id;
         if (prior && (prior.entityType !== type || prior.identityKey !== identityKey
           || prior.schemaVersion !== graph.schemaVersion)) {
           return fail("identity_changed", "Semantic identity changed: explicit new binding required");
         }
         if (prior && (prior.snapshotId !== graph.snapshotId || prior.indexedAt !== graph.sourceIndexedAt)
-          && write.state !== "stale" && write.state !== "blocked") {
+          && !explicitRecreate && write.state !== "stale" && write.state !== "blocked") {
           return fail("stale_requires_review", "Changed source snapshot requires an explicit stale decision");
         }
         if (prior && (prior.selectionFingerprint !== graph.selectionFingerprint
           || prior.graphEvidenceFingerprint !== graph.evidenceFingerprint)
-          && !["stale", "evidence_changed", "blocked"].includes(write.state ?? "")) {
+          && !explicitRecreate && !["stale", "evidence_changed", "blocked"].includes(write.state ?? "")) {
           return fail("evidence_requires_review", "Changed source evidence requires explicit review state");
         }
         const target = write.target ?? prior?.target ?? {};
-        if (prior && !equivalentTargets(prior.target, target)) {
+        if (explicitRecreate) {
+          if (type === "node") {
+            if (recreateMode !== "full" || !target.investigationNodeId
+              || target.investigationItemId || target.investigationItemLinkId)
+              return fail("detached_protected", "Only deleted Source Structure nodes may be replaced");
+          } else {
+            if (!target.investigationItemId || !target.investigationItemLinkId
+              || (recreateMode === "reuse_item"
+                && prior?.target.investigationItemId !== target.investigationItemId)) {
+              return fail("detached_protected", "Detached relation must retain its surviving item or create a new pair");
+            }
+            const item = this.db.prepare("SELECT node_id FROM investigation_items WHERE id = ?")
+              .get(target.investigationItemId) as { node_id: string } | undefined;
+            const link = this.db.prepare(
+              "SELECT from_item_id, to_node_id FROM investigation_item_links WHERE id = ? AND project_id = ?",
+            ).get(target.investigationItemLinkId, graph.projectId) as
+              | { from_item_id: string; to_node_id: string } | undefined;
+            const fromNode = this.getBinding(graph.projectId, relation!.from)?.target.investigationNodeId;
+            const toNode = this.getBinding(graph.projectId, relation!.to)?.target.investigationNodeId;
+            if (!item || !link || !fromNode || !toNode || item.node_id !== fromNode
+              || link.from_item_id !== target.investigationItemId || link.to_node_id !== toNode) {
+              return fail("target_collision", "Recreated link must follow the original source ownership and direction");
+            }
+          }
+        }
+        if (prior && !equivalentTargets(prior.target, target) && !explicitRecreate) {
           return fail("target_reassignment_blocked", "Manual/detached Flow targets must never be reassigned implicitly");
         }
-        if (prior?.state === "detached" && Object.values(target).some(Boolean)) {
+        if (prior?.state === "detached" && Object.values(target).some(Boolean) && !explicitRecreate) {
           return fail("detached_protected", "Deleted/detached Flow targets cannot be silently recreated or relinked");
         }
         this.assertTargetFree(graph.projectId, type, target);
         const liveBaseline = this.targetBaseline(graph.projectId, type, target);
-        if (prior && hash(liveBaseline) !== hash(prior.baseline)) {
+        if (prior && hash(liveBaseline) !== hash(prior.baseline) && !explicitRecreate) {
           return fail("manual_edit_conflict", "Flow layout/content/links changed after source binding; preserve user edits");
         }
         if (write.baseline && hash(write.baseline) !== hash(liveBaseline)) {
           return fail("target_revision_conflict", "Caller-supplied Flow baseline differs from current target");
         }
-        const state = write.state ?? prior?.state ?? (Object.values(target).some(Boolean) ? "active" : "blocked");
+        const state = explicitRecreate ? "active"
+          : write.state ?? prior?.state ?? (Object.values(target).some(Boolean) ? "active" : "blocked");
         if (!STATES.has(state)) return fail("invalid_state", "Unknown source structure binding state");
         if ((state === "active" || state === "evidence_changed") && !Object.values(target).some(Boolean)) {
           return fail("unbound_active", "Unattached binding cannot be active");
@@ -505,6 +572,10 @@ export class SqliteSourceStructureBindingStore {
             indexed_at=excluded.indexed_at, snapshot_id=excluded.snapshot_id,
             selection_fingerprint=excluded.selection_fingerprint,
             graph_evidence_fingerprint=excluded.graph_evidence_fingerprint,
+            investigation_node_id=excluded.investigation_node_id,
+            investigation_item_id=excluded.investigation_item_id,
+            investigation_item_link_id=excluded.investigation_item_link_id,
+            baseline_json=excluded.baseline_json,
             sync_state=excluded.sync_state, last_actor_id=excluded.last_actor_id,
             last_actor_provider=excluded.last_actor_provider, last_synced_at=excluded.last_synced_at,
             revision=excluded.revision

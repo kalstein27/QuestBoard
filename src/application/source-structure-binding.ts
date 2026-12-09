@@ -75,6 +75,8 @@ export interface SourceStructureWrite {
   state?: SourceStructureBindingState;
   /** null means this is an insert and fails when the binding already exists. */
   expectedRevision: number | null;
+  /** Explicitly authorized replacement of a detached, fully unbound target. */
+  recreateDetached?: true;
 }
 
 export interface SourceStructureRecordRequest {
@@ -88,6 +90,8 @@ export interface SourceStructureRecordRequest {
   actor: { id: string; provider: string };
   recordedAt: string;
   writes: readonly SourceStructureWrite[];
+  /** Never inferred from a missing target or changed selection key. */
+  recreateDetached?: boolean;
 }
 
 export interface SourceStructureRecordResult {
