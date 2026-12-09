@@ -168,6 +168,10 @@ async function handleRequest(
             ...(options.sourceStructureFlowSyncService
               ? { sourceStructureFlowSyncService: options.sourceStructureFlowSyncService }
               : {}),
+            ...(options.authorizeSourceStructureApply
+              ? { sourceStructureApplyAuthority: (projectId: string, claimed: ActorRef) =>
+                options.authorizeSourceStructureApply!(request, projectId, claimed) }
+              : {}),
           },
           name,
           args,
@@ -199,6 +203,10 @@ async function handleRequest(
           : {}),
         ...(options.sourceStructureFlowSyncService
           ? { sourceStructureFlowSyncService: options.sourceStructureFlowSyncService }
+          : {}),
+        ...(options.authorizeSourceStructureApply
+          ? { sourceStructureApplyAuthority: (projectId: string, claimed: ActorRef) =>
+            options.authorizeSourceStructureApply!(request, projectId, claimed) }
           : {}),
       },
       sessionId,

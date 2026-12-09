@@ -85,6 +85,17 @@ test("S4 preview stays read-only and reports real directed evidence and selectio
     assert.equal(preview.relations.length, 2);
     assert.equal(preview.relations[0]!.relationKind, "calls");
     assert.equal(preview.relations.flatMap((r) => r.rawRelationIds).length, 2);
+    assert.ok(preview.nodes.every((node) => node.pathPrefix?.startsWith("src/")
+      && (node.fileCount ?? 0) >= 1 && (node.symbolCount ?? 0) >= 1));
+    assert.ok(preview.relations.every((relation) =>
+      relation.fromPathPrefix?.startsWith("src/")
+      && relation.toPathPrefix?.startsWith("src/")
+      && (relation.evidenceCount ?? 0) > 0
+      && relation.evidenceSample?.every((sample) => sample.fromSymbolName
+        && sample.toSymbolName && sample.sourceLocation?.path && sample.sourceLocation.startLine)));
+    assert.equal(preview.placement.proposedGroupId, null);
+    assert.equal(preview.placement.newNodesUnplaced, 3);
+    assert.equal(preview.placement.overlapRisk, "unknown_until_flow_layout");
     assert.equal(preview.destructiveActions, 0);
     assert.equal(repo.listInvestigationNodes(projectId).length, beforeNodes);
     assert.equal(repo.sourceStructureBindings.getSelection(projectId, "s4-alpha"), undefined);

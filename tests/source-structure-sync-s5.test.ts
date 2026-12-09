@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { startQuestBoardHttpRuntime } from "../src/server/runtime.js";
+import { QuestBoardDaemonClient } from "../src/adapters/daemon-client.js";
 import {
   CODE_GRAPH_SCHEMA_VERSION,
   CodeMapService,
@@ -190,6 +192,24 @@ const applyFields = (p: ReturnType<typeof prepare>, requestId: string) => ({
 const route = (projectId: string, action: string) =>
   "/projects/" + projectId + "/source-structure/flow-sync/" + action;
 
+test("subsystem relation pages reuse one pinned graph's completed result, never a refreshed snapshot", async () => {
+  await fixture(async (ctx) => {
+    const query = {
+      operation: "list_relations" as const,
+      fromPathPrefix: "src/Application",
+      toPathPrefix: "src/Service",
+    };
+    const first = ctx.codeMap.querySourceSubsystems(ctx.projectId, query);
+    const repeat = ctx.codeMap.querySourceSubsystems(ctx.projectId, query);
+    assert.strictEqual(repeat, first, "same graph/filters should avoid another expensive derivation");
+    ctx.provider.next = synthetic(ctx.projectId, "2026-10-22T00:00:00.000Z");
+    await ctx.codeMap.refresh({ projectId: ctx.projectId, rootPath: "/synthetic/s5" });
+    const next = ctx.codeMap.querySourceSubsystems(ctx.projectId, query);
+    assert.notStrictEqual(next, first, "a newly indexed graph cannot reuse prior snapshot results");
+    assert.equal(next.sourceIndexedAt, "2026-10-22T00:00:00.000Z");
+  });
+});
+
 test("S5 candidate/list and preview parity across HTTP, MCP, CLI and direct agent tool", async () => {
   await fixture(async (ctx) => {
     const h = await http(ctx);
@@ -274,6 +294,79 @@ test("S5 default apply fails closed on HTTP, MCP and CLI even with spoofed actor
     } finally { await h.close(); }
   });
 });
+
+test("single-operator localhost token enables only explicitly approved Source Structure apply", async () => {
+  await fixture(async (ctx) => {
+    const token = "local-questboard-source-structure-authorization-123456";
+    await assert.rejects(
+      startQuestBoardHttpRuntime(ctx.service, {
+        host: "0.0.0.0", port: 0, sourceStructureApplyLocalToken: token,
+      }), /localhost-only/);
+    await assert.rejects(
+      startQuestBoardHttpRuntime(ctx.service, {
+        host: "127.0.0.1", tailnetMode: true, port: 0,
+        sourceStructureApplyLocalToken: token,
+      }), /localhost-only/);
+    const runtime = await startQuestBoardHttpRuntime(ctx.service, {
+      host: "127.0.0.1", port: 0, codeMapService: ctx.codeMap,
+      sourceStructureFlowSyncService: ctx.sync,
+      sourceStructureApplyLocalToken: token,
+    });
+    const prepared = prepare(ctx);
+    const request = applyFields(prepared, "s5-local-token-apply-01");
+    const headers = {
+      "content-type": "application/json",
+      "x-questboard-request-id": request.requestId,
+      "x-questboard-actor-id": actor.id,
+      "x-questboard-actor-provider": actor.provider,
+    };
+    const post = async (tokenHeader?: string) => {
+      const response = await fetch(runtime.url + route(ctx.projectId, "apply"), {
+        method: "POST",
+        headers: {
+          ...headers,
+          ...(tokenHeader ? { "x-questboard-source-structure-apply-token": tokenHeader } : {}),
+        },
+        body: JSON.stringify(request),
+      });
+      return { status: response.status, body: await response.json() as any };
+    };
+    try {
+      for (const supplied of [undefined, "wrong-token"]) {
+        const denied = await post(supplied);
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.error.code, "source_structure_apply_unauthorized");
+      }
+      assert.equal(ctx.repository.listInvestigationNodes(ctx.projectId).length, 0);
+      const accepted = await post(token);
+      assert.equal(accepted.status, 200);
+      assert.equal(accepted.body.result.createdNodes, 3);
+      assert.equal(ctx.repository.listInvestigationNodes(ctx.projectId).length, 3);
+      const replay = await post(token);
+      assert.equal(replay.status, 200);
+      assert.equal(replay.body.result.replayed, true);
+      const oldToken = process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+      process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = token;
+      try {
+        const client = new QuestBoardDaemonClient(runtime.url);
+        const cliReplay = await client.callAgentTool(
+          "questboard_apply_source_structure_flow_sync", request) as any;
+        assert.equal(cliReplay.result.replayed, true);
+        const mcpReplay = await client.forwardMcp("s5-local-token-session", {
+          jsonrpc: "2.0", id: 42, method: "tools/call",
+          params: { name: "questboard_apply_source_structure_flow_sync", arguments: request },
+        }) as any;
+        assert.notEqual(mcpReplay.result.isError, true);
+        assert.equal(JSON.parse(mcpReplay.result.content[0].text).result.replayed, true);
+      } finally {
+        if (oldToken === undefined) delete process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN;
+        else process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN = oldToken;
+      }
+    } finally {
+      await runtime.close();
+    }
+  });
+});
 test("S5 transport-authenticated HTTP apply and MCP/CLI exact request replays share one terminal receipt", async () => {
   await fixture(async (ctx) => {
     const p = prepare(ctx);
@@ -335,7 +428,7 @@ test("S5 hardened boundary rejects forged pages, oversized or malformed selectio
       "source_structure_selection_cap");
     reject({ ...p.args, selectedSubsystemIds: ["code-map:node:legacy"] },
       "source_structure_bad_request");
-    reject({ ...p.args, pathPrefix: "/tmp/outside-source" },
+    reject({ ...p.args, pathPrefix: "/Users/" + "private/source" },
       "source_structure_bad_request");
     reject({ ...p.args, offset: -1 }, "source_structure_bad_request");
     reject({ ...p.args, selectedSubsystemIds: ["code-subsystem:node:" + "x".repeat(30_000)] },

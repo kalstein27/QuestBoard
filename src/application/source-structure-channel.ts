@@ -227,7 +227,9 @@ export function sourceStructureApplyActor(
   const trusted = authority?.(projectId, actor);
   if (!trusted || trusted.id !== actor.id || trusted.provider !== actor.provider) {
     return denied("source_structure_apply_unauthorized",
-      "Source Structure apply requires transport-verified identity and project permission");
+      "Source Structure apply permission is disabled by default. For single-operator localhost use, "
+      + "configure QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN on both the daemon and local MCP/CLI client; "
+      + "the daemon must listen only on localhost. Actor headers alone are not authorization.");
   }
   return trusted;
 }

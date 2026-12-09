@@ -178,7 +178,7 @@ test("S2 no raw evidence versus outside-selection zero relation diagnostics", ()
   assert.equal(filtered.selection.omittedEligibleRelationCount, 1);
 });
 
-test("S2 explicit selection is page-bound, bounded and snapshot-pinned", () => {
+test("S2 explicit selection crosses pages only within the exact pinned snapshot and filter", () => {
   const raw = fixture();
   const select = chosen(raw, ["src/Application", "src/Service"]);
   rejectCode(() => deriveSourceStructureSyncGraph(raw,
@@ -194,8 +194,9 @@ test("S2 explicit selection is page-bound, bounded and snapshot-pinned", () => {
     { ...select, selectedRelationIds: ["code:relation:not-selected"] }, pin),
     "unknown_selected_relation");
   const page = pageFor(raw, 0, 1);
-  rejectCode(() => deriveSourceStructureSyncGraph(raw,
-    { ...select, subsystemPage: page }, pin), "selected_outside_page");
+  const acrossPages = deriveSourceStructureSyncGraph(raw, { ...select, subsystemPage: page }, pin);
+  assert.equal(acrossPages.nodes.length, 2);
+  assert.equal(acrossPages.selection.subsystemPage.limit, 1);
   rejectCode(() => deriveSourceStructureSyncGraph(raw,
     { ...select, subsystemPage: { ...select.subsystemPage, offset: 1 } }, pin),
     "invalid_pinned_page");
@@ -245,6 +246,10 @@ test("S2 5k+ synthetic nodes remain explicitly bounded, page drift and cap do no
   const nextPage = pageFor(large, 12, 12, pin, firstPage.queryId);
   assert.equal(nextPage.offset, 12);
   assert.equal(nextPage.snapshotId, pin);
+  const crossPage = deriveSourceStructureSyncGraph(large, {
+    ...selected, selectedSubsystemIds: [firstPage.nodes[0]!.id, nextPage.nodes[0]!.id],
+  }, pin);
+  assert.equal(crossPage.nodes.length, 2);
   rejectCode(() => deriveSourceStructureSyncGraph(large,
     { ...selected, selectedSubsystemIds: firstPage.nodes.map((n) => n.id).concat(["extra"]) }, pin),
   "selection_node_cap");
@@ -306,7 +311,7 @@ test("S2 exact filtered pagination and stable raw binding across reindex raw-id 
   assert.notEqual(before.evidenceFingerprint, after.evidenceFingerprint);
 });
 
-test("S2 refuses over-24 relation fanout rather than silently projecting a partial graph", () => {
+test("S2 orders over-24 relation fanout by evidence and reports omitted counts", () => {
   const members = Array.from({ length: 6 }, (_, i) =>
     node("g" + i, "Group" + i, "src/Group" + i + "/Entry.php"));
   const links: CodeRelation[] = [];
@@ -327,7 +332,13 @@ test("S2 refuses over-24 relation fanout rather than silently projecting a parti
   const selection = { subsystemPage: page,
     selectedSubsystemIds: page.nodes.map((entry) => entry.id),
     expectedSourceIndexedAt: stamp, expectedSnapshotId: pin };
-  rejectCode(() => deriveSourceStructureSyncGraph(raw, selection, pin), "selection_relation_cap");
+  const automatic = deriveSourceStructureSyncGraph(raw, selection, pin);
+  assert.equal(automatic.relations.length, 24);
+  assert.equal(automatic.selection.omittedEligibleRelationCount, 6);
+  const reordered = { ...raw, nodes: [...raw.nodes].reverse(), relations: [...raw.relations].reverse() };
+  const stable = deriveSourceStructureSyncGraph(reordered, selection, pin);
+  assert.deepEqual(automatic.relations.map(r => r.sourceId),
+    stable.relations.map(r => r.sourceId));
   const limited = deriveSourceStructureSyncGraph(raw,
     { ...selection, selectedRelationIds: projection.relations.slice(0, 24).map((r) => r.id) }, pin);
   assert.equal(limited.relations.length, 24);

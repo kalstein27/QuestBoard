@@ -199,6 +199,8 @@ async function runOne(
         const resource = snapshotSizeErrorFromReply(reply.resource);
         if (resource) { finish(resource); return; }
         if (reply.code.startsWith("source_structure_") || reply.code === "invalid_pinned_page"
+          || reply.code === "selection_relation_cap" || reply.code === "selection_node_cap"
+          || reply.code === "unknown_selected_relation"
           || reply.code === "selected_outside_page" || reply.code === "invalid_raw_anchor"
           || reply.code === "anchor_outside_selection") {
           finish(new SourceStructureSelectionError(reply.code, reply.message));

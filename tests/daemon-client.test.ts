@@ -224,6 +224,42 @@ test("late client deadline is replayed once to the same MCP read without repeati
   assert.equal(calls, 2, "the failed read can be retried after its one-shot error is consumed");
 });
 
+test("slow subsystem relation read does not block a different ordinary Code Map read", async () => {
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+  let calls = 0;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    const { message } = JSON.parse(String(init?.body));
+    if (message.params.name === "questboard_query_code_map_subsystems") await slowGate;
+    return new Response(JSON.stringify({
+      jsonrpc: "2.0", id: message.id, result: { structuredContent: { ready: true } },
+    }));
+  }) as typeof fetch;
+  const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", fetchImpl,
+    { requestTimeoutMs: 1000 });
+  const msg = (id: number, name: string) => ({
+    jsonrpc: "2.0", id, method: "tools/call",
+    params: { name, arguments: { projectId: "large-php" } },
+  });
+  const first = await client.forwardMcp("concurrent-reads",
+    msg(1, "questboard_query_code_map_subsystems")) as any;
+  assert.equal(first.result.structuredContent.error.code, "code_map_read_pending");
+  try {
+    const ordinary = await client.forwardMcp("concurrent-reads",
+      msg(2, "questboard_query_code_map")) as any;
+    assert.equal(ordinary.result.structuredContent.ready, true);
+    assert.equal(calls, 2, "the unrelated read starts while the heavy one is pending");
+    const duplicate = await client.forwardMcp("concurrent-reads",
+      msg(3, "questboard_query_code_map_subsystems")) as any;
+    assert.equal(duplicate.result.structuredContent.error.code, "code_map_read_pending");
+    assert.equal(calls, 2, "the same heavy read is never duplicated");
+  } finally {
+    releaseSlow();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+});
+
 test("daemon read worker timeout remains unchanged when the client receives a response", async () => {
   const workerError = {
     code: "read_worker_timeout",

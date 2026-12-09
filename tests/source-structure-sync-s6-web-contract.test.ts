@@ -40,6 +40,8 @@ test("S6 pins pages and invalidates stale selection/preview on lifecycle transit
   assert.match(js, /search\.set\("expectedSnapshotId", priorPage\.snapshotId\)/);
   assert.match(js, /current\.selected = new Set\(\)/);
   assert.match(js, /current\.preview = null/);
+  assert.match(js, /if \(!sameFilter \|\| !priorPage\) current\.selected = new Set\(\)/);
+  assert.match(js, /candidates\.snapshotId !== priorPage\.snapshotId/);
 });
 test("S6 preview makes evidence gaps and protected states visible, never fabricating relations", () => {
   for (const status of ["Create", "Unchanged", "Evidence changed", "Stale", "Detached", "Blocked"]) {
@@ -50,6 +52,9 @@ test("S6 preview makes evidence gaps and protected states visible, never fabrica
   assert.match(js, /evidenceTruncated/);
   assert.match(js, /Evidence IDs:/);
   assert.match(js, /No evidence-backed relations within the selection/);
-  assert.match(js, /Only this page is eligible/);
+  assert.match(js, /selected across pinned pages/);
+  assert.match(js, /item\.fromPathPrefix/);
+  assert.match(js, /item\.evidenceSample/);
+  assert.match(js, /preview\.placement/);
   assert.match(css, /\.source-structure-lock/);
 });

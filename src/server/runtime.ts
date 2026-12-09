@@ -1,8 +1,10 @@
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { QuestBoardService } from "../application/quest-board-service.js";
+import type { ActorRef } from "../core/domain.js";
 import type { CodeMapService } from "../application/code-map-service.js";
 import type { CodeMapInvestigationSyncService } from "../application/code-map-investigation-sync.js";
 import type { SourceStructureFlowSyncService } from "../application/source-structure-flow-sync.js";
@@ -27,6 +29,8 @@ export interface QuestBoardHttpRuntimeOptions {
   codeMapService?: CodeMapService;
   codeMapInvestigationSyncService?: CodeMapInvestigationSyncService;
   sourceStructureFlowSyncService?: SourceStructureFlowSyncService;
+  /** Explicit localhost-only single-operator bearer token, never enabled by default. */
+  sourceStructureApplyLocalToken?: string;
   codeMapAugmentationService?: CodeMapAugmentationService;
   codeScopeBindingService?: CodeScopeBindingService;
   agentFocusService?: AgentFocusService;
@@ -48,10 +52,19 @@ export async function startQuestBoardHttpRuntime(
   options: QuestBoardHttpRuntimeOptions = {},
 ): Promise<QuestBoardHttpRuntime> {
   const tailnetMode = options.tailnetMode ?? false;
+  if (tailnetMode && options.sourceStructureApplyLocalToken !== undefined) {
+    throw new Error("Source Structure local apply requires a localhost-only daemon listener");
+  }
   const configuredHost = options.host ?? process.env.QUESTBOARD_HOST;
   const host = tailnetMode ? requireTailscaleIpv4() : parseQuestBoardHost(configuredHost);
   const requestedPort = options.port ?? parseQuestBoardPort(process.env.QUESTBOARD_PORT);
   validateListenPort(requestedPort);
+  const localToken = options.sourceStructureApplyLocalToken;
+  if (localToken !== undefined && (!/^[A-Za-z0-9_-]{32,128}$/.test(localToken)
+    || tailnetMode || !isLoopbackHost(host))) {
+    throw new Error("Source Structure local apply requires a 32-128 character random token and localhost-only daemon listener");
+  }
+  const expectedToken = localToken ? Buffer.from(localToken, "utf8") : undefined;
 
   const webRoot = options.webRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../../web");
   const server = createQuestBoardHttpServer(service, {
@@ -61,6 +74,15 @@ export async function startQuestBoardHttpRuntime(
     ...(options.codeMapService ? { codeMapService: options.codeMapService } : {}),
     ...(options.codeMapInvestigationSyncService ? { codeMapInvestigationSyncService: options.codeMapInvestigationSyncService } : {}),
     ...(options.sourceStructureFlowSyncService ? { sourceStructureFlowSyncService: options.sourceStructureFlowSyncService } : {}),
+    ...(expectedToken ? { authorizeSourceStructureApply: (
+      request: IncomingMessage, _projectId: string, actor: ActorRef,
+    ) => {
+      const address = request.socket.remoteAddress;
+      const supplied = request.headers["x-questboard-source-structure-apply-token"];
+      if ((address !== "127.0.0.1" && address !== "::1" && address !== "::ffff:127.0.0.1")
+        || typeof supplied !== "string" || Buffer.byteLength(supplied) !== expectedToken.length) return undefined;
+      return timingSafeEqual(Buffer.from(supplied), expectedToken) ? actor : undefined;
+    } } : {}),
     ...(options.codeMapAugmentationService ? { codeMapAugmentationService: options.codeMapAugmentationService } : {}),
     ...(options.codeScopeBindingService ? { codeScopeBindingService: options.codeScopeBindingService } : {}),
     ...(options.agentFocusService ? { agentFocusService: options.agentFocusService } : {}),

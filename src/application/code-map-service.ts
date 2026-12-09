@@ -361,6 +361,8 @@ export class CodeMapService {
   readonly #manualRelations: CodeMapManualRelationReader | undefined;
   readonly #persistence: CodeMapPersistenceConfig | undefined;
   readonly #cache = new Map<string, CodeMapSnapshot>();
+  /** Bounded repeat-read results scoped to one immutable graph, held weakly so refreshes release them. */
+  readonly #sourceSubsystemQueryCache = new WeakMap<CodeGraphSnapshot, Map<string, CodeSourceSubsystemQueryResult>>();
   readonly #snapshotStates = new Map<string, CodeMapSnapshotLifecycleState>();
   readonly #snapshotIdentities = new Map<string, CodeMapSnapshotIdentity>();
   readonly #indexedRootIdentities = new Map<string, string>();
@@ -809,13 +811,26 @@ export class CodeMapService {
         `Code Map has not been indexed for project ${projectId}`,
       );
     }
-    return queryCodeSourceSubsystems(
+    // A slow list_relations can outlive the MCP reply. Its next exact retry
+    // should reuse the completed bounded page instead of re-deriving the graph.
+    // The graph object changes on refresh/invalidation; a WeakMap never pins
+    // the retired snapshot in memory. Keep only eight pages per live graph.
+    const key = JSON.stringify([projectId, input, this.#snapshotIdentities.get(projectId)?.snapshotId]);
+    const pages = this.#sourceSubsystemQueryCache.get(cached.graph);
+    const hit = pages?.get(key);
+    if (hit) return hit;
+    const result = queryCodeSourceSubsystems(
       cached.graph,
       cached.projection,
       input,
       this.providerCapabilities(projectId),
       this.#snapshotIdentities.get(projectId)?.snapshotId,
     );
+    const store = pages ?? new Map<string, CodeSourceSubsystemQueryResult>();
+    if (store.size >= 8) store.delete(store.keys().next().value!);
+    store.set(key, result);
+    if (!pages) this.#sourceSubsystemQueryCache.set(cached.graph, store);
+    return result;
   }
 
   async providerCapabilitiesWithPreflight(

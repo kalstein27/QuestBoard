@@ -31,15 +31,15 @@ export class SourceStructureSelectionError extends Error {
 }
 
 export interface SourceStructureSelection {
-  /** Mandatory exact, user-visible page from queryCodeSourceSubsystems(list_subsystems). */
+  /** Mandatory exact pinned page establishing the snapshot and grouping. */
   subsystemPage: Extract<CodeSourceSubsystemQueryResult, { operation: "list_subsystems" }>;
   /** The exact optional pathPrefix filter used to fetch the pinned page. */
   pathPrefixFilter?: string;
-  /** Explicit IDs from that page, never implicit all-candidates sync. */
+  /** Explicit IDs from this pinned snapshot/grouping, across any page. */
   selectedSubsystemIds: readonly string[];
   /** Optional project-local raw anchors within the selected subsystem IDs. */
   selectedRawAnchorIds?: readonly string[];
-  /** Optional exact derived/raw relation IDs. If omitted, all eligible selected edges must fit the cap. */
+  /** Optional exact relation IDs. If omitted, choose up to 24 strongest edges. */
   selectedRelationIds?: readonly string[];
   /** Both pins are mandatory even on page zero; caller obtains snapshotId from its normal read boundary. */
   expectedSourceIndexedAt: string;
@@ -51,6 +51,10 @@ export interface SourceStructureEvidence {
   fromRawNodeId: string;
   toRawNodeId: string;
   confidence: number;
+  fromSymbolName?: string;
+  toSymbolName?: string;
+  fromSymbolPath?: string;
+  toSymbolPath?: string;
   sourceLocation?: CodeSourceLocation;
   label?: string;
   provenance?: CodeRelation["provenance"];
@@ -65,6 +69,8 @@ export interface SourceStructureSyncNode {
   title: string;
   pathPrefix: string;
   classification: string;
+  fileCount?: number;
+  symbolCount?: number;
   rawOwnerNodeId?: string;
   ownerContainment: readonly string[];
 }
@@ -77,6 +83,8 @@ export interface SourceStructureSyncRelation {
   kind: CodeSourceSubsystemRelationKind;
   directed: true;
   sourceRelationCount: number;
+  fromPathPrefix: string;
+  toPathPrefix: string;
   /** Real raw facts only; samples are bounded, the full graph participates in the fingerprint. */
   rawRelationIds: readonly string[];
   evidence: readonly SourceStructureEvidence[];
@@ -137,7 +145,8 @@ function uniqueSorted(values: readonly string[], label: string): string[] {
   return sorted;
 }
 function sourcePath(value: string | undefined): string | undefined {
-  if (!value || value.startsWith("/") || value.includes("\\") || value.split("/").includes("..")) return undefined;
+  if (!value || value.startsWith("/") || /^[A-Za-z]:\//.test(value)
+    || value.includes("\\") || value.split("/").includes("..")) return undefined;
   const clean = value.replace(/^\.\//, "");
   return clean && !clean.split("/").some((part) => !part) ? clean : undefined;
 }
@@ -154,16 +163,23 @@ function containedBy(node: CodeNode, group: { pathPrefix: string; classification
 function error(code: string, message: string): never {
   throw new SourceStructureSelectionError(code, message);
 }
-function stableEvidence(relation: CodeRelation): SourceStructureEvidence {
+function stableEvidence(relation: CodeRelation, rawNodes: ReadonlyMap<string, CodeNode>): SourceStructureEvidence {
   const first = [...(relation.evidence ?? [])].sort((a, b) =>
     JSON.stringify(a.location).localeCompare(JSON.stringify(b.location))
       || (a.label ?? "").localeCompare(b.label ?? ""))[0];
+  const fromSymbolPath = sourcePath(rawNodes.get(relation.from)?.location?.path);
+  const toSymbolPath = sourcePath(rawNodes.get(relation.to)?.location?.path);
+  const evidencePath = sourcePath(first?.location?.path);
   return {
     rawRelationId: relation.id,
     fromRawNodeId: relation.from,
     toRawNodeId: relation.to,
     confidence: relation.confidence,
-    ...(first?.location ? { sourceLocation: { ...first.location } } : {}),
+    ...(rawNodes.get(relation.from)?.name ? { fromSymbolName: rawNodes.get(relation.from)!.name } : {}),
+    ...(rawNodes.get(relation.to)?.name ? { toSymbolName: rawNodes.get(relation.to)!.name } : {}),
+    ...(fromSymbolPath ? { fromSymbolPath } : {}),
+    ...(toSymbolPath ? { toSymbolPath } : {}),
+    ...(first?.location && evidencePath ? { sourceLocation: { ...first.location, path: evidencePath } } : {}),
     ...(first?.label ? { label: first.label } : {}),
     ...(relation.provenance ? { provenance: [...relation.provenance] } : {}),
   };
@@ -244,11 +260,11 @@ export function deriveSourceStructureSyncGraph(
       || group.pathPrefix !== expectedPage[index]?.pathPrefix)) {
     error("invalid_pinned_page", "Page does not match the exact indexed selection/filter/offset");
   }
-  const pageIds = new Set(page.nodes.map((node) => node.id));
+  const eligibleGroupIds = new Set(filteredGroups.map((node) => node.id));
   const allGroups = new Map(full.nodes.map((node) => [node.id, node]));
   for (const groupId of groupIds) {
-    if (!pageIds.has(groupId) || !allGroups.has(groupId))
-      error("selected_outside_page", "Selected subsystem is absent from the pinned page");
+    if (!eligibleGroupIds.has(groupId) || !allGroups.has(groupId))
+      error("selected_outside_page", "Selected subsystem is absent from the pinned snapshot or path filter");
   }
   const selectedGroups = groupIds.map((groupId) => allGroups.get(groupId)!);
   const rawNodeById = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -265,6 +281,7 @@ export function deriveSourceStructureSyncGraph(
     id: id(SOURCE_STRUCTURE_SYNC_BINDING_PREFIX, [graph.projectId, "subsystem", group.id]),
     sourceId: group.id, sourceType: "subsystem", identityKey: group.id,
     title: group.pathPrefix, pathPrefix: group.pathPrefix, classification: group.classification,
+    fileCount: group.fileCount, symbolCount: group.symbolCount,
     ownerContainment: [],
   }));
   for (const rawId of rawIds) {
@@ -292,7 +309,8 @@ export function deriveSourceStructureSyncGraph(
   for (const relation of full.relations) {
     if (!selectedGroupsSet.has(relation.fromSubsystemId) || !selectedGroupsSet.has(relation.toSubsystemId)) continue;
     const evidence = relation.sourceRelationIds.map((relationId) => rawRelations.get(relationId))
-      .filter((item): item is CodeRelation => Boolean(item)).map(stableEvidence);
+      .filter((item): item is CodeRelation => Boolean(item))
+      .map((item) => stableEvidence(item, rawNodeById));
     if (relation.sourceRelationCount < 1 || evidence.length === 0
       || evidence.some((item) => !rawRelations.has(item.rawRelationId)))
       error("missing_raw_evidence", "Subsystem relation is missing actual raw provenance");
@@ -304,12 +322,14 @@ export function deriveSourceStructureSyncGraph(
       from: bindingBySource.get(relation.fromSubsystemId)!,
       to: bindingBySource.get(relation.toSubsystemId)!,
       kind: relation.kind, directed: true, sourceRelationCount: relation.sourceRelationCount,
+      fromPathPrefix: relation.fromPathPrefix, toPathPrefix: relation.toPathPrefix,
       rawRelationIds: evidence.map((item) => item.rawRelationId),
       evidence, evidenceTruncated: relation.evidenceTruncated,
     });
   }
   // Optional exact raw anchor-to-anchor edges, grouped by stable endpoint identities.
   // Reindexing may change raw relation IDs, but never renames the binding by itself.
+  const nodesForBinding = new Map(syncNodes.map((node) => [node.id, node.pathPrefix]));
   const selectedRaw = new Set(rawIds);
   const anchorAggregates = new Map<string, CodeRelation[]>();
   for (const relation of graph.relations) {
@@ -325,12 +345,14 @@ export function deriveSourceStructureSyncGraph(
   for (const [key, group] of anchorAggregates) {
     const [from, kind, to] = JSON.parse(key) as [string, CodeSourceSubsystemRelationKind, string];
     const sorted = [...group].sort((a, b) => a.id.localeCompare(b.id));
-    const evidence = sorted.slice(0, SOURCE_STRUCTURE_SYNC_LIMITS.evidence).map(stableEvidence);
+    const evidence = sorted.slice(0, SOURCE_STRUCTURE_SYNC_LIMITS.evidence)
+      .map((item) => stableEvidence(item, rawNodeById));
     const sourceId = id("source-structure-sync:raw-relation:v1:", [graph.projectId, from, kind, to]);
     candidates.push({
       id: id(SOURCE_STRUCTURE_SYNC_RELATION_PREFIX, [graph.projectId, "raw", from, kind, to]),
       sourceId, from, to, kind, directed: true,
       sourceRelationCount: sorted.length,
+      fromPathPrefix: nodesForBinding.get(from)!, toPathPrefix: nodesForBinding.get(to)!,
       rawRelationIds: evidence.map((entry) => entry.rawRelationId),
       evidence, evidenceTruncated: sorted.length > evidence.length,
     });
@@ -340,11 +362,13 @@ export function deriveSourceStructureSyncGraph(
     error("relation_identity_collision", "Derived relation ID collision");
   if (requestedEdges?.some((relationId) => !candidates.some((entry) => entry.sourceId === relationId)))
     error("unknown_selected_relation", "Relation selection contains an ID outside the eligible selected endpoints");
-  const selected = requestedEdges
+  const selected = (requestedEdges
     ? candidates.filter((relation) => requestedEdges.includes(relation.sourceId))
-    : candidates;
+    : [...candidates].sort((a, b) => b.sourceRelationCount - a.sourceRelationCount
+        || a.id.localeCompare(b.id)).slice(0, SOURCE_STRUCTURE_SYNC_LIMITS.relations))
+    .sort((a, b) => a.id.localeCompare(b.id));
   if (selected.length > SOURCE_STRUCTURE_SYNC_LIMITS.relations)
-    error("selection_relation_cap", "Explicitly narrow selected relations to at most 24");
+    error("selection_relation_cap", "Selected relation IDs exceed the maximum of 24; narrow selectedRelationIds");
   const evidenceFingerprint = fingerprintEvidence(graph);
   const selectionFingerprint = digest([
     SOURCE_STRUCTURE_SYNC_SCHEMA_VERSION, graph.projectId, currentSnapshotId, graph.indexedAt,

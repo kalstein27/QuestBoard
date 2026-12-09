@@ -2567,7 +2567,7 @@ async function loadSourceStructurePage(offset, pathPrefix) {
   const priorPage = current.page;
   const sameFilter = current.pathPrefix === pathPrefix;
   current.preview = null;
-  current.selected = new Set();
+  if (!sameFilter || !priorPage) current.selected = new Set();
   current.page = null;
   current.error = null;
   current.loading = true;
@@ -2578,7 +2578,7 @@ async function loadSourceStructurePage(offset, pathPrefix) {
     }
     const search = new URLSearchParams({ offset: String(offset), limit: "12" });
     if (pathPrefix) search.set("pathPrefix", pathPrefix);
-    if (offset > 0 && sameFilter && priorPage?.snapshotId && priorPage.sourceIndexedAt) {
+    if (sameFilter && priorPage?.snapshotId && priorPage.sourceIndexedAt) {
       search.set("expectedSnapshotId", priorPage.snapshotId);
       search.set("expectedSourceIndexedAt", priorPage.sourceIndexedAt);
       if (priorPage.queryId) search.set("expectedQueryId", priorPage.queryId);
@@ -2586,6 +2586,9 @@ async function loadSourceStructurePage(offset, pathPrefix) {
     const { candidates } = await api(`${sourceStructureEndpoint("candidates")}?${search}`, { signal: cancellation.signal });
     if (sequence !== current.requestVersion || current.projectId !== state.projectId) return;
     if (!candidates?.snapshotId) throw new Error("A pinned Code Map snapshot is required.");
+    if (sameFilter && priorPage && (candidates.snapshotId !== priorPage.snapshotId
+      || candidates.sourceIndexedAt !== priorPage.sourceIndexedAt
+      || candidates.queryId !== priorPage.queryId)) current.selected = new Set();
     current.page = candidates;
     current.offset = offset;
     current.pathPrefix = pathPrefix;
@@ -2660,7 +2663,7 @@ function renderSourceStructure() {
     : "";
   el["source-structure-status"].textContent = current.loading
     ? "Reading a pinned source page…"
-    : current.error || (page ? `${current.selected.size} selected · up to 12 nodes / 24 relations / 16 evidence samples. Only this page is eligible.` : "");
+    : current.error || (page ? `${current.selected.size} selected across pinned pages · up to 12 nodes / 24 relations / 16 evidence samples.` : "");
   candidates.replaceChildren();
   if (page) {
     for (const item of page.nodes) {
@@ -2704,20 +2707,32 @@ function renderSourceStructure() {
   const notices = node("div", "source-structure-warnings");
   const warnings = [...(preview.warnings || [])];
   if (diagnostics.noSelectedRelationsReason) warnings.unshift(`No relations: ${diagnostics.noSelectedRelationsReason}`);
-  if (selection.omittedEligibleRelationCount) warnings.push(`${selection.omittedEligibleRelationCount} eligible relations omitted by selection`);
-  if (selection.subsystemPage?.truncated) warnings.push("Additional source directories are outside this pinned page.");
+  if (selection.omittedEligibleRelationCount) warnings.push(`${selection.omittedEligibleRelationCount} eligible relations omitted by selection or the 24-relation cap`);
+  if (selection.subsystemPage?.truncated) warnings.push("More source directories exist on other pages of this snapshot.");
+  if (preview.placement) warnings.push(
+    `Existing Flow: ${preview.placement.existingPlacedNodes ?? 0} positioned nodes, ${preview.placement.existingFlowGroups ?? 0} groups. `
+    + `${preview.placement.newNodesUnplaced ?? 0} new nodes have no coordinates or group yet; overlap risk is not verified.`);
   for (const warning of new Set(warnings)) notices.append(node("p", "source-structure-warning", warning));
   result.append(notices);
   const rows = node("div", "code-map-sync-list");
-  for (const item of preview.nodes || []) rows.append(codeMapSyncRow("Node", item.sourceId, item.state, item.reason || ""));
+  for (const item of preview.nodes || []) {
+    rows.append(codeMapSyncRow("Node", item.pathPrefix || item.title || item.sourceId, item.state,
+      `${item.fileCount ?? "?"} files · ${item.symbolCount ?? "?"} symbols${item.reason ? " · " + item.reason : ""}`));
+  }
   for (const item of preview.relations || []) {
-    const summary = `${item.fromBindingId} → ${item.toBindingId}`;
+    const summary = `${item.fromPathPrefix || item.fromBindingId} → ${item.toPathPrefix || item.toBindingId}`;
     const row = codeMapSyncRow("Relation", summary, item.state,
       `${item.relationKind || "relation"} · ${item.evidenceCount ?? 0} raw facts${item.evidenceTruncated ? " (samples truncated)" : ""}${item.reason ? " · " + item.reason : ""}`);
     rows.append(row);
     if (item.rawRelationIds?.length) {
       const facts = node("small", "source-structure-evidence", `Evidence IDs: ${item.rawRelationIds.join(", ")}`);
       rows.append(facts);
+    }
+    for (const sample of item.evidenceSample || []) {
+      const location = sample.sourceLocation?.path
+        ? `${sample.sourceLocation.path}:${sample.sourceLocation.startLine ?? "?"}` : "location unavailable";
+      rows.append(node("small", "source-structure-evidence",
+        `${sample.fromSymbolName || sample.fromRawNodeId} → ${sample.toSymbolName || sample.toRawNodeId} · ${location} · ${sample.rawRelationId}`));
     }
   }
   if (!preview.relations?.length) rows.append(node("p", "source-structure-status", "No evidence-backed relations within the selection. None will be invented."));

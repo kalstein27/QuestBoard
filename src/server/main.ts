@@ -110,6 +110,8 @@ const agentFocusService = new AgentFocusService(
 const tailnetMode = process.argv.includes("--tailnet") || process.env.QUESTBOARD_TAILNET === "1";
 const httpRuntime = await startQuestBoardHttpRuntime(service, {
   tailnetMode,
+  ...(process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN !== undefined
+    ? { sourceStructureApplyLocalToken: process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN } : {}),
   ...(gate ? { requestGate: gate } : {}),
   daemonIdentity,
   ...(codeMapRuntime.service ? { codeMapService: codeMapRuntime.service } : {}),

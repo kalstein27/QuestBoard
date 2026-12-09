@@ -17,6 +17,7 @@ const LONG_RUNNING_REQUEST_TIMEOUT_MS = 120_000;
 // daemon admission/IPC and HTTP response delivery, independently of its env.
 const CODE_MAP_READ_REQUEST_TIMEOUT_MS = 135_000;
 const DAEMON_CLIENT_HEADER = "x-questboard-daemon-client";
+const SOURCE_STRUCTURE_APPLY_TOOL = "questboard_apply_source_structure_flow_sync";
 const LONG_RUNNING_AGENT_TOOLS = new Set([
   "questboard_refresh_code_map",
   "questboard_capture_flow_view",
@@ -41,8 +42,8 @@ export interface QuestBoardDaemonClientOptions {
 
 export class QuestBoardDaemonClient {
   readonly baseUrl: string;
-  private pendingSlowRead: Promise<unknown> | undefined;
-  private lateReadFailure: { key: string; expiresAt: number; response: Record<string, unknown> } | undefined;
+  private readonly pendingSlowReads = new Map<string, Promise<unknown>>();
+  private readonly lateReadFailures = new Map<string, { expiresAt: number; response: Record<string, unknown> }>();
 
   constructor(
     baseUrl: string,
@@ -102,6 +103,7 @@ export class QuestBoardDaemonClient {
       { name, arguments: input },
       this.requestTimeoutMs(name),
       CODE_MAP_READ_AGENT_TOOLS.has(name),
+      name === SOURCE_STRUCTURE_APPLY_TOOL,
     );
     const payload = await response.json() as {
       result?: unknown;
@@ -122,7 +124,8 @@ export class QuestBoardDaemonClient {
     const request = async () => {
       try {
         const response = await this.postJson("/_questboard/mcp-proxy", { sessionId, message }, timeoutMs,
-          tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool));
+          tool !== undefined && CODE_MAP_READ_AGENT_TOOLS.has(tool),
+          tool === SOURCE_STRUCTURE_APPLY_TOOL);
         return response.status === 204 ? null : await response.json() as unknown;
       } catch (error) {
         // Preserve the client's own deadline in the same bounded MCP resource
@@ -148,10 +151,13 @@ export class QuestBoardDaemonClient {
     // Never replay or detach a mutation.
     if (!tool || !CODE_MAP_READ_AGENT_TOOLS.has(tool) || (typeof id !== "number" && typeof id !== "string")) return request();
     const key = createHash("sha256").update(JSON.stringify([sessionId, (message as { params: unknown }).params])).digest("hex");
-    if (this.lateReadFailure && this.lateReadFailure.expiresAt <= Date.now()) this.lateReadFailure = undefined;
-    if (this.lateReadFailure?.key === key) {
-      const response = this.lateReadFailure.response;
-      this.lateReadFailure = undefined;
+    for (const [itemKey, item] of this.lateReadFailures) {
+      if (item.expiresAt <= Date.now()) this.lateReadFailures.delete(itemKey);
+    }
+    const late = this.lateReadFailures.get(key);
+    if (late) {
+      const response = late.response;
+      this.lateReadFailures.delete(key);
       return { ...response, id };
     }
     const retry = () => ({
@@ -162,19 +168,31 @@ export class QuestBoardDaemonClient {
         structuredContent: { error: { code: "code_map_read_pending", retryable: true, retryAfterMs: 1000 } },
       },
     });
-    if (this.pendingSlowRead) return retry();
+    if (this.pendingSlowReads.has(key)) return retry();
+    if (this.pendingSlowReads.size >= 8) {
+      return { jsonrpc: "2.0", id, result: {
+        isError: true,
+        content: [{ type: "text", text: "Code Map client read concurrency limit (8) reached; retry later." }],
+        structuredContent: { error: { code: "code_map_client_read_busy", retryable: true, retryAfterMs: 1000 } },
+      } };
+    }
     const pending = request();
+    this.pendingSlowReads.set(key, pending);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = Symbol("read-pending");
     try {
       const result = await Promise.race([pending, new Promise<typeof deadline>(resolve => {
         timer = setTimeout(() => resolve(deadline), Math.min(3500, Math.max(1, Math.floor(timeoutMs * 0.7))));
       })]);
-      if (result !== deadline) return result;
-      this.pendingSlowRead = pending;
-      const clear = () => { if (this.pendingSlowRead === pending) this.pendingSlowRead = undefined; };
+      if (result !== deadline) {
+        this.pendingSlowReads.delete(key);
+        return result;
+      }
+      const clear = () => {
+        if (this.pendingSlowReads.get(key) === pending) this.pendingSlowReads.delete(key);
+      };
       void pending.then(value => {
-        // Keep only one bounded failure, never a stale successful snapshot.
+        // Keep bounded per-request failures, never a stale successful snapshot.
         // Deliver once to the same session/tool/arguments with the retry's ID.
         const response = value as (Record<string, unknown> & { result?: {
           isError?: boolean;
@@ -187,11 +205,18 @@ export class QuestBoardDaemonClient {
           && (response.result?.isError === true || response.error || content?.codeMap?.snapshotReadError
             || content?.refresh?.state === "failed" || content?.refresh?.lastGoodSnapshotVerificationError)
           && Buffer.byteLength(JSON.stringify(response)) <= 64 * 1024) {
-          this.lateReadFailure = { key, response, expiresAt: Date.now() + 120_000 };
+          if (this.lateReadFailures.size >= 8) {
+            const oldest = this.lateReadFailures.keys().next().value;
+            if (oldest !== undefined) this.lateReadFailures.delete(oldest);
+          }
+          this.lateReadFailures.set(key, { response, expiresAt: Date.now() + 120_000 });
         }
         clear();
       }, clear);
       return retry();
+    } catch (error) {
+      this.pendingSlowReads.delete(key);
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -221,7 +246,8 @@ export class QuestBoardDaemonClient {
       : (this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   }
 
-  private async postJson(pathname: string, body: unknown, timeoutMs: number, readOnly = false): Promise<Response> {
+  private async postJson(pathname: string, body: unknown, timeoutMs: number, readOnly = false,
+    sourceStructureApply = false): Promise<Response> {
     let response: Response;
     const started = readOnly ? performance.now() : 0;
     try {
@@ -230,6 +256,12 @@ export class QuestBoardDaemonClient {
         headers: {
           "content-type": "application/json",
           [DAEMON_CLIENT_HEADER]: "1",
+          ...(sourceStructureApply && ["127.0.0.1", "localhost", "[::1]"]
+            .includes(new URL(this.baseUrl).hostname)
+            && new URL(this.baseUrl).protocol === "http:"
+            && process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN
+            ? { "x-questboard-source-structure-apply-token": process.env.QUESTBOARD_SOURCE_STRUCTURE_APPLY_TOKEN }
+            : {}),
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),

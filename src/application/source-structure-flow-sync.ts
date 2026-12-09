@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ActorRef, InvestigationItem, InvestigationItemLink, InvestigationNode } from "../core/domain.js";
-import { deriveSourceStructureSyncGraph, type SourceStructureSelection, type SourceStructureSyncGraph } from "./source-structure-sync-graph.js";
+import { deriveSourceStructureSyncGraph, type SourceStructureEvidence, type SourceStructureSelection, type SourceStructureSyncGraph } from "./source-structure-sync-graph.js";
 import type { CodeGraphSnapshot } from "./code-intelligence.js";
 import { SourceStructureBindingConflict, type SourceStructureBinding, type SourceStructureWrite } from "./source-structure-binding.js";
 import type { MutationRequest } from "./quest-board-repository.js";
@@ -21,12 +21,19 @@ export interface SourceStructurePreviewEntry {
   state: SourceStructurePreviewState;
   reason?: string;
   targetId?: string | undefined;
+  title?: string;
+  pathPrefix?: string;
+  fileCount?: number;
+  symbolCount?: number;
+  fromPathPrefix?: string;
+  toPathPrefix?: string;
   fromBindingId?: string;
   toBindingId?: string;
   relationKind?: string;
   rawRelationIds?: readonly string[];
   evidenceCount?: number;
   evidenceTruncated?: boolean;
+  evidenceSample?: readonly SourceStructureEvidence[];
 }
 export interface SourceStructureFlowPreview {
   projectId: string;
@@ -42,6 +49,14 @@ export interface SourceStructureFlowPreview {
   relations: SourceStructurePreviewEntry[];
   counts: Record<SourceStructurePreviewState, number>;
   warnings: string[];
+  /** These are honest layout facts; unplaced new nodes have no collision-free coordinates yet. */
+  placement: {
+    existingPlacedNodes: number;
+    existingFlowGroups: number;
+    proposedGroupId: null;
+    newNodesUnplaced: number;
+    overlapRisk: "unknown_until_flow_layout";
+  };
   /** No user changes are ever overwritten, and no delete is supported. */
   destructiveActions: 0;
 }
@@ -144,6 +159,9 @@ export class SourceStructureFlowSyncService {
       }
       counts[state.state]++;
       nodes.push({ bindingId: node.id, sourceId: node.sourceId, state: state.state,
+        title: node.title, pathPrefix: node.pathPrefix,
+        ...(node.fileCount !== undefined ? { fileCount: node.fileCount } : {}),
+        ...(node.symbolCount !== undefined ? { symbolCount: node.symbolCount } : {}),
         ...(state.reason ? { reason: state.reason } : {}),
         ...(occupiedTarget(state.binding) ? { targetId: occupiedTarget(state.binding) } : {}) });
     }
@@ -168,27 +186,52 @@ export class SourceStructureFlowSyncService {
       counts[state.state]++;
       relations.push({ bindingId: relation.id, sourceId: relation.sourceId, state: state.state,
         fromBindingId: relation.from, toBindingId: relation.to, relationKind: relation.kind,
+        fromPathPrefix: relation.fromPathPrefix, toPathPrefix: relation.toPathPrefix,
         rawRelationIds: relation.rawRelationIds, evidenceCount: relation.sourceRelationCount,
         evidenceTruncated: relation.evidenceTruncated,
+        // Preview exposes only project-local locations and bounded identities.
+        // Provider labels/provenance can contain raw output or private details.
+        evidenceSample: relation.evidence.map((sample) => ({
+          rawRelationId: sample.rawRelationId,
+          fromRawNodeId: sample.fromRawNodeId,
+          toRawNodeId: sample.toRawNodeId,
+          confidence: sample.confidence,
+          ...(sample.fromSymbolName ? { fromSymbolName: sample.fromSymbolName } : {}),
+          ...(sample.toSymbolName ? { toSymbolName: sample.toSymbolName } : {}),
+          ...(sample.fromSymbolPath ? { fromSymbolPath: sample.fromSymbolPath } : {}),
+          ...(sample.toSymbolPath ? { toSymbolPath: sample.toSymbolPath } : {}),
+          ...(sample.sourceLocation ? { sourceLocation: sample.sourceLocation } : {}),
+        })),
         ...(state.reason ? { reason: state.reason } : {}),
         ...(occupiedTarget(state.binding) ? { targetId: occupiedTarget(state.binding) } : {}) });
     }
     const warnings: string[] = [];
     if (graph.relations.length === 0) warnings.push(
       "No selected raw-evidence-backed relations: " + (graph.diagnostics.noSelectedRelationsReason ?? "no_eligible_edges"));
-    if (graph.selection.omittedEligibleRelationCount) warnings.push("Eligible relations omitted by explicit selection");
+    if (graph.selection.omittedEligibleRelationCount) warnings.push(
+      graph.selection.omittedEligibleRelationCount + " lower-evidence eligible relations omitted by selection or the 24-edge cap");
     if (graph.diagnostics.evidenceSamplesTruncated) warnings.push("Raw evidence samples truncated; full count retained");
     if (graph.selection.subsystemPage.truncated) warnings.push("Subsystem page is truncated; never sync entire project implicitly");
     if (counts.detached || counts.blocked || counts.stale || counts.evidence_changed)
       warnings.push("Review protected bindings; apply refuses unresolved conflicts");
     for (const node of nodes) if (!relations.some((r) => r.fromBindingId === node.bindingId || r.toBindingId === node.bindingId))
       warnings.push("Isolated selected source node: " + node.bindingId);
+    const placement = {
+      existingPlacedNodes: this.repository.listBoardPositions(graph.projectId)
+        .filter((item) => item.entityType === "investigation_node").length,
+      existingFlowGroups: this.repository.listFlowWorkGroups(graph.projectId).length,
+      proposedGroupId: null,
+      newNodesUnplaced: nodes.filter((node) => node.state === "create").length,
+      overlapRisk: "unknown_until_flow_layout" as const,
+    };
+    if (placement.newNodesUnplaced) warnings.push(
+      "New Flow nodes have no assigned coordinates/group; check placement and overlap in the Flow layout before applying");
     // Even a valid marker is not permission to claim an unbound manual target.
     return { projectId: graph.projectId, snapshotId: graph.snapshotId,
       sourceIndexedAt: graph.sourceIndexedAt, selectionFingerprint: graph.selectionFingerprint,
       evidenceFingerprint: graph.evidenceFingerprint, selectionKey,
       expectedSelectionRevision: previousSelection?.revision ?? null,
-      selection: graph.selection, diagnostics: graph.diagnostics, nodes, relations, counts, warnings,
+      selection: graph.selection, diagnostics: graph.diagnostics, nodes, relations, counts, warnings, placement,
       destructiveActions: 0 };
   }
 
