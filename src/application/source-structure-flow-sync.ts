@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ActorRef, InvestigationItem, InvestigationItemLink, InvestigationNode } from "../core/domain.js";
+import { MutationRequestConflictError } from "../core/errors.js";
 import { deriveSourceStructureSyncGraph, type SourceStructureEvidence, type SourceStructureSelection, type SourceStructureSyncGraph } from "./source-structure-sync-graph.js";
 import type { CodeGraphSnapshot } from "./code-intelligence.js";
 import { SourceStructureBindingConflict, type SourceStructureBinding, type SourceStructureWrite } from "./source-structure-binding.js";
@@ -93,6 +94,19 @@ export interface SourceStructureApplyResult {
     groupId?: string; placedNodes: { nodeId: string; x: number; y: number }[] };
   replayed: boolean;
 }
+/** Old receipts have no placement data or recreate count; never invent them on replay. */
+export type SourceStructureLegacyApplyReplay =
+  Omit<SourceStructureApplyResult, "preview" | "placement" | "replayed"> & {
+    preview: Omit<SourceStructureFlowPreview, "placement" | "counts"> & {
+      placement?: never;
+      counts: Omit<SourceStructureFlowPreview["counts"], "recreate"> & { recreate?: never };
+    };
+    placement?: never;
+    replayed: true;
+  };
+export type SourceStructureApplyOutcome = SourceStructureApplyResult | SourceStructureLegacyApplyReplay;
+const isEmptyDefault = (value: object | undefined) => value === undefined ||
+  (value !== null && Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === 0);
 const fingerprint = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 function deny(code: string, message: string): never { throw new SourceStructureBindingConflict(code, message); }
 const states = (): Record<SourceStructurePreviewState, number> => ({
@@ -362,7 +376,7 @@ export class SourceStructureFlowSyncService {
   apply(
     input: SourceStructureApplyInput,
     trusted?: { graph: SourceStructureSyncGraph; assertCurrent: () => void },
-  ): SourceStructureApplyResult {
+  ): SourceStructureApplyOutcome {
     if (input.approved !== true || !input.actor?.id?.trim() || !input.actor.provider?.trim() ||
       !input.requestId?.trim() || !input.expectedSelectionFingerprint?.trim() ||
       !input.expectedSnapshotId?.trim() || !input.expectedSourceIndexedAt?.trim()) {
@@ -372,15 +386,15 @@ export class SourceStructureFlowSyncService {
       input.selection.expectedSourceIndexedAt !== input.expectedSourceIndexedAt) {
       deny("snapshot_pin_mismatch", "Apply pins must match the selected page pins");
     }
+    const legacyInput = { projectId: input.projectId, selectionKey: input.selectionKey,
+      selection: input.selection, snapshotId: input.expectedSnapshotId,
+      indexedAt: input.expectedSourceIndexedAt, fingerprint: input.expectedSelectionFingerprint,
+      revision: input.expectedSelectionRevision, actor: input.actor };
     const mutation: MutationRequest = {
       operation: "source-structure.flow-sync.apply", requestId: input.requestId,
       actorId: input.actor.id, createdAt: this.now(),
-      fingerprint: fingerprint({ projectId: input.projectId, selectionKey: input.selectionKey,
-        selection: input.selection, snapshotId: input.expectedSnapshotId,
-        indexedAt: input.expectedSourceIndexedAt, fingerprint: input.expectedSelectionFingerprint,
-        revision: input.expectedSelectionRevision, actor: input.actor,
-        relationLabels: input.relationLabels ?? {}, placement: input.placement ?? {},
-        recreateDetached: input.recreateDetached === true }),
+      fingerprint: fingerprint({ ...legacyInput, relationLabels: input.relationLabels ?? {},
+        placement: input.placement ?? {}, recreateDetached: input.recreateDetached === true }),
     };
     if (trusted && (trusted.graph.projectId !== input.projectId
       || trusted.graph.snapshotId !== input.expectedSnapshotId
@@ -390,7 +404,9 @@ export class SourceStructureFlowSyncService {
     // Legacy mode re-derives from the trusted source inside this transaction.
     // P2 mode uses a trusted child projection and verifies its persisted-source
     // revision before and after writes, alongside the existing Flow CAS.
-    const execution = this.repository.runIdempotentMutation(mutation, () => {
+    let enteredApply = false;
+    const execute = () => this.repository.runIdempotentMutation(mutation, () => {
+      enteredApply = true;
       trusted?.assertCurrent();
       const graph = trusted?.graph ?? this.derive(input.projectId, input.selection);
       if (graph.snapshotId !== input.expectedSnapshotId ||
@@ -510,7 +526,29 @@ export class SourceStructureFlowSyncService {
         createdRelationLinks: linkIds.length, nodeIds, itemIds, linkIds,
         placement: { mode: plan.mode, ...(groupId ? { groupId } : {}), placedNodes }, replayed: false };
     });
-    return { ...execution.value, replayed: execution.replayed };
+    try {
+      const execution = execute();
+      return { ...execution.value, replayed: execution.replayed };
+    } catch (error) {
+      // An exact old completed operation can be replayed; never retry writes
+      // or weaken the current fingerprint for any new operation.
+      if (enteredApply || !(error instanceof MutationRequestConflictError)
+        || error.requestId !== input.requestId || !isEmptyDefault(input.relationLabels)
+        || !isEmptyDefault(input.placement)
+        || (input.recreateDetached !== undefined && input.recreateDetached !== false)) throw error;
+      let legacy;
+      try {
+        legacy = this.repository.readMutationReplay<Omit<SourceStructureLegacyApplyReplay, "replayed">>({
+          ...mutation, fingerprint: fingerprint(legacyInput),
+        });
+      } catch (readError) {
+        if (readError instanceof MutationRequestConflictError && readError.requestId === input.requestId)
+          throw error;
+        throw readError;
+      }
+      if (!legacy) throw error;
+      return { ...legacy.value, replayed: true };
+    }
   }
 }
 function occupiedTarget(binding?: SourceStructureBinding): string | undefined {

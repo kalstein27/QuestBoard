@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,10 +63,11 @@ function rejects(code: string, fn: () => unknown): void {
 async function fixture(run: (ctx: {
   repo: SqliteQuestBoardRepository; service: QuestBoardService; sync: SourceStructureFlowSyncService;
   current: { graph: CodeGraphSnapshot; snapshotId: string }; selection: SourceStructureSelection;
-  projectId: string;
+  projectId: string; databasePath: string;
 }) => void | Promise<void>, edges = true, lang = "php") {
   const directory = await mkdtemp(join(tmpdir(), "questboard-s4-synthetic-"));
-  const repo = new SqliteQuestBoardRepository(join(directory, "isolated.sqlite"));
+  const databasePath = join(directory, "isolated.sqlite");
+  const repo = new SqliteQuestBoardRepository(databasePath);
   const service = new QuestBoardService(repo);
   const projectId = service.createProject({ name: "S4 isolated synthetic" }, actor).id;
   const current = { graph: raw(projectId, edges, lang), snapshotId: pin };
@@ -73,7 +76,7 @@ async function fixture(run: (ctx: {
   } };
   const sync = new SourceStructureFlowSyncService(repo, source, () => indexedAt);
   const selection = chosen(current.graph);
-  try { await run({ repo, service, sync, current, selection, projectId }); }
+  try { await run({ repo, service, sync, current, selection, projectId, databasePath }); }
   finally { repo.close(); await rm(directory, { recursive: true, force: true }); }
 }
 test("S4 preview stays read-only and reports real directed evidence and selection", async () => {
@@ -116,6 +119,7 @@ test("S4 apply creates exactly source owned nodes/directed relation items and li
       l.kind === "source-structure/calls" && l.label === "calls (1)"));
     assert.ok(repo.listInvestigationItems(projectId).every((item) =>
       item.title.includes("(1)") && item.description.includes("Representative calls:")));
+    assert.ok(result.placement);
     assert.equal(result.placement.mode, "right_of_existing");
     assert.equal(result.placement.placedNodes.length, 3);
     assert.deepEqual(repo.listBoardPositions(projectId).map(p => p.entityId).sort(), result.nodeIds.slice().sort());
@@ -135,13 +139,15 @@ test("S4 new cards occupy vacant area right of existing groups and manual cards"
     const before = repo.listBoardPositions(projectId);
     const p = sync.preview(projectId, "safe-placement", selection);
     const result = sync.apply(input(p, selection, "s4-placement-test-01"));
+    assert.ok(result.placement);
+    const { placement } = result;
     assert.equal(p.placement.mode, "right_of_existing");
     assert.deepEqual(p.placement.estimatedFirstNode,
       { x: result.placement.placedNodes[0]!.x, y: result.placement.placedNodes[0]!.y });
     assert.equal(result.placement.placedNodes.length, 3);
     assert.ok(result.placement.placedNodes[0]!.x > group.x + group.width);
     assert.deepEqual(result.placement.placedNodes.map(p => p.x),
-      result.placement.placedNodes.map((_, index) => result.placement.placedNodes[0]!.x + index * 520));
+      placement.placedNodes.map((_, index) => placement.placedNodes[0]!.x + index * 520));
     assert.deepEqual(repo.listBoardPositions(projectId).filter(p => p.entityId === manual.id), before);
     assert.deepEqual(repo.getFlowWorkGroup(group.id), group);
     assert.deepEqual(result.placement.placedNodes.map(p => p.nodeId), result.nodeIds);
@@ -215,6 +221,7 @@ test("Source Structure anchor and group creation support later placement in the 
     assert.equal(p.placement.mode, "created_group");
     const first = sync.apply({ ...input(p, selection, "s4-anchor-create-group"),
       placement: { anchor: { x: 1200, y: 400 }, createGroup: { title: "Source regions" } } });
+    assert.ok(first.placement);
     assert.equal(first.placement.mode, "created_group");
     assert.equal(first.placement.placedNodes.length, 2);
     const groupId = first.placement.groupId!;
@@ -228,6 +235,7 @@ test("Source Structure anchor and group creation support later placement in the 
     const next = sync.apply({ ...input(nextPreview, selection2, "s4-anchor-existing-group"),
       placement: { groupId } });
     assert.equal(next.createdNodes, 1);
+    assert.ok(next.placement);
     assert.ok(next.placement.placedNodes[0]!.y > first.placement.placedNodes[1]!.y);
     assert.equal(repo.listFlowWorkGroupMemberships(projectId).filter(m => m.groupId === groupId).length, 3);
     assert.deepEqual(repo.getFlowWorkGroup(groupId), group);
@@ -257,7 +265,8 @@ test("S4 exact retry replays and a second approved request does not duplicate Fl
     const first = sync.apply(input(preview, selection, "s4-replay-a"));
     const replay = sync.apply(input(preview, selection, "s4-replay-a"));
     assert.equal(replay.replayed, true);
-    assert.deepEqual(replay.nodeIds, first.nodeIds);
+    assert.deepEqual(replay, { ...first, replayed: true });
+    assert.ok(replay.placement);
     const secondPreview = sync.preview(projectId, "alpha", selection);
     assert.equal(secondPreview.counts.unchanged, 5);
     const second = sync.apply(input(secondPreview, selection, "s4-replay-b"));
@@ -267,6 +276,77 @@ test("S4 exact retry replays and a second approved request does not duplicate Fl
     assert.equal(repo.listInvestigationItemLinks(projectId).length, 2);
   });
 });
+test("S4 replays an exact legacy SQLite apply receipt without running writes or inventing placement", async () => {
+  await fixture(({ repo, sync, selection, projectId, databasePath }) => {
+    const preview = sync.preview(projectId, "old-receipt", selection);
+    const req = input(preview, selection, "s4-legacy-receipt-01");
+    const rawFingerprint = createHash("sha256").update(JSON.stringify({
+      projectId, selectionKey: req.selectionKey, selection,
+      snapshotId: req.expectedSnapshotId, indexedAt: req.expectedSourceIndexedAt,
+      fingerprint: req.expectedSelectionFingerprint, revision: req.expectedSelectionRevision, actor,
+    })).digest("hex");
+    const { placement: _placement, counts: { recreate: _recreate, ...counts }, ...previewFields } = preview;
+    const historical = {
+      preview: { ...previewFields, counts },
+      createdNodes: 3, createdRelationItems: 2, createdRelationLinks: 2,
+      nodeIds: ["fixture-node-one", "fixture-node-two", "fixture-node-three"],
+      itemIds: ["fixture-item-one", "fixture-item-two"], linkIds: ["fixture-link-one", "fixture-link-two"],
+      replayed: false,
+    };
+    const receipt = {
+      operation: "source-structure.flow-sync.apply", requestId: req.requestId,
+      actorId: actor.id, createdAt: indexedAt, fingerprint: rawFingerprint,
+    };
+    repo.runIdempotentMutation(receipt, () => historical);
+    repo.runIdempotentMutation({ ...receipt, operation: "source-structure.flow-sync.relabel",
+      requestId: "s4-legacy-other-operation" }, () => historical);
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      const state = () => ({
+        receipts: db.prepare("SELECT * FROM mutation_receipts ORDER BY request_id").all(),
+        bindings: db.prepare("SELECT * FROM source_structure_mutation_receipts ORDER BY request_id").all(),
+        graph: repo.listInvestigationNodes(projectId),
+        positions: repo.listBoardPositions(projectId),
+      });
+      const before = state();
+      let attempts = 0, callbacks = 0;
+      const run = repo.runIdempotentMutation.bind(repo);
+      repo.runIdempotentMutation = (request, operation) => {
+        attempts++;
+        return run(request, () => { callbacks++; return operation(); });
+      };
+      const replay = sync.apply(req);
+      assert.deepEqual(replay, { ...historical, replayed: true });
+      assert.equal(attempts, 1);
+      assert.equal(callbacks, 0);
+      assert.equal(replay.placement, undefined);
+      assert.equal(replay.preview.placement, undefined);
+      assert.deepEqual(sync.apply({ ...req, relationLabels: {}, placement: {}, recreateDetached: false }), replay);
+
+      for (const changed of [
+        { ...req, actor: { ...actor, id: "agent:fixture-other" } },
+        { ...req, actor: { ...actor, provider: "fixture-other-provider" } },
+        { ...req, projectId: "synthetic-other-project" },
+        { ...req, selectionKey: "other-key" },
+        { ...req, selection: { ...req.selection, selectedSubsystemIds: req.selection.selectedSubsystemIds.slice(1) } },
+        { ...req, expectedSelectionFingerprint: "a".repeat(64) },
+        { ...req, expectedSelectionRevision: 1 },
+        { ...req, relationLabels: { calls: "Different label" } },
+        { ...req, placement: { anchor: { x: 0, y: 0 } } },
+        { ...req, placement: { groupId: "different-group" } },
+        { ...req, recreateDetached: true },
+        { ...req, requestId: "s4-legacy-other-operation" },
+      ]) {
+        assert.throws(() => sync.apply(changed), { name: "MutationRequestConflictError" });
+      }
+      rejects("explicit_approval_required", () => sync.apply({ ...req, approved: false as true }));
+      rejects("snapshot_pin_mismatch", () => sync.apply({ ...req, expectedSnapshotId: "different-pin" }));
+      assert.equal(callbacks, 0);
+      assert.deepEqual(state(), before);
+    } finally { db.close(); }
+  });
+});
+
 test("S4 stale selection revision and distinct payload replay are rejected", async () => {
   await fixture(({ sync, selection, projectId }) => {
     const p = sync.preview(projectId, "alpha", selection);
