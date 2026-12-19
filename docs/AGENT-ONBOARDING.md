@@ -63,6 +63,12 @@ Swift's `sourcekit-lsp` adapter is opt-in. The default providers are `scip-types
 
 Acceptance is an active provider plus verified real call evidence on a fresh snapshot, not merely installation, HTTP health, build success, or a successful refresh receipt. A failure at any prerequisite is a distinct actionable blocker.
 
+#### Supplemental Swift file budget
+
+The default budget is 200 Swift files after the existing Code Map exclusions, both for an ordinary Swift index and for the combined primary and supplemental contexts. Over that limit, ordinary indexing reports the remaining files as a coverage gap; an over-budget supplemental refresh fails without replacing the last good snapshot. An operator can set a lower or higher supplemental budget for an exact registered project ID and canonical absolute project root through `QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT` in the **actual daemon launch environment**. The value is a JSON object mapping project UUIDs to `{"rootPath": "/canonical/project", "maxFiles": 220}`; explicit integer limits from 150 to 256 remain valid. Only the matching project's supplemental refresh uses the override. Ordinary Swift indexes and projects with another ID or root retain the 200 default. This does not change exclusions, the function or time budget, or Swift incremental-index support.
+
+For a directly launched daemon, use its existing persistent launch configuration. For a managed host, use its supported environment configuration and restart the existing daemon only after approval; the service inherits this key and passes it to the isolated index worker. Do not change the pinned identity, start a second daemon, or set it only on a client shell. After activation, request one explicit full refresh of the target project. Changing the file budget is not a source change and does not reindex a snapshot by itself. Confirm fresh Swift semantic coverage and source-backed calls before declaring the new index usable. A higher file budget does not guarantee valid compiler metadata or success under the remaining resource limits.
+
 ## 2. Choose an adapter
 
 ### MCP stdio proxy

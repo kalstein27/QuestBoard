@@ -38,6 +38,7 @@ const PROVIDER_ID = "sourcekit-lsp";
 const PROVENANCE = [{ providerId: PROVIDER_ID, fidelity: "semantic-call" as const, freshness: "fresh" as const }];
 // TouchPilot's ContentView.swift exceeds 512 KiB while remaining under 768 KiB.
 const MAX_SWIFT_FILE_BYTES = 768 * 1024;
+const DEFAULT_MAX_SWIFT_FILES = 200;
 type SwiftSource = { lines: string[]; declarations: readonly { name: string; line: number; column: number }[] };
 
 function swiftSource(text: string): SwiftSource {
@@ -559,6 +560,8 @@ export interface SourceKitLspProviderOptions {
   executable?: string;
   inventory?: CodeFileInventory;
   maxFiles?: number;
+  /** Trusted daemon settings, scoped to an exact project ID and canonical root. */
+  supplementalFileLimits?: ReadonlyMap<string, { rootPath: string; maxFiles: number }>;
   maxFunctions?: number;
   /** Additional Xcode build contexts, isolated from the source repository. */
   supplementalBuilds?: readonly {
@@ -610,10 +613,13 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
       if (matching.length) groups[matching[0]!]!.push(file);
       else primary.push(file);
     }
-    if (files.length > (this.#options.maxFiles ?? 150))
+    const projectLimit = this.#options.supplementalFileLimits?.get(request.projectId);
+    const maxFiles = (projectLimit?.rootPath === root ? projectLimit.maxFiles : this.#options.maxFiles) ?? DEFAULT_MAX_SWIFT_FILES;
+    if (files.length > maxFiles)
       throw semanticIndexFailure(new Error("Supplemental Swift contexts exceed the file budget"));
-    const childOptions: SourceKitLspProviderOptions = { ...this.#options };
+    const childOptions: SourceKitLspProviderOptions = { ...this.#options, maxFiles };
     delete childOptions.supplementalBuilds;
+    delete childOptions.supplementalFileLimits;
     const graphs: CodeGraphSnapshot[] = [];
     if (primary.length) {
       graphs.push(await new SourceKitLspProvider({
@@ -787,7 +793,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         && failureExamples.filter((example) => example.reason === reason).length < 4)
         failureExamples.push({ path, symbol, lspLine, reason });
     };
-    const maxFiles = this.#options.maxFiles ?? 150;
+    const maxFiles = this.#options.maxFiles ?? DEFAULT_MAX_SWIFT_FILES;
     const maxFunctions = this.#options.maxFunctions ?? 5000;
     const sourceCache = new Map<string, Promise<SwiftSource | null>>();
     const reported = new Set<string>();
