@@ -22,6 +22,11 @@ test("G1/G5 worker environment and timeout use explicit bounded settings", () =>
     QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE: "/tools/sourcekit-lsp",
     QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS: '[{"sourcePrefixes":["MacHost/"],"logsPath":"MacLogs"}]',
     QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE: "/tools/xcode-build-server",
+    QUESTBOARD_SOURCEKIT_MAX_FILES: "500",
+    QUESTBOARD_SOURCEKIT_MAX_FUNCTIONS: "30000",
+    QUESTBOARD_SOURCEKIT_MAX_FILE_KIB: "2048",
+    QUESTBOARD_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS: "512",
+    QUESTBOARD_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS: "45000",
     UNRELATED_SECRET: "must not be inherited",
   });
   assert.equal(env.QUESTBOARD_PHP_EXECUTABLE, "/tools/php");
@@ -29,6 +34,11 @@ test("G1/G5 worker environment and timeout use explicit bounded settings", () =>
   assert.equal(env.QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS,
     '[{"sourcePrefixes":["MacHost/"],"logsPath":"MacLogs"}]');
   assert.equal(env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE, "/tools/xcode-build-server");
+  assert.equal(env.QUESTBOARD_SOURCEKIT_MAX_FILES, "500");
+  assert.equal(env.QUESTBOARD_SOURCEKIT_MAX_FUNCTIONS, "30000");
+  assert.equal(env.QUESTBOARD_SOURCEKIT_MAX_FILE_KIB, "2048");
+  assert.equal(env.QUESTBOARD_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS, "512");
+  assert.equal(env.QUESTBOARD_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS, "45000");
   assert.equal(env.UNRELATED_SECRET, undefined);
   assert.equal(resolveIsolatedRefreshTimeoutMs({}), 240_000);
   assert.equal(resolveIsolatedRefreshTimeoutMs({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: "600000" }), 600_000);

@@ -83,7 +83,7 @@ try {
   server=createQuestBoardHttpServer(service,{webRoot:join(process.cwd(),"web")});
   await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve)});
   chrome=spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",[
-    "--headless=new","--disable-gpu","--disable-extensions","--disable-background-networking",
+    "--headless=new","--use-mock-keychain","--password-store=basic","--disable-gpu","--disable-extensions","--disable-background-networking",
     "--no-first-run","--no-proxy-server","--disable-sync","--remote-allow-origins=*",
     "--remote-debugging-port=0","--window-size=1440,960",
     "--user-data-dir="+join(directory,"chrome"),"about:blank",
@@ -106,6 +106,19 @@ try {
       ? new Promise(resolve=>setTimeout(resolve,800)).then(()=>originalFetch(...args))
       : originalFetch(...args);
   })();`});
+  await runFlowChecks(cdp);
+} finally {
+  if(ws)try{ws.close()}catch{}
+  if(chrome?.pid)try{process.kill(-chrome.pid,"SIGKILL")}catch{try{chrome.kill("SIGKILL")}catch{}}
+  if(server)await new Promise(resolve=>server.close(resolve));
+  repository.close();
+  rmSync(directory,{recursive:true,force:true});
+}
+
+async function runFlowChecks(cdp) {
+  if(process.argv.includes("--fold-appearance-only"))return verifyFlowNavigation(cdp);
+  if(process.argv.includes("--navigation-only"))return verifyFlowNavigation(cdp);
+  if(process.argv.includes("--wire-continuity-only"))return verifyFlowWireContinuity(cdp);
   await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation&flowDetail=full"});
   await cdp.wait("state.viewMode==='investigation' && document.querySelectorAll('.investigation-graph-node').length===2 && document.querySelector('.flow-work-group-actions button')","Flow fixture render");
   const initialFlowVisibleMs=await cdp.eval("Math.round(performance.now())");
@@ -1638,14 +1651,306 @@ try {
     if(measuredPort===undefined)delete process.env.QUESTBOARD_PORT;
     else process.env.QUESTBOARD_PORT=measuredPort;
   }
+  await verifyFlowWireContinuity(cdp);
+  await verifyFlowNavigation(cdp);
   console.log(JSON.stringify({status:"FLOW_UI_CHROME_PASS",initialFlowVisibleMs,firstVisibleWhileCodeMapLoading,refreshVisible,spinnerModes,result,locked,moved,
     resized:{width:resized.width,height:resized.height},groupHeader,goalView,groupCollision,
     capture:{source:capture.geometry.source,cards:capture.cards.length,groups:capture.groups.length},
     afterWheel,readability,scrolled,touch,disposableFixture:true},null,2));
-} finally {
-  if(ws)try{ws.close()}catch{}
-  if(chrome?.pid)try{process.kill(-chrome.pid,"SIGKILL")}catch{try{chrome.kill("SIGKILL")}catch{}}
-  if(server)await new Promise(resolve=>server.close(resolve));
-  repository.close();
-  rmSync(directory,{recursive:true,force:true});
+}
+
+// Inspect both the inert preview and the live folded surface across the
+// parent's reveal boundary. The label may be outside; its frame must not be.
+async function verifyFoldAppearance(cdp,child) {
+  for(const [z,preview] of [[.33,true],[.38,false],[.4999,false],[.5001,false],[.53,false],[.33,true]]) {
+    await cdp.eval(`state.investigationZoom=${z};state.investigationPan={x:45,y:110};applyInvestigationViewport()`);
+    await cdp.wait("!state.flowMapLabelFrame&&!state.flowMapScale?.frame","settled folded map");
+    const frame=await cdp.eval(`(()=>{
+      const preview=${preview};
+      const e=preview?document.querySelector('.flow-map-footprints > i[data-surface="folded"]'):flowWorkGroupShell("${child.id}");
+      if(!e || !e.getClientRects().length || (!preview && e.inert))return null;
+      const s=getComputedStyle(e,preview?null:"::before");
+      const spread=s.boxShadow.match(/([.0-9]+)px inset$/);
+      return {width:e.getBoundingClientRect().width, radius:parseFloat(s.borderTopLeftRadius)*state.investigationZoom,
+        stroke:spread && Number(spread[1])*state.investigationZoom};
+    })()`);
+    assert.ok(frame && Math.abs(frame.width-child.width*z)<.1,"preserve authored fold width at "+z);
+    assert.ok(Math.abs(frame.stroke-1)<.01,"both ends must close with a constant 1px inset stroke at "+z);
+    assert.ok(Math.abs(frame.radius-6)<.1,"consistent rounded fold at "+z);
+  }
+  console.log("FLOW_FOLD_APPEARANCE_PASS");
+}
+
+// The same raw links must retain their approach and physical endpoint when
+// automatic ownership changes. Manual folds remain real terminals.
+async function verifyFlowWireContinuity(cdp) {
+  const {id:projectId}=service.createProject({name:"Zoom wire handoff"},actor);
+  const area=(title,x,width,extra={})=>service.createFlowWorkGroup({projectId,title,x,y:64,width,height:846,...extra},actor);
+  const left=area("Booking",72,870),right=area("Boarding",1030,436);
+  const folded=area("Payment",107,800,{parentGroupId:left.id,collapsed:true,y:484,height:386});
+  const add=(title,x,y,group)=>{
+    const node=service.createInvestigationNode({projectId,title},actor);
+    const ref={entityType:"investigation_node",entityId:node.id};
+    service.setBoardPosition(projectId,{...ref,x,y},actor);
+    if(group)service.setFlowWorkGroupMembership({...ref,groupId:group.id},actor);
+    return node.id;
+  };
+  const book=add("Reservation",560,174,left),ticket=add("Ticket",1083,174,right);
+  const gate=add("Gate",1083,562,right),pay=add("Pay",539,584,folded);
+  const cancel=add("Refund",530,1020),report=add("Report",1712,562);
+  const link=(nodeId,toNodeId)=>{
+    const item=service.createInvestigationItem({nodeId,title:"Connection"},actor);
+    return service.createInvestigationItemLink({fromItemId:item.id,toNodeId,kind:"call"},actor).id;
+  };
+  const main=link(book,ticket),parallel=link(book,ticket),refund=link(cancel,ticket);
+  const inside=link(ticket,gate),out=link(gate,report),manual=link(cancel,pay);
+  const before=service.getInvestigationGraph(projectId);
+  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
+  await cdp.wait(`state.projects.some(p=>p.id==="${projectId}")&&!state.busy`,"wire fixture ready");
+  await cdp.eval(`state.projectId="${projectId}";state.flowZoomPreset="map";state.flowDetailOverride=null;loadBoard()`);
+  await cdp.wait(`state.boardLoadedProjectId==="${projectId}"&&state.flowPresentation?.detail==="map"&&!state.codeMapLoading&&!state.flowMapLabelFrame`,"wire map loaded");
+  const shot=async z=>{
+    await cdp.eval(`state.investigationZoom=${z};state.investigationPan={x:40,y:100};applyInvestigationViewport(true);true`);
+    await cdp.wait("!state.flowMapLabelFrame&&!state.flowMapScale?.frame","settled ownership "+z);
+    return cdp.eval(`Object.fromEntries(state.flowPresentation.edges.flatMap(e=>{
+      const path=e.readerPath,css=getComputedStyle(path);
+      return e.links.map(l=>[l.id,{d:path.getAttribute("d"),marker:path.getAttribute("marker-end"),to:e.to,
+        count:e.links.length,ink:parseFloat(css.stroke.split("/")[1] ?? css.opacity),visible:css.visibility,pointer:css.pointerEvents}]);
+    }))`);
+  };
+  for (const [a,b] of [[.2665,.2669],[.5319,.5323],[.5323,.5319],[.2669,.2665]]) {
+    const old=await shot(a),next=await shot(b);
+    for (const id of [main,parallel,refund,out,manual]) {
+      assert.equal(next[id].d,old[id].d,"route jumped "+a+" → "+b+" "+old[id].d);
+      assert.equal(next[id].marker,old[id].marker,"marker changed "+a+" → "+b);
+    }
+    assert.equal(next[main].count,2);
+    assert.deepEqual(next[main],next[parallel]);
+    if(b>.2667)assert.equal(next[manual].to,"flow_work_group:"+folded.id);
+    if(b<.5321)assert.equal(next[inside],undefined);
+    else {
+      assert.equal(next[inside].visible,"hidden");
+      assert.equal(next[inside].pointer,"none");
+    }
+  }
+  const far=await shot(.16),middle=await shot(.59),close=await shot(.7);
+  assert.match(far[main].d,/L 1030 /,"far zoom stops at the summarized boundary");
+  const arrival=id=>Number(far[id].d.split(" ").at(-1));
+  assert.ok((arrival(refund)-arrival(main))*.16>=11,"far summary must separate inbound arrowheads: "+far[refund].d);
+  assert.match(close[main].d,/L 1083 /,"full zoom enters the actual card");
+  assert.ok(middle[inside].ink>0 && middle[inside].ink<1);
+  assert.equal(close[inside].ink,1);
+  assert.deepEqual(service.getInvestigationGraph(projectId),before);
+  console.log("FLOW_WIRE_CONTINUITY_PASS");
+}
+
+// Isolated navigation contract. "node scripts/flow-ui-chrome-e2e.mjs --navigation-only"
+// exercises this fixture without capture, arrangement or the large route benchmark.
+async function verifyFlowNavigation(cdp) {
+  const {id:projectId}=service.createProject({name:"Read without zoom"},actor);
+  const root=service.createFlowWorkGroup({projectId,title:"Region",x:50,y:90,width:620,height:1150},actor);
+  const child=service.createFlowWorkGroup({projectId,parentGroupId:root.id,title:"Saved fold",collapsed:true,x:90,y:460,width:500,height:690},actor);
+  const add=(title,description,x,y,group)=>{
+    const card=service.createInvestigationNode({projectId,title,description},actor);
+    service.setBoardPosition(projectId,{entityType:"investigation_node",entityId:card.id,x,y},actor);
+    if(group)service.setFlowWorkGroupMembership({groupId:group.id,entityType:"investigation_node",entityId:card.id},actor);
+    return card;
+  };
+  const source=add("Trace a request across service boundaries without changing the map scale","Follow the selected packet.",820,330);
+  const target=add("Inspect a hidden request from a summarized group","Verify delivery and retries.",120,200,root);
+  const nested=add("Inspect a previously collapsed descendant","Keep its parent folded.",140,560,child);
+  for(let i=0;i<23;i++)add("Checkpoint "+(i+1),"Checkpoint details.",140,800+190*i,child);
+  for(const [from,to,kind] of [[source,target,"call"],[source,target,"write"],[target,source,"call"]]){
+    const item=service.createInvestigationItem({nodeId:from.id,title:"Connection"},actor);
+    service.createInvestigationItemLink({fromItemId:item.id,toNodeId:to.id,kind},actor);
+  }
+  const before=service.getInvestigationGraph(projectId);
+  const camera=()=>cdp.eval("({zoom:state.investigationZoom,pan:{...state.investigationPan},path:state.flowDrillStack.map(e=>e.groupId),isolated:state.flowIsolated,folded:[...state.flowPresentation.folded]})");
+  const selection=()=>cdp.eval(`({
+    node:state.selectedInvestigationNodeId,group:state.selectedFlowGroupId,trace:state.flowTraceCardKey,
+    hidden:el["investigation-inspector"].classList.contains("hidden"),
+    collapsed:el["investigation-inspector"].classList.contains("inspector-collapsed"),
+    selected:[...document.querySelectorAll(".investigation-node.selected,.flow-work-group.selected")].map(e=>e.dataset.entityId||e.dataset.flowWorkGroupId)
+  })`);
+  const empty={node:null,group:null,trace:null,hidden:true,collapsed:false,selected:[]};
+  const read=async(card,incoming,outgoing)=>{
+    const r=await cdp.eval(`(()=>{
+      const summary=document.querySelector('[data-flow-inspector-summary="${card.id}"]');
+      const body=el["investigation-inspector-body"];
+      return {title:el["investigation-inspector-title"].textContent,text:summary?.innerText,
+        top:body.scrollTop,overflow:body.scrollWidth-body.clientWidth,
+        visible:!!summary&&summary.getBoundingClientRect().top<body.getBoundingClientRect().bottom};
+    })()`);
+    assert.equal(r.title,card.title);
+    assert.ok(r.visible&&r.top===0&&r.overflow<=1,"readable from top: "+JSON.stringify(r));
+    assert.ok(r.text.includes(card.description)&&r.text.includes("Incoming "+incoming)&&r.text.includes("Outgoing "+outgoing),r.text);
+  };
+  const load=async id=>{
+    await cdp.eval(`state.projectId=${JSON.stringify(id)};state.flowZoomPreset="map";state.flowDetailOverride=null;loadBoard()`);
+    await cdp.wait(`state.boardLoadedProjectId==="${id}"&&state.flowPresentation?.detail==="map"&&!state.codeMapLoading&&!state.flowMapLabelFrame`,"navigation fixture");
+  };
+  const writes=[];
+  const onRequest=req=>{if(!["GET","HEAD"].includes(req.method))writes.push([req.method,req.url]);};
+  await cdp.call("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/?view=investigation"});
+  await cdp.wait(`state.projects.some(p=>p.id==="${projectId}")&&!state.busy`,"navigation project ready");
+  await load(projectId);
+  if(process.argv.includes("--fold-appearance-only"))return verifyFoldAppearance(cdp,child);
+  server.on("request",onRequest);
+  await cdp.eval("clearInvestigationSelection();state.flowTraceDepth=1;setInvestigationZoom(.33);state.investigationPan={x:45,y:110};applyInvestigationViewport()");
+  await cdp.wait("!state.flowMapLabelFrame","initial map labels");
+  const base=await camera();
+  const groupLabel=`[data-flow-label-role="group"][data-flow-label-key="flow_work_group:${root.id}"]`;
+  const cardLabel=`[data-flow-label-role="card"][data-flow-label-key="investigation_node:${source.id}"]`;
+  assert.equal(await cdp.eval(`state.flowPresentation.summarized.has("${root.id}")&&state.flowPresentation.folded.has("${child.id}")`),true);
+  await cdp.click(cardLabel);
+  await read(source,1,2);
+  assert.deepEqual(await camera(),base,"visible card must stay put");
+  const cardSelection={...empty,node:source.id,trace:"investigation_node:"+source.id,hidden:false,selected:[source.id]};
+  assert.deepEqual(await selection(),cardSelection);
+  await cdp.click(groupLabel);
+  const groupSelection={...empty,group:root.id,hidden:false,selected:[root.id]};
+  assert.deepEqual(await selection(),groupSelection);
+  assert.deepEqual(await cdp.eval(`[Number(document.querySelector('[data-flow-member-list="${root.id}"]').dataset.flowMemberCount),state.flowPresentation.summaries.get("${root.id}").cards,document.querySelectorAll('[data-flow-member-preview]').length]`),[25,25,24]);
+  await cdp.click(`[data-flow-member-preview="${target.id}"]`);
+  await read(target,2,1);
+  assert.deepEqual(await selection(),groupSelection);
+  assert.deepEqual(await camera(),base,"reading a hidden card must not zoom, pan, unfold or drill");
+  assert.equal(await cdp.eval(`[...el["investigation-inspector-body"].querySelectorAll("button")].some(b=>b.textContent==="Edit node")`),false);
+  await cdp.click("[data-flow-member-back]");
+  const last=await cdp.eval(`(()=>{
+    const row=[...document.querySelectorAll('[data-flow-member-preview]')].at(-1);
+    row.scrollIntoView({block:"center"});return {id:row.dataset.flowMemberPreview,top:el["investigation-inspector-body"].scrollTop};
+  })()`);
+  assert.ok(last.top>0);
+  await cdp.click(`[data-flow-member-preview="${last.id}"]`);
+  assert.equal(await cdp.eval('el["investigation-inspector-body"].scrollTop'),0);
+  await cdp.click("[data-flow-member-back]");
+  assert.deepEqual(await cdp.eval(`[el["investigation-inspector-body"].scrollTop,document.activeElement.dataset.flowMemberPreview]`),[last.top,last.id]);
+  await cdp.click(".flow-member-pager button:last-child");
+  assert.equal(await cdp.eval("document.querySelectorAll('[data-flow-member-preview]').length"),1);
+  await cdp.click("#investigation-inspector-close");
+  // Real overlay double-click: the intermediate click must not replace A's snapshot.
+  await cdp.click(cardLabel);
+  const point=await cdp.eval(`(()=>{const r=document.querySelector('${groupLabel}').getBoundingClientRect();return {x:r.left+8,y:r.top+r.height/2}})()`);
+  for(const clickCount of [1,2])for(const type of ["mousePressed","mouseReleased"])
+    await cdp.call("Input.dispatchMouseEvent",{type,...point,button:"left",clickCount});
+  assert.deepEqual((await camera()).path,[root.id]);
+  await cdp.click(".flow-drill-isolate");
+  await cdp.eval(`selectFlowWorkGroup("${child.id}")`);
+  await cdp.click("#investigation-inspector-toggle");
+  const parentCamera=await camera(), parentSelection=await selection();
+  assert.deepEqual(parentSelection,{...groupSelection,group:child.id,selected:[child.id],collapsed:true});
+  await cdp.eval(`enterFlowGroup("${child.id}");state.flowTraceDepth=2;selectInvestigationNode("${nested.id}")`);
+  assert.deepEqual((await camera()).path,[root.id,child.id]);
+  assert.equal((await selection()).node,nested.id);
+  for(const type of ["keyDown","keyUp"])await cdp.call("Input.dispatchKeyEvent",{type,key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+  assert.deepEqual(await camera(),parentCamera);
+  assert.deepEqual(await selection(),parentSelection);
+  await cdp.click('[data-flow-drill-depth="0"]');
+  assert.deepEqual(await camera(),base);
+  assert.deepEqual(await selection(),cardSelection);
+  assert.equal(await cdp.eval("state.flowTraceDepth"),1);
+  await cdp.click("#investigation-inspector-close");
+  await cdp.click(groupLabel+" .flow-map-enter");
+  await cdp.eval(`selectInvestigationNode("${target.id}")`);
+  await cdp.click('[data-flow-drill-depth="0"]');
+  assert.deepEqual(await camera(),base);
+  assert.deepEqual(await selection(),empty);
+  assert.deepEqual(service.getInvestigationGraph(projectId),before);
+  assert.deepEqual(writes,[],"preview and drill should make no mutation requests");
+
+  // Reject stale snapshots after an external membership change, deletion or project switch.
+  const enterWithSelection=async()=>cdp.eval(`selectInvestigationNode("${source.id}");enterFlowGroup("${root.id}")`);
+  await enterWithSelection();
+  service.setFlowWorkGroupMembership({groupId:child.id,entityType:"investigation_node",entityId:source.id},actor);
+  await load(projectId);
+  await cdp.click('[data-flow-drill-depth="0"]');
+  assert.deepEqual(await selection(),empty);
+  await enterWithSelection();
+  service.deleteInvestigationNode(source.id,actor);
+  await load(projectId);
+  await cdp.click('[data-flow-drill-depth="0"]');
+  assert.deepEqual(await selection(),empty);
+  await cdp.eval(`selectFlowWorkGroup("${root.id}");enterFlowGroup("${root.id}")`);
+  console.log("FLOW_READ_DRILL="+JSON.stringify({zoom:base.zoom,cards:25,restoreScroll:last.top,overlayDoubleClick:true,nestedEscape:true,staleCleared:true}));
+
+  // The empty space in a tall saved group must not force a microscope zoom.
+  // A second group crosses LOD, revealing a card beyond its saved border.
+  const fitProject=service.createProject({name:"Painted map Fit"},actor);
+  const tall=service.createFlowWorkGroup({projectId:fitProject.id,title:"Tall sparse region",x:60,y:90,width:1200,height:4500},actor);
+  const small=service.createFlowWorkGroup({projectId:fitProject.id,title:"Small region",x:540,y:310,width:600,height:320},actor);
+  const folded=service.createFlowWorkGroup({projectId:fitProject.id,title:"Folded endpoint",x:1320,y:130,width:390,height:350,collapsed:true},actor);
+  const addFit=(title,x,y,group)=>{
+    const n=service.createInvestigationNode({projectId:fitProject.id,title},actor);
+    service.setBoardPosition(fitProject.id,{entityType:"investigation_node",entityId:n.id,x,y},actor);
+    if(group)service.setFlowWorkGroupMembership({groupId:group.id,entityType:"investigation_node",entityId:n.id},actor);
+    return n.id;
+  };
+  addFit("Visible member",120,230,tall);
+  const revealed=addFit("Revealed member",630,430,small);
+  const single=addFit("Standalone",1840,250);
+  const sink=addFit("Hidden endpoint",1330,210,folded);
+  const link=service.createInvestigationItem({nodeId:single,title:"Call the folded endpoint"},actor);
+  service.createInvestigationItemLink({fromItemId:link.id,toNodeId:sink,kind:"call"},actor);
+  const original=service.getInvestigationGraph(fitProject.id);
+  await load(fitProject.id);
+  assert.deepEqual(await selection(),empty);
+  assert.deepEqual((await camera()).path,[]);
+  const fit=async()=>{
+    await cdp.click("#investigation-fit");
+    await cdp.wait("!state.flowMapLabelFrame","fit settled");
+    const result=await cdp.eval(`(()=>{
+      const board=el["investigation-board"].getBoundingClientRect(), v=flowEffectiveViewport();
+      const canvas=el["investigation-canvas"].getBoundingClientRect(),z=state.investigationZoom;
+      const cards=[...el["investigation-nodes"].children].filter(card=>!card.inert);
+      const rectangles=cards.map(card=>card.getBoundingClientRect());
+      for(const r of state.flowPresentation.mapBounds.values())rectangles.push({
+        left:canvas.left+r.left*z,right:canvas.left+r.right*z,top:canvas.top+r.top*z,bottom:canvas.top+r.bottom*z});
+      return {zoom:z,pan:{...state.investigationPan},inside:rectangles.every(r=>r.left>=board.left+v.left-2&&r.right<=board.left+v.right+2&&r.top>=board.top+v.top-2&&r.bottom<=board.top+v.bottom+2),
+        cards:cards.map(c=>c.dataset.entityId).sort(),groups:state.flowPresentation.mapBounds.size,persisted:loadInvestigationZoom()};
+    })()`);
+    assert.ok(result.inside&&result.groups===3&&result.cards.includes(single),"all painted bounds fit: "+JSON.stringify(result));
+    assert.equal(result.zoom,result.persisted);
+    const distance=await cdp.eval(`(()=>{
+      const edge=document.querySelector('#investigation-edges > path[data-flow-to="flow_work_group:${folded.id}"]');
+      const p=edge.getPointAtLength(edge.getTotalLength()).matrixTransform(edge.getScreenCTM());
+      const h=flowWorkGroupShell("${folded.id}").querySelector(".investigation-group-head").getBoundingClientRect();
+      return Math.hypot(Math.max(0,h.left-p.x,p.x-h.right),Math.max(0,h.top-p.y,p.y-h.bottom));
+    })()`);
+    assert.ok(distance<=3,"folded endpoint must use the post-Fit transform: "+distance);
+    return result;
+  };
+  await cdp.eval("setInvestigationZoom(.33)");
+  assert.equal(await cdp.eval(`state.flowPresentation.summarized.has("${small.id}")`),true);
+  const first=await fit();
+  assert.ok(first.zoom>.4&&first.cards.includes(revealed),"use painted extent and cross group threshold");
+  assert.deepEqual(await fit(),first,"Fit must be stable after LOD changes");
+  await cdp.call("Emulation.setDeviceMetricsOverride",{width:430,height:820,deviceScaleFactor:1,mobile:true});
+  await cdp.wait("innerWidth===430&&!state.flowMapLabelFrame","phone viewport");
+  await cdp.eval(`selectInvestigationNode("${single}")`);
+  const mobile=await fit();
+  assert.deepEqual(await fit(),mobile,"Fit must be stable above the bottom panel");
+  await cdp.call("Emulation.clearDeviceMetricsOverride");
+  await cdp.wait("innerWidth>1024","desktop viewport");
+  // Task-only Flow has a different renderer. Its preview must re-open after drill.
+  const legacy=service.createProject({name:"Task-only preview"},actor);
+  const legacyGroup=service.createFlowWorkGroup({projectId:legacy.id,title:"Task region",x:50,y:90,width:620,height:640},actor);
+  const task=service.createTask({projectId:legacy.id,title:"Inspect a legacy Task",description:"Retain the selected task."},actor);
+  service.setFlowWorkGroupMembership({groupId:legacyGroup.id,entityType:"task",entityId:task.id},actor);
+  await load(legacy.id);
+  await cdp.eval("setInvestigationZoom(.33);state.investigationPan={x:45,y:110};applyInvestigationViewport()");
+  await cdp.wait("!state.flowMapLabelFrame","task labels");
+  const legacyLabel=`[data-flow-label-role="group"][data-flow-label-key="flow_work_group:${legacyGroup.id}"]`;
+  await cdp.click(legacyLabel);
+  await cdp.click(`[data-flow-member-preview="${task.id}"]`);
+  await read(task,0,0);
+  const legacyCamera=await camera();
+  await cdp.click(legacyLabel+" .flow-map-enter");
+  await cdp.click('[data-flow-drill-depth="0"]');
+  await read(task,0,0);
+  assert.deepEqual(await camera(),legacyCamera);
+  server.off("request",onRequest);
+  assert.deepEqual(writes,[],"Fit should make no mutation requests");
+  assert.deepEqual(service.getInvestigationGraph(fitProject.id),original);
+  console.log("FLOW_PAINTED_FIT="+JSON.stringify({desktop:first.zoom,phone:mobile.zoom,standalone:true,inside:true,edgeEndpoint:true,taskReturn:true,canonicalUnchanged:true}));
 }

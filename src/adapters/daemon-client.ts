@@ -283,6 +283,7 @@ export class QuestBoardDaemonClient {
             : {}),
         },
         body: JSON.stringify(body),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {

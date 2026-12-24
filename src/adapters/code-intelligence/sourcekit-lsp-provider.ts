@@ -35,9 +35,24 @@ type EvidenceRejectionReason =
 type RpcReply = { id: number; result?: unknown; error?: { code?: number; message?: string } };
 
 const PROVIDER_ID = "sourcekit-lsp";
+export const DEFAULT_SOURCEKIT_MAX_FILES = 150;
+export const MIN_SOURCEKIT_MAX_FILES = 10;
+export const MAX_SOURCEKIT_MAX_FILES = 5_000;
+export const DEFAULT_SOURCEKIT_MAX_FUNCTIONS = 20_000;
+export const MIN_SOURCEKIT_MAX_FUNCTIONS = 100;
+export const MAX_SOURCEKIT_MAX_FUNCTIONS = 100_000;
+export const DEFAULT_SOURCEKIT_MAX_FILE_KIB = 768;
+export const MIN_SOURCEKIT_MAX_FILE_KIB = 64;
+export const MAX_SOURCEKIT_MAX_FILE_KIB = 16_384;
+export const DEFAULT_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS = 256;
+export const MIN_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS = 0;
+export const MAX_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS = 10_000;
+export const DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS = 20_000;
+export const MIN_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS = 1_000;
+export const MAX_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS = 300_000;
 const PROVENANCE = [{ providerId: PROVIDER_ID, fidelity: "semantic-call" as const, freshness: "fresh" as const }];
 // TouchPilot's ContentView.swift exceeds 512 KiB while remaining under 768 KiB.
-const MAX_SWIFT_FILE_BYTES = 768 * 1024;
+const DEFAULT_MAX_SWIFT_FILE_BYTES = DEFAULT_SOURCEKIT_MAX_FILE_KIB * 1024;
 type SwiftSource = { lines: string[]; declarations: readonly { name: string; line: number; column: number }[] };
 
 function swiftSource(text: string): SwiftSource {
@@ -734,7 +749,12 @@ export interface SourceKitLspProviderOptions {
   executable?: string;
   inventory?: CodeFileInventory;
   maxFiles?: number;
+  /** Trusted daemon settings, scoped to an exact project ID and canonical root. */
+  supplementalFileLimits?: ReadonlyMap<string, { rootPath: string; maxFiles: number }>;
   maxFunctions?: number;
+  maxFileBytes?: number;
+  localDefinitionMaxRequests?: number;
+  localDefinitionTimeoutMs?: number;
   /** Additional Xcode build contexts, isolated from the source repository. */
   supplementalBuilds?: readonly {
     sourcePrefixes: readonly string[];
@@ -785,10 +805,13 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
       if (matching.length) groups[matching[0]!]!.push(file);
       else primary.push(file);
     }
-    if (files.length > (this.#options.maxFiles ?? 150))
+    const projectLimit = this.#options.supplementalFileLimits?.get(request.projectId);
+    const maxFiles = (projectLimit?.rootPath === root ? projectLimit.maxFiles : this.#options.maxFiles) ?? DEFAULT_SOURCEKIT_MAX_FILES;
+    if (files.length > maxFiles)
       throw semanticIndexFailure(new Error("Supplemental Swift contexts exceed the file budget"));
-    const childOptions: SourceKitLspProviderOptions = { ...this.#options };
+    const childOptions: SourceKitLspProviderOptions = { ...this.#options, maxFiles };
     delete childOptions.supplementalBuilds;
+    delete childOptions.supplementalFileLimits;
     const graphs: CodeGraphSnapshot[] = [];
     if (primary.length) {
       graphs.push(await new SourceKitLspProvider({
@@ -855,7 +878,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         const used = graphs.reduce((sum, graph) =>
           sum + (graph.coverage?.languages.find(l => l.language === "swift")
             ?.semanticFunctionDiagnostics?.attemptedCount ?? 0), 0);
-        const remaining = (this.#options.maxFunctions ?? 5000) - used;
+        const remaining = (this.#options.maxFunctions ?? DEFAULT_SOURCEKIT_MAX_FUNCTIONS) - used;
         if (remaining <= 0) throw new Error("Supplemental Swift contexts exceed the function budget");
         graphs.push(await new SourceKitLspProvider({
           ...childOptions, maxFunctions: remaining,
@@ -938,7 +961,10 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
     // Shared across all supplemental workspaces, not multiplied by their count.
-    return this.#indexProject(request, { remaining: 256, remainingMs: 20000 });
+    return this.#indexProject(request, {
+      remaining: this.#options.localDefinitionMaxRequests ?? DEFAULT_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+      remainingMs: this.#options.localDefinitionTimeoutMs ?? DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+    });
   }
 
   async #indexProject(request: CodeIndexRequest, budget: LocalDefinitionBudget): Promise<CodeGraphSnapshot> {
@@ -967,8 +993,9 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         && failureExamples.filter((example) => example.reason === reason).length < 4)
         failureExamples.push({ path, symbol, lspLine, reason });
     };
-    const maxFiles = this.#options.maxFiles ?? 150;
-    const maxFunctions = this.#options.maxFunctions ?? 5000;
+    const maxFiles = this.#options.maxFiles ?? DEFAULT_SOURCEKIT_MAX_FILES;
+    const maxFunctions = this.#options.maxFunctions ?? DEFAULT_SOURCEKIT_MAX_FUNCTIONS;
+    const maxFileBytes = this.#options.maxFileBytes ?? DEFAULT_MAX_SWIFT_FILE_BYTES;
     const sourceCache = new Map<string, Promise<SwiftSource | null>>();
     const reported = new Set<string>();
     const gapCounts = new Map<string, number>();
@@ -1022,7 +1049,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           let source: string;
           try {
             source = await readFile(abs, "utf8");
-            if (Buffer.byteLength(source) > MAX_SWIFT_FILE_BYTES || source.includes("\0")) {
+            if (Buffer.byteLength(source) > maxFileBytes || source.includes("\0")) {
               observe({ path: file.path, indexed: false, reason: "file_size_or_content_limit" });
               continue;
             }
