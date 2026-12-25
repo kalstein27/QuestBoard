@@ -580,7 +580,10 @@ class LspSession {
   notify(method: string, params: object): void { this.#send({ method, params }); }
 
   async initialize(rootPath: string): Promise<void> {
-    await this.request("initialize", {
+    const init = await this.request<{
+      capabilities?: { experimental?: Record<string, unknown> };
+      serverInfo?: { name?: string };
+    } | null>("initialize", {
       processId: process.pid,
       rootUri: pathToFileURL(rootPath).href,
       workspaceFolders: [{ uri: pathToFileURL(rootPath).href, name: "QuestBoard Swift" }],
@@ -591,6 +594,17 @@ class LspSession {
       clientInfo: { name: "questboard-sourcekit", version: "1" },
     }, 30000);
     this.notify("initialized", {});
+    if (init?.capabilities?.experimental?.["workspace/triggerReindex"]
+      || init?.serverInfo?.name?.toLowerCase().includes("sourcekit")) {
+      try {
+        // Wait for SourceKit-LSP to ingest newly written Index.noindex/DataStore units
+        // and apply build-server updates before querying call hierarchy (especially
+        // important for short incremental passes right after an xcodebuild).
+        await this.request("workspace/synchronize", { index: true }, 30000);
+      } catch {
+        // Older SourceKit-LSP versions may not implement workspace/synchronize.
+      }
+    }
   }
 
   async close(): Promise<void> {
@@ -1024,9 +1038,37 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     if (reparseFiles.length > 0) {
       deltaGraph = await new SourceKitLspProvider({
         ...this.#options,
-        allowZeroOwners: !expectsIndexedOwner,
+        allowZeroOwners: true,
         inventory: { listFiles: async () => reparseFiles },
       }).indexProject(request);
+      const deltaDiag = deltaGraph.coverage?.languages.find((lang) => lang.language === "swift")?.semanticFunctionDiagnostics;
+      const deltaPrepared = deltaDiag?.preparedCount ?? 0;
+      const deltaAttempted = deltaDiag?.attemptedCount ?? 0;
+      if (expectsIndexedOwner && deltaPrepared === 0 && deltaAttempted > 0) {
+        // Distinguish a genuinely broken Xcode build index from locally edited /
+        // not-yet-rebuilt files by probing one unchanged previously-indexed file.
+        const indexedBaselinePaths = new Set(
+          baseline.nodes
+            .filter((node) => (node.kind === "function" || node.kind === "method") && node.location?.path)
+            .map((node) => node.location!.path),
+        );
+        const anchorFile = allSwiftFiles.find((file) =>
+          !reparsePaths.has(file.path)
+          && !deletedPaths.has(file.path)
+          && prevUnindexed[file.path] === undefined
+          && indexedBaselinePaths.has(file.path));
+        if (anchorFile) {
+          await new SourceKitLspProvider({
+            ...this.#options,
+            allowZeroOwners: false,
+            inventory: { listFiles: async () => [anchorFile] },
+          }).indexProject(request);
+        } else {
+          throw semanticIndexFailure(
+            new Error("SourceKit-LSP returned no call hierarchy owners; verify Xcode build index"),
+          );
+        }
+      }
     }
 
     const dropPaths = new Set([...deletedPaths, ...reparsePaths]);

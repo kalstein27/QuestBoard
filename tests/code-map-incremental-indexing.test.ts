@@ -370,3 +370,130 @@ test("Swift file-level incremental indexing expands 1-hop callers, matches full 
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+test("Swift incremental indexing synchronizes index and uses anchor probe to distinguish unbuilt edits from broken index", {
+  skip: process.platform === "win32", timeout: 25_000,
+}, async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-anchor-")));
+  try {
+    const root = join(temp, "project");
+    const storeDir = join(temp, "storage");
+    const stateFile = join(temp, "lsp-state.json");
+    const syncLog = join(temp, "sync.log");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "buildServer.json"), "{}");
+    await writeFile(stateFile, JSON.stringify({ emptyFiles: [] }));
+    await writeFile(syncLog, "");
+    const executable = join(root, "anchor-swift-lsp");
+    await writeFile(executable, `#!${process.execPath}\n` + String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const stateFile = ${JSON.stringify(stateFile)};
+const syncLog = ${JSON.stringify(syncLog)};
+let buf = Buffer.alloc(0);
+function parseFile(filePath) {
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  const decls = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^func\s+([A-Za-z_]\w*)\s*\(\)/.exec(lines[i]);
+    if (m) decls.push({ name: m[1], line: i, col: 5 });
+  }
+  return decls;
+}
+process.stdin.on("data", chunk => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf("\r\n\r\n");
+    if (idx < 0) return;
+    const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, idx).toString())[1]);
+    if (buf.length < idx + 4 + len) return;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString());
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === "exit") process.exit(0);
+    if (!Object.hasOwn(msg, "id")) continue;
+    let result = null;
+    if (msg.method === "initialize") {
+      result = {
+        capabilities: {
+          callHierarchyProvider: true,
+          documentSymbolProvider: true,
+          experimental: { "workspace/triggerReindex": { version: 1 } },
+        },
+      };
+    } else if (msg.method === "workspace/synchronize") {
+      fs.appendFileSync(syncLog, JSON.stringify(msg.params) + "\n");
+      result = {};
+    } else if (msg.method === "textDocument/documentSymbol") {
+      const decls = parseFile(fileURLToPath(msg.params.textDocument.uri));
+      result = decls.map(d => {
+        const r = { start: { line: d.line, character: d.col }, end: { line: d.line, character: d.col + d.name.length } };
+        return { name: d.name + "()", kind: 12, range: r, selectionRange: r };
+      });
+    } else if (msg.method === "textDocument/prepareCallHierarchy") {
+      const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      const file = fileURLToPath(msg.params.textDocument.uri);
+      const base = path.basename(file);
+      if (state.emptyFiles.includes("*") || state.emptyFiles.includes(base)) {
+        result = [];
+      } else {
+        const d = parseFile(file).find(x => x.line === msg.params.position.line);
+        const r = d ? { start: { line: d.line, character: d.col }, end: { line: d.line, character: d.col + d.name.length } } : null;
+        result = d ? [{ name: d.name + "()", kind: 12, range: r, selectionRange: r, uri: msg.params.textDocument.uri }] : [];
+      }
+    } else if (msg.method === "callHierarchy/outgoingCalls") {
+      result = [];
+    }
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result });
+    process.stdout.write("Content-Length: " + Buffer.byteLength(reply) + "\r\n\r\n" + reply);
+  }
+});
+`, { mode: 0o755 });
+
+    await writeFile(join(root, "Anchor.swift"), "func keepAlive() {}\n");
+    await writeFile(join(root, "Edited.swift"), "func oldFn() {}\n");
+
+    const env = {
+      ...process.env,
+      QUESTBOARD_CODE_MAP: "1",
+      QUESTBOARD_CODE_MAP_PROVIDERS: "sourcekit-lsp",
+      QUESTBOARD_CODE_MAP_STORAGE_ROOT: storeDir,
+      QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE: executable,
+    };
+    const rootReader = {
+      listCodeMapManualRelations: () => [],
+      getProject: (id: string) => id === "p1" ? { id, rootPath: root, codeMapExcludedPaths: [] } : undefined,
+    } as never;
+    const service = createConfiguredCodeMapRuntime(env, rootReader).service!;
+
+    // Initial full refresh succeeds and sends workspace/synchronize { index: true }.
+    const r1 = await service.refresh({ projectId: "p1", rootPath: root });
+    assert.equal(r1.mode, "full");
+    const syncs = (await readFile(syncLog, "utf8")).trim().split("\n").filter(Boolean);
+    assert.ok(syncs.some((line) => JSON.parse(line).index === true), "must synchronize SourceKit index on startup");
+
+    // Edited.swift returns 0 owners (not rebuilt yet), while Anchor.swift is still healthy -> succeeds incrementally!
+    await writeFile(stateFile, JSON.stringify({ emptyFiles: ["Edited.swift"] }));
+    await writeFile(join(root, "Edited.swift"), "func newUnbuiltFn() {}\n");
+    const r2 = await service.refresh({ projectId: "p1", rootPath: root });
+    assert.equal(r2.mode, "incremental");
+    const swift2 = r2.graph.coverage?.languages.find((l) => l.language === "swift");
+    assert.equal(swift2?.semanticIndexedFileCount, 1);
+    assert.equal(swift2?.semanticUnindexedFileReasons?.["Edited.swift"], "call_hierarchy_unavailable");
+    assert.ok(r2.graph.nodes.some((n) => n.name === "keepAlive"));
+
+    // Now simulate a genuinely wiped build index (all files return 0 owners) -> fails closed!
+    await writeFile(stateFile, JSON.stringify({ emptyFiles: ["*"] }));
+    await writeFile(join(root, "Anchor.swift"), "func keepAliveV2() {}\n");
+    await assert.rejects(
+      () => service.refresh({ projectId: "p1", rootPath: root }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(String(error.cause ?? error.message), /SourceKit-LSP returned no call hierarchy owners/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
