@@ -132,7 +132,17 @@ test("real daemon: snapshot warning, read heap exhaustion, timeout and durable r
     writeFileSync(snapshot,JSON.stringify(padded));
     assert.ok(statSync(snapshot).size<128*1048576);
     await launch({QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB:"64"});
-    const oom=await rpc("questboard_query_code_map",args);
+    // A cold MCP read may report pending before the worker's terminal diagnostic.
+    // Retry only that interim response, with the same session, tool and arguments.
+    const heapReadDeadline=AbortSignal.timeout(20_000);
+    let oom;
+    do {
+      heapReadDeadline.throwIfAborted();
+      oom=await rpc("questboard_query_code_map",args);
+      heapReadDeadline.throwIfAborted();
+      if (oom?.isError!==true || oom.structuredContent?.error?.code!=="code_map_read_pending") break;
+      await delay(1000,undefined,{signal:heapReadDeadline});
+    } while (true);
     assert.equal(oom.isError,true,JSON.stringify(oom));
     const diagnostic=oom.structuredContent.error;
     assert.equal(diagnostic.code,"read_worker_heap_exhausted");

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { resolveSourceStructureSelection, sourceStructureChannelSelection } from "../src/application/source-structure-channel.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -239,6 +241,41 @@ test("S5 candidate/list and preview parity across HTTP, MCP, CLI and direct agen
     } finally { await h.close(); }
   });
 });
+test("S5 legacy receipt replay still requires current transport authority and approval", async () => {
+  await fixture((ctx) => {
+    const p = prepare(ctx, "legacy-auth");
+    const req = applyFields(p, "s5-legacy-auth-01");
+    const selection = resolveSourceStructureSelection(ctx.codeMap, sourceStructureChannelSelection(req));
+    const fingerprint = createHash("sha256").update(JSON.stringify({
+      projectId: ctx.projectId, selectionKey: p.args.selectionKey, selection,
+      snapshotId: p.preview.snapshotId, indexedAt: p.preview.sourceIndexedAt,
+      fingerprint: p.preview.selectionFingerprint, revision: p.preview.expectedSelectionRevision, actor,
+    })).digest("hex");
+    const legacyPreview = ctx.sync.preview(ctx.projectId, p.args.selectionKey, selection);
+    const { placement: _placement, counts: { recreate: _recreate, ...counts }, ...preview } = legacyPreview;
+    ctx.repository.runIdempotentMutation({
+      operation: "source-structure.flow-sync.apply", requestId: req.requestId,
+      actorId: actor.id, createdAt: indexedAt, fingerprint,
+    }, () => ({ preview: { ...preview, counts }, nodeIds: ["legacy-fixture-node"], itemIds: [], linkIds: [],
+      createdNodes: 1, createdRelationItems: 0, createdRelationLinks: 0, replayed: false }));
+    const apply = "questboard_apply_source_structure_flow_sync";
+    assert.throws(() => executeQuestBoardAgentTool(ctx.runtime, apply, req),
+      (error: unknown) => describeQuestBoardError(error).code === "source_structure_apply_unauthorized");
+    assert.throws(() => executeQuestBoardAgentTool(authorize(ctx), apply, { ...req, approved: false }),
+      (error: unknown) => describeQuestBoardError(error).code === "source_structure_approval_required");
+    const replay = executeQuestBoardAgentTool(authorize(ctx), apply, req) as ApplyResult;
+    assert.equal(replay.result.replayed, true);
+    assert.deepEqual(replay.result.nodeIds, ["legacy-fixture-node"]);
+    assert.equal(Object.hasOwn(replay.result, "placement"), false);
+    assert.equal(Object.hasOwn(replay.result, "preview"), false);
+    const detailed = executeQuestBoardAgentTool(authorize(ctx), apply, { ...req, includePreview: true }) as
+      { result: { preview: unknown; replayed: boolean } };
+    assert.equal(detailed.result.replayed, true);
+    assert.deepEqual(detailed.result.preview, { ...preview, counts });
+    assert.equal(ctx.repository.listInvestigationNodes(ctx.projectId).length, 0);
+  });
+});
+
 test("S5 summary-only preview and default apply omit evidence and repeated preview", async () => {
   await fixture((ctx) => {
     const p = prepare(ctx, "compact-v2");

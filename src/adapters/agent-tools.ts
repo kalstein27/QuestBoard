@@ -2430,7 +2430,7 @@ export function executeQuestBoardAgentTool(
       const view = sourceStructureApplyOptions(args);
       const placement = sourceStructurePlacementOptions(args);
       const recreateDetached = sourceStructureRecreateDetachedOption(args);
-      const shape = (result: import("../application/source-structure-flow-sync.js").SourceStructureApplyResult) => {
+      const shape = (result: import("../application/source-structure-flow-sync.js").SourceStructureApplyOutcome) => {
         if (view.includePreview) return result;
         const { preview: _preview, ...summary } = result;
         return summary;
