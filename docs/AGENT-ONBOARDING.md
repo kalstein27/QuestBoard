@@ -63,6 +63,12 @@ Swift's `sourcekit-lsp` adapter is opt-in. The default providers are `scip-types
 
 Acceptance is an active provider plus verified real call evidence on a fresh snapshot, not merely installation, HTTP health, build success, or a successful refresh receipt. A failure at any prerequisite is a distinct actionable blocker.
 
+#### Supplemental Swift file budget
+
+The combined primary and supplemental context budget defaults to 150 Swift files after the project's existing Code Map exclusions. An operator can adjust the global Swift budgets in the **actual daemon launch environment** using `QUESTBOARD_SOURCEKIT_MAX_FILES` (10–5000, default `150`), `QUESTBOARD_SOURCEKIT_MAX_FUNCTIONS` (100–100000, default `20000`), `QUESTBOARD_SOURCEKIT_MAX_FILE_KIB` (64–16384 KiB, default `768`), `QUESTBOARD_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS` (0–10000, default `256`), and `QUESTBOARD_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS` (1000–300000 ms, default `20000`). For a per-project supplemental file override scoped to an exact registered project ID and canonical absolute project root, operators can also set `QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT` as a JSON object mapping project UUIDs to `{"rootPath": "/canonical/project", "maxFiles": 200}` (integer from 150 to 256, taking precedence for that matching supplemental project). Large file or function budgets may also require raising `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS`. None of these settings change exclusions or Swift incremental-index support.
+
+For a directly launched daemon, use its existing persistent launch configuration. For a managed host, use its supported environment configuration and restart the existing daemon only after approval; the service inherits this key and passes it to the isolated index worker. Do not change the pinned identity, start a second daemon, or set it only on a client shell. After activation, request one explicit full refresh of the target project. Changing the file budget is not a source change and does not reindex a snapshot by itself. Confirm fresh Swift semantic coverage and source-backed calls before declaring the new index usable. A higher file budget does not guarantee valid compiler metadata or success under the remaining resource limits.
+
 ## 2. Choose an adapter
 
 ### MCP stdio proxy

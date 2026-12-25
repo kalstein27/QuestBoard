@@ -9,6 +9,13 @@ QuestBoard is a local-first work-continuity board for a human working with AI ag
 - Isolate provider-specific behavior behind adapter boundaries.
 - QuestBoard Claims are coordination signals. They are not filesystem permissions, mutation locks, or authorization grants.
 
+## Required QuestBoard workflow for Moa and Dots subagents
+
+- Before any QuestBoard access, Moa and every assigned Dots subagent must follow this section and read [the direct-workflow guide](docs/QUESTBOARD-DOTS-DIRECT-WORKFLOW-2026-12-18.ko.md). Moa must include these rules in each assignment; do not assume the subagent has read them.
+- Do not use C2CT to read or write QuestBoard for this workflow. Use the existing daemon via an authorized direct route. A subagent may read only via a verified read-only route; otherwise Moa supplies the minimum task context and observed revision.
+- Subagents return results and evidence or save them to the designated private files; they do not write to QuestBoard. Moa is the single writer of authorized result artifacts. If an explicitly approved importer is designated instead, only that importer writes for the same workflow.
+- Check the exact task and revision before recording, use a stable request ID to prevent duplicates, and verify the artifact by reading it back. Do not retry an unknown write under a new ID. This workflow grants no network or write permissions and does not change other clients' supported transports.
+
 ## Before changing anything
 
 1. Inspect current Git/repository status and existing changes.

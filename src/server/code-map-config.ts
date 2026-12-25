@@ -1,15 +1,33 @@
 import { accessSync, constants } from "node:fs";
 import { stageCodeMapSnapshot } from "../adapters/code-intelligence/code-map-persistence.js";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
-import type { CodeFidelityLevel, CodeIntelligenceProvider } from "../application/code-intelligence.js";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import type { CodeFidelityLevel, CodeGraphSnapshot, CodeIntelligenceProvider } from "../application/code-intelligence.js";
 import { CodeMapProviderRegistry, codeProviderExecutableLabel, type CodeProviderDefinition } from "../application/code-map-provider-registry.js";
 import { CompositeCodeIntelligenceProvider } from "../application/composite-code-intelligence-provider.js";
 import { CodeMapService } from "../application/code-map-service.js";
 import type { CodeMapManualRelationReader } from "../application/code-map-augmentation.js";
 import { FileSystemCodeFileInventory } from "../adapters/code-intelligence/file-inventory.js";
 import { ScipPhpProvider } from "../adapters/code-intelligence/scip-php-provider.js";
-import { SourceKitLspProvider, type SourceKitLspProviderOptions } from "../adapters/code-intelligence/sourcekit-lsp-provider.js";
+import {
+  DEFAULT_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+  DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+  DEFAULT_SOURCEKIT_MAX_FILES,
+  DEFAULT_SOURCEKIT_MAX_FILE_KIB,
+  DEFAULT_SOURCEKIT_MAX_FUNCTIONS,
+  MAX_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+  MAX_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+  MAX_SOURCEKIT_MAX_FILES,
+  MAX_SOURCEKIT_MAX_FILE_KIB,
+  MAX_SOURCEKIT_MAX_FUNCTIONS,
+  MIN_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+  MIN_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+  MIN_SOURCEKIT_MAX_FILES,
+  MIN_SOURCEKIT_MAX_FILE_KIB,
+  MIN_SOURCEKIT_MAX_FUNCTIONS,
+  SourceKitLspProvider,
+  type SourceKitLspProviderOptions,
+} from "../adapters/code-intelligence/sourcekit-lsp-provider.js";
 import {
   ExecFileScipProcessRunner,
   loadScipGraphInProcess,
@@ -65,6 +83,12 @@ function withProviderMetadata(
       if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
       return provider.indexProject(request);
     },
+    ...(provider.indexIncremental ? {
+      indexIncremental: (request, baseline, changes) => {
+        if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
+        return provider.indexIncremental!(request, baseline, changes);
+      },
+    } : {}),
   };
 }
 
@@ -99,6 +123,30 @@ export function semanticFactsProvider(
   service: CodeMapService,
   providerId: QuestBoardCodeMapProvider,
 ): CodeIntelligenceProvider {
+  const filterGraph = (graph: CodeGraphSnapshot): CodeGraphSnapshot => {
+    const nodes = graph.nodes.filter((node) =>
+      node.provenance?.some((entry) => entry.providerId === providerId),
+    );
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    const relations = graph.relations.filter((relation) =>
+      relation.provenance?.some((entry) => entry.providerId === providerId)
+      && nodeIds.has(relation.from)
+      && nodeIds.has(relation.to),
+    );
+    const providerRuns = graph.providerRuns?.filter((run) => run.providerId === providerId);
+    return {
+      schemaVersion: graph.schemaVersion,
+      projectId: graph.projectId,
+      rootPath: graph.rootPath,
+      indexedAt: graph.indexedAt,
+      nodes,
+      relations,
+      ...(providerId === "scip-php" && graph.unresolvedPhpMethodCalls
+        ? { unresolvedPhpMethodCalls: graph.unresolvedPhpMethodCalls } : {}),
+      ...(providerRuns?.length ? { providerRuns } : {}),
+      ...(graph.coverage ? { coverage: graph.coverage } : {}),
+    };
+  };
   return withProviderMetadata(
     {
       providerId,
@@ -110,28 +158,11 @@ export function semanticFactsProvider(
         if (graph.coverage && graph.coverage.providers.find((entry) => entry.providerId === providerId)?.status !== "fresh") {
           throw new Error(`Semantic provider ${providerId} did not produce a fresh contribution`);
         }
-        const nodes = graph.nodes.filter((node) =>
-          node.provenance?.some((entry) => entry.providerId === providerId),
-        );
-        const nodeIds = new Set(nodes.map((node) => node.id));
-        const relations = graph.relations.filter((relation) =>
-          relation.provenance?.some((entry) => entry.providerId === providerId)
-          && nodeIds.has(relation.from)
-          && nodeIds.has(relation.to),
-        );
-        const providerRuns = graph.providerRuns?.filter((run) => run.providerId === providerId);
-        return {
-          schemaVersion: graph.schemaVersion,
-          projectId: graph.projectId,
-          rootPath: graph.rootPath,
-          indexedAt: graph.indexedAt,
-          nodes,
-          relations,
-          ...(providerId === "scip-php" && graph.unresolvedPhpMethodCalls
-            ? { unresolvedPhpMethodCalls: graph.unresolvedPhpMethodCalls } : {}),
-          ...(providerRuns?.length ? { providerRuns } : {}),
-          ...(graph.coverage ? { coverage: graph.coverage } : {}),
-        };
+        return filterGraph(graph);
+      },
+      async indexIncremental(request, baseline, changes) {
+        const delta = await service.indexIncremental(request, baseline, changes);
+        return delta ? filterGraph(delta) : null;
       },
     },
     providerMetadata(providerId),
@@ -160,6 +191,100 @@ function configuredProviderNames(env: NodeJS.ProcessEnv): { providers: QuestBoar
     throw new TypeError("QUESTBOARD_CODE_MAP_PROVIDERS must not contain duplicate providers");
   }
   return { providers, plural: Boolean(pluralValue) || !singleValue };
+}
+
+/** Only the trusted daemon environment can grant a larger supplemental file budget. */
+function sourceKitSupplementalFileLimits(
+  value: string | undefined,
+): SourceKitLspProviderOptions["supplementalFileLimits"] {
+  if (!value) return undefined;
+  const invalid = () => new TypeError("Invalid QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT");
+  if (Buffer.byteLength(value) > 4096) throw invalid();
+  if (!value.trim()) return undefined;
+  let config: unknown;
+  try { config = JSON.parse(value); } catch { throw invalid(); }
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw invalid();
+  const entries = Object.entries(config);
+  if (entries.length > 16) throw invalid();
+  const limits = new Map<string, { rootPath: string; maxFiles: number }>();
+  for (const [projectId, setting] of entries) {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(projectId)
+      || !setting || typeof setting !== "object" || Array.isArray(setting)
+      || Object.keys(setting).length !== 2) throw invalid();
+    const { rootPath, maxFiles } = setting as { rootPath?: unknown; maxFiles?: unknown };
+    if (typeof rootPath !== "string" || rootPath.length > 1024 || /[\u0000-\u001f]/.test(rootPath)
+      || !isAbsolute(rootPath) || resolve(rootPath) !== rootPath || dirname(rootPath) === rootPath
+      || typeof maxFiles !== "number" || !Number.isSafeInteger(maxFiles)
+      || maxFiles < 150 || maxFiles > 256) throw invalid();
+    limits.set(projectId, { rootPath, maxFiles });
+  }
+  return limits.size > 0 ? limits : undefined;
+}
+
+function resolveBoundedIntegerEnv(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  defaultValue: number,
+  min: number,
+  max: number,
+): number {
+  const raw = env[key]?.trim();
+  if (!raw) return defaultValue;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new RangeError(`${key} must be an integer from ${min} to ${max}`);
+  }
+  return value;
+}
+
+export function resolveSourceKitMaxFiles(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveBoundedIntegerEnv(
+    env,
+    "QUESTBOARD_SOURCEKIT_MAX_FILES",
+    DEFAULT_SOURCEKIT_MAX_FILES,
+    MIN_SOURCEKIT_MAX_FILES,
+    MAX_SOURCEKIT_MAX_FILES,
+  );
+}
+
+export function resolveSourceKitMaxFunctions(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveBoundedIntegerEnv(
+    env,
+    "QUESTBOARD_SOURCEKIT_MAX_FUNCTIONS",
+    DEFAULT_SOURCEKIT_MAX_FUNCTIONS,
+    MIN_SOURCEKIT_MAX_FUNCTIONS,
+    MAX_SOURCEKIT_MAX_FUNCTIONS,
+  );
+}
+
+export function resolveSourceKitMaxFileKiB(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveBoundedIntegerEnv(
+    env,
+    "QUESTBOARD_SOURCEKIT_MAX_FILE_KIB",
+    DEFAULT_SOURCEKIT_MAX_FILE_KIB,
+    MIN_SOURCEKIT_MAX_FILE_KIB,
+    MAX_SOURCEKIT_MAX_FILE_KIB,
+  );
+}
+
+export function resolveSourceKitLocalDefMaxRequests(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveBoundedIntegerEnv(
+    env,
+    "QUESTBOARD_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS",
+    DEFAULT_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+    MIN_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+    MAX_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
+  );
+}
+
+export function resolveSourceKitLocalDefTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveBoundedIntegerEnv(
+    env,
+    "QUESTBOARD_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS",
+    DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+    MIN_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+    MAX_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+  );
 }
 
 function providerExecutable(
@@ -255,6 +380,11 @@ function configuredCodeMapPersistence(
           excludedPathsForProject: (projectId: string) => getProject.call(candidate, projectId)?.codeMapExcludedPaths }
       : {}),
   };
+}
+
+/** Read-only inputs for the opt-in auto-index inventory worker, matching the indexer's scope. */
+export function codeMapAutoRefreshPersistence(config: QuestBoardCodeMapConfig): CodeMapPersistenceConfig {
+  return configuredCodeMapPersistence(config);
 }
 
 export function createQuestBoardCodeMapProviderRegistry(
@@ -359,6 +489,12 @@ export function createConfiguredCodeMapService(
   }
 
   if (config.provider === "sourcekit-lsp") {
+    const supplementalFileLimits = sourceKitSupplementalFileLimits(env.QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT);
+    const maxFiles = resolveSourceKitMaxFiles(env);
+    const maxFunctions = resolveSourceKitMaxFunctions(env);
+    const maxFileBytes = resolveSourceKitMaxFileKiB(env) * 1024;
+    const localDefinitionMaxRequests = resolveSourceKitLocalDefMaxRequests(env);
+    const localDefinitionTimeoutMs = resolveSourceKitLocalDefTimeoutMs(env);
     const extraValue = env.QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS?.trim();
     let supplementalBuilds: SourceKitLspProviderOptions["supplementalBuilds"];
     if (extraValue) {
@@ -378,7 +514,13 @@ export function createConfiguredCodeMapService(
     return createCompositeService([
       withProviderMetadata(new SourceKitLspProvider({
         executable: config.executable,
+        maxFiles,
+        maxFunctions,
+        maxFileBytes,
+        localDefinitionMaxRequests,
+        localDefinitionTimeoutMs,
         ...(supplementalBuilds ? { supplementalBuilds } : {}),
+        ...(supplementalFileLimits ? { supplementalFileLimits } : {}),
         ...(env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE?.trim()
           ? { buildServerExecutable: env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE.trim() } : {}),
       }),

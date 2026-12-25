@@ -19,7 +19,7 @@ test("resource diagnostics have fixed codes, bounded recommendations and no arbi
   assert.equal(heap.recommendedValue,768);
   assert.equal(workerHeapError("read",4096,20,1,null).diagnostic.recommendedValue,undefined);
   assert.equal(workerTimeoutError("refresh",240000,240005).diagnostic.recommendedValue,360008);
-  assert.equal(workerTimeoutError("refresh",900000,900005).diagnostic.recommendedValue,undefined);
+  assert.equal(workerTimeoutError("refresh",1800000,1800005).diagnostic.recommendedValue,undefined);
   assert.equal(workerTimeoutError("read",20000,20000).diagnostic.environmentVariable,"QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS");
   const clientDeadline = clientReadTimeoutError(1000,1002).diagnostic;
   assert.equal(clientDeadline.code,"code_map_client_request_timeout");

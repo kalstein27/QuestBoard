@@ -35,6 +35,7 @@ test("daemon client preserves safe apply diagnostics on actual HTTP 403", async 
   const client = new QuestBoardDaemonClient("http://127.0.0.1:4317", (async (
     _url: string | URL | Request, init?: RequestInit,
   ) => {
+    assert.equal(init?.redirect, "error");
     assert.equal((init?.headers as Record<string, string>)["x-questboard-source-structure-apply-token"], fixtureValue);
     return new Response(JSON.stringify({ error: {
       code: "source_structure_apply_unauthorized", message: "Not authorized",

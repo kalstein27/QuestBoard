@@ -123,6 +123,8 @@ export interface CodeLanguageCoverage {
     /** Bounded examples, with LSP query positions (not asserted current-source locations). */
     failureExamples: readonly { path: string; symbol: string; lspLine: number; reason: string }[];
   };
+  /** Per-file unindexed reason map used for exact incremental coverage merging. */
+  semanticUnindexedFileReasons?: Readonly<Record<string, string>>;
   fidelity: CodeFidelityLevel;
   providerIds: readonly string[];
   /** True only when a configured provider that could contribute to this language is stale/failed. */
@@ -240,6 +242,15 @@ export interface CodeIndexRequest {
   excludedPaths?: readonly string[];
   /** Omit for a full index. Providers may use this hint for incremental refresh. */
   changes?: readonly CodeFileChange[];
+  /** Internal baseline path allowlist captured before indexing; files added during indexing are ignored. */
+  baselinePaths?: ReadonlySet<string>;
+  /** Internal verified previous snapshot and manifest-derived delta for incremental reuse. */
+  incrementalBaseline?: {
+    graph: CodeGraphSnapshot;
+    changes: readonly CodeFileChange[];
+  };
+  /** Internal callback invoked when composite/provider executed incrementally or via cache-hit. */
+  onIncrementalApplied?: (mode: "incremental" | "cache-hit" | "full") => void;
 }
 
 export interface CodeIntelligenceCapabilities {
@@ -263,6 +274,12 @@ export interface CodeIntelligenceProvider {
   readonly fidelity?: CodeFidelityLevel;
   readonly capabilities: CodeIntelligenceCapabilities;
   indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot>;
+  /** Optional provider-owned file-level incremental pass. Returning null falls back to full indexProject. */
+  indexIncremental?(
+    request: CodeIndexRequest,
+    baseline: CodeGraphSnapshot,
+    changes: readonly CodeFileChange[],
+  ): Promise<CodeGraphSnapshot | null>;
 }
 
 export type CodeGraphValidationIssueCode =

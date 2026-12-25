@@ -3,6 +3,8 @@ import { writeCodeMapRefreshLog } from "./code-map-refresh-log.js";
 import { mkdirSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { QuestBoardService } from "../application/quest-board-service.js";
+import { CodeMapAutoRefreshCoordinator } from "./code-map-auto-refresh.js";
+import { resolveQuestBoardCodeMapConfig } from "./code-map-config.js";
 import { CodeMapInvestigationSyncService } from "../application/code-map-investigation-sync.js";
 import { SourceStructureFlowSyncService } from "../application/source-structure-flow-sync.js";
 import { SourceStructureChannelError } from "../application/source-structure-channel.js";
@@ -54,6 +56,19 @@ service.setDiagnosticContext({ daemonGenerationId, databaseId: repository.databa
 const codeMapEnv = withManagedServiceCodeMapDefault(process.env, managedServiceMode);
 const codeMapRuntime = createConfiguredCodeMapRuntime(codeMapEnv, repository);
 codeMapRuntime.service?.setRefreshLogSink(writeCodeMapRefreshLog);
+// The auto indexer is strictly opt-in until its live workload is verified.
+// It never starts during ordinary development daemon launches by default.
+const autoIndexConfig = codeMapRuntime.service && codeMapEnv.QUESTBOARD_CODE_MAP_AUTO_INDEX === "1"
+  ? resolveQuestBoardCodeMapConfig(codeMapEnv) : null;
+const autoCodeMap = autoIndexConfig && codeMapRuntime.service
+  ? new CodeMapAutoRefreshCoordinator({
+      config: autoIndexConfig,
+      listProjects: () => repository.listProjects(),
+      refresh: codeMapRuntime.service,
+      onError: (projectId, code) =>
+        console.warn("QuestBoard Code Map auto-index:", code, "project:", projectId),
+    }) : undefined;
+if (autoCodeMap) service.setProjectChangeListener(project => autoCodeMap.projectChanged(project));
 // Heavy background refreshes run in a disposable process. Keep direct service
 // APIs unchanged and allow an explicit opt-out during phased rollout.
 if (codeMapRuntime.service && codeMapEnv.QUESTBOARD_CODE_MAP_ISOLATED_REFRESH !== "0") {
@@ -138,6 +153,8 @@ const managedHealthRuntime = managedServiceMode
 if (managedHealthRuntime) {
   console.log(`QuestBoard managed-service health listening on ${managedHealthRuntime.url}`);
 }
+// Watchers start only after the listeners are ready. Initial scans are async.
+autoCodeMap?.start();
 if (!supervised && codeMapRuntime.service?.isolatedReadsEnabled) {
   void codeMapRuntime.service.prewarmIsolatedRead(repository.listProjects().map(project => project.id)).catch(() => {});
 }
@@ -146,6 +163,7 @@ let closing = false;
 async function shutdown(): Promise<void> {
   if (closing) return;
   closing = true;
+  autoCodeMap?.stop();
   gate?.close();
   try {
     if (managedHealthRuntime) await managedHealthRuntime.close();

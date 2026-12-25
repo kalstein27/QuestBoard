@@ -135,13 +135,18 @@ diagnostic identifiers. Do not commit or share raw logs.
 | `QUESTBOARD_CODE_MAP_ISOLATED_HEAP_MIB` | Shared Node worker old-space limit (64–4096 MiB) | `512` |
 | `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB` | Index worker-specific old-space override (64–4096 MiB) | shared limit |
 | `QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB` | Read worker-specific old-space override (64–4096 MiB) | shared limit |
-| `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS` | Isolated refresh deadline (100–900000 ms) | `240000` |
+| `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS` | Isolated refresh deadline (100–1800000 ms) | `240000` |
 | `QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS` | Isolated read deadline (100–120000 ms) | `20000` |
 | `QUESTBOARD_PHP_EXECUTABLE` | PHP executable for lexical AST extraction, including isolated workers | `php` |
 | `QUESTBOARD_CODE_MAP_PHP_STRICT` | `1` rejects any PHP AST parse failure; `0` skips explicitly diagnosed files and publishes degraded coverage | `0` |
 | `QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE` | Optional override for the bundled `scip-typescript` indexer executable | local `node_modules/.bin/scip-typescript` |
 | `QUESTBOARD_SCIP_PHP_EXECUTABLE` | Optional SCIP PHP executable override | target project's `vendor/bin/scip-php` |
 | `QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE` | Optional Swift SourceKit-LSP launcher override | `/usr/bin/xcrun` |
+| `QUESTBOARD_SOURCEKIT_MAX_FILES` | Max Swift files inspected per Code Map refresh (10–5000; overridden per matching supplemental project by `QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT`) | `150` |
+| `QUESTBOARD_SOURCEKIT_MAX_FUNCTIONS` | Max Swift functions inspected per Code Map refresh across primary and supplemental contexts (100–100000) | `20000` |
+| `QUESTBOARD_SOURCEKIT_MAX_FILE_KIB` | Max single Swift source file size read by SourceKit-LSP in KiB (64–16384) | `768` |
+| `QUESTBOARD_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS` | Max `textDocument/definition` fallback requests for Swift local functions per refresh (0–10000) | `256` |
+| `QUESTBOARD_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS` | Total time budget in ms for Swift local-function definition fallback per refresh (1000–300000) | `20000` |
 | `QUESTBOARD_FLOW_BROWSER_EXECUTABLE` | Absolute Chrome/Edge executable path for browser Flow capture on the daemon host | auto-discover |
 
 The daemon emits one JSONL line at the start and one at completion of each Code Map refresh to stdout (success) or stderr (failure). Each `code_map_refresh` event includes `jobId`, `projectId`, `phase`, `elapsedMs`, `result` (`started`, `succeeded`, or `failed`), and a bounded `errorCode` on failure. Duplicate in-flight refresh requests do not create extra lines. Paths, credentials, raw worker output, and error messages are excluded. Existing daemon output redirection captures these lines; enabling it does not start indexing or change the snapshot.

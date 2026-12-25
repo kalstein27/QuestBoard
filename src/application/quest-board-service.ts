@@ -291,6 +291,7 @@ type IdFactory = () => string;
 
 export class QuestBoardService {
   private diagnosticContext: { daemonGenerationId?: string; databaseId?: string } = {};
+  private projectChanged: ((project: Project) => void) | undefined;
 
   constructor(
     private readonly repository: QuestBoardRepository,
@@ -303,8 +304,18 @@ export class QuestBoardService {
     this.diagnosticContext = { ...context };
   }
 
+  /** Fire after the SQLite mutation commits, never from inside its transaction. */
+  setProjectChangeListener(listener?: (project: Project) => void): void {
+    this.projectChanged = listener;
+  }
+
+  private notifyProjectChanged(project: Project): void {
+    try { this.projectChanged?.(project); }
+    catch { /* File watching must never invalidate an already committed mutation. */ }
+  }
+
   createProject(input: CreateProjectInput, actor: ActorRef, options: MutationOptions = {}): Project {
-    return this.runMutation("project.create", actor, options, input, undefined, () => {
+    const project = this.runMutation("project.create", actor, options, input, undefined, () => {
       const timestamp = this.now();
       const rootPath = input.rootPath?.trim();
       const project: Project = {
@@ -321,6 +332,8 @@ export class QuestBoardService {
       this.repository.createProject(project);
       return project;
     });
+    this.notifyProjectChanged(project);
+    return project;
   }
 
   getProject(projectId: string): Project {
@@ -334,7 +347,7 @@ export class QuestBoardService {
   }
 
   updateProject(projectId: string, patch: UpdateProjectInput, actor: ActorRef, options: MutationOptions = {}): Project {
-    return this.runMutation("project.update", actor, options, { projectId, patch }, undefined, () => {
+    const project = this.runMutation("project.update", actor, options, { projectId, patch }, undefined, () => {
       const current = this.getProject(projectId);
       const timestamp = this.now();
       const rootPath = patch.rootPath !== undefined ? patch.rootPath.trim() : current.rootPath;
@@ -354,12 +367,14 @@ export class QuestBoardService {
       this.repository.updateProject(updated);
       return updated;
     });
+    this.notifyProjectChanged(project);
+    return project;
   }
 
   editCodeMapExcludedPaths(projectId: string, mode: "add" | "remove", paths: readonly string[],
     actor: ActorRef, options: MutationOptions = {}): Project {
     const normalized = normalizeCodeMapExcludedPaths(paths);
-    return this.runMutation("project.code_map_exclusions.edit", actor, options, { projectId, mode, paths: normalized }, undefined, () => {
+    const project = this.runMutation("project.code_map_exclusions.edit", actor, options, { projectId, mode, paths: normalized }, undefined, () => {
       const current = this.getProject(projectId);
       const existing = new Set(current.codeMapExcludedPaths ?? []);
       for (const path of normalized) {
@@ -370,6 +385,8 @@ export class QuestBoardService {
       this.repository.updateProject(updated);
       return updated;
     });
+    this.notifyProjectChanged(project);
+    return project;
   }
 
   createTask(input: CreateTaskInput, actor: ActorRef, options: MutationOptions = {}): Task {

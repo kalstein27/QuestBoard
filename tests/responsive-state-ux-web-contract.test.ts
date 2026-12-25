@@ -112,7 +112,8 @@ test("Flow edges route orthogonally around Node obstacles with directional arrow
   assert.match(app, /allRects\.filter\(rect => rect !== from && rect !== to\)[\s\S]*left: rect\.left - 12, right: rect\.right \+ 12, top: rect\.top - 12, bottom: rect\.bottom \+ 12/);
   assert.match(app, /path\.setAttribute\("d", investigationEdgePath\(points\)\)/);
   assert.match(app, /path\.setAttribute\("marker-end", "url\(#investigation-flow-arrow\)"\)/);
-  assert.match(app, /investigationArrowDefs\(\)/);
+  assert.match(app, /function investigationArrowDefs\(map = false\)/);
+  assert.match(app, /investigationArrowDefs\(map\)/);
   assert.match(css, /\.investigation-flow-line \{[^}]*stroke-linejoin: round/);
 });
 
