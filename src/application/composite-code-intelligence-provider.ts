@@ -314,6 +314,8 @@ function languageCoverage(
           : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFunctionDiagnostics
           ? { semanticFunctionDiagnostics: semanticScopes[0].semanticFunctionDiagnostics } : {}),
+        ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticUnindexedFileReasons
+          ? { semanticUnindexedFileReasons: semanticScopes[0].semanticUnindexedFileReasons } : {}),
         fidelity,
         providerIds,
         degraded: affectedByProviderFailure || semanticScopes.some(scope => scope.degraded),
@@ -342,6 +344,71 @@ function makeCoverage(
  * contribution that describes an exact logical node/relation keeps its stable id.
  * Later providers merge provenance/evidence into that fact instead of replacing it.
  */
+function isProviderGlobalConfigChange(
+  providerId: string,
+  changes: readonly { path: string }[],
+): boolean {
+  return changes.some(({ path }) => {
+    const base = path.split("/").pop()?.toLowerCase() ?? "";
+    if (base === "questboard-code-map.json") return true;
+    if (providerId === "sourcekit-lsp") {
+      return base === "buildserver.json"
+        || base === "package.swift"
+        || base === "package.resolved"
+        || path.includes(".xcodeproj/")
+        || path.includes(".xcworkspace/");
+    }
+    if (providerId === "scip-typescript") {
+      return base === "package.json"
+        || base === "package-lock.json"
+        || /^tsconfig(?:\..+)?\.json$/.test(base)
+        || /^jsconfig(?:\..+)?\.json$/.test(base);
+    }
+    if (providerId === "scip-php") {
+      return base === "composer.json" || base === "composer.lock";
+    }
+    return false;
+  });
+}
+
+function extractFreshProviderSubgraph(
+  baseline: CodeGraphSnapshot,
+  providerId: string,
+  languages: readonly string[] | undefined,
+): CodeGraphSnapshot | undefined {
+  const providerEntry = baseline.coverage?.providers.find((entry) => entry.providerId === providerId);
+  if (!providerEntry || providerEntry.status !== "fresh") return undefined;
+  const nodes = baseline.nodes.filter((node) =>
+    node.provenance?.some((entry) => entry.providerId === providerId),
+  );
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  const relations = baseline.relations.filter((relation) =>
+    relation.provenance?.some((entry) => entry.providerId === providerId)
+    && nodeIds.has(relation.from)
+    && nodeIds.has(relation.to),
+  );
+  const languageEntries = (baseline.coverage?.languages ?? []).filter((entry) =>
+    !languages || languages.includes(entry.language),
+  );
+  const providerRuns = baseline.providerRuns?.filter((run) => run.providerId === providerId);
+  return {
+    schemaVersion: baseline.schemaVersion,
+    projectId: baseline.projectId,
+    rootPath: baseline.rootPath,
+    indexedAt: baseline.indexedAt,
+    nodes,
+    relations,
+    ...(providerId === "scip-php" && baseline.unresolvedPhpMethodCalls
+      ? { unresolvedPhpMethodCalls: baseline.unresolvedPhpMethodCalls } : {}),
+    ...(providerRuns?.length ? { providerRuns } : {}),
+    coverage: {
+      degraded: languageEntries.some((entry) => entry.degraded),
+      providers: [providerEntry],
+      languages: languageEntries,
+    },
+  };
+}
+
 export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvider {
   readonly providerId: string;
   readonly capabilities: CodeIntelligenceCapabilities;
@@ -380,8 +447,14 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
     const rootIdentity = this.#resolveRoot(request.rootPath);
-    const allFiles = await measureCodeMapIndexStage("file_inventory",
+    const listedFiles = await measureCodeMapIndexStage("file_inventory",
       () => this.#fileInventory.listFiles(request.rootPath));
+    const allFiles = request.baselinePaths
+      ? Object.assign(
+          listedFiles.filter((entry) => request.baselinePaths!.has(entry.path)),
+          { truncated: listedFiles.truncated },
+        )
+      : listedFiles;
     const inventory = scopedCodeMapFiles(allFiles, request);
     const prefixes = allFiles.truncated ? [] : projectCodeMapExclusionPrefixes(request.rootPath);
     const scope = JSON.stringify([rootIdentity, request.rootPath, normalizeCodeMapExcludedPaths(request.excludedPaths ?? []), [...prefixes].sort()]);
@@ -401,14 +474,42 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     for (const language of includedLanguages) excludedLanguages.delete(language);
     const contributions: ProviderContribution[] = [];
     const providerCoverage: CodeProviderCoverage[] = [];
+    const baseline = !allFiles.truncated ? request.incrementalBaseline : undefined;
+    const { incrementalBaseline: _ignoredBaseline, onIncrementalApplied: _ignoredCallback, ...childRequest } = request;
+    const projectExclusionChanged = Boolean(baseline?.changes.some(({ path }) =>
+      path.split("/").pop()?.toLowerCase() === "questboard-code-map.json"));
+    let activeProviderCount = 0;
+    let reusedProviderCount = 0;
+    let incrementalProviderCount = 0;
 
     for (const [index, provider] of this.#providers.entries()) {
       const providerId = provider.providerId?.trim() || `provider-${index + 1}`;
       const matching = provider.languages?.filter((language) =>
         includedLanguages.has(language) || excludedLanguages.has(language));
       if (matching?.length && matching.every((language) => excludedLanguages.has(language))) continue;
+      activeProviderCount++;
       try {
-        const graph = scopedCodeMapGraph(await provider.indexProject(request), request);
+        let graph: CodeGraphSnapshot | undefined;
+        if (baseline && !projectExclusionChanged && !isProviderGlobalConfigChange(providerId, baseline.changes)) {
+          const prevSubgraph = extractFreshProviderSubgraph(baseline.graph, providerId, provider.languages);
+          const providerChanges = baseline.changes.filter((change) => {
+            const lang = inferCodeLanguageFromPath(change.path)?.toLowerCase();
+            return !provider.languages || (lang !== undefined && provider.languages.includes(lang));
+          });
+          if (prevSubgraph && providerChanges.length === 0) {
+            graph = scopedCodeMapGraph(prevSubgraph, request);
+            reusedProviderCount++;
+          } else if (prevSubgraph && providerChanges.length > 0 && provider.indexIncremental) {
+            const delta = await provider.indexIncremental(childRequest, prevSubgraph, providerChanges);
+            if (delta !== null) {
+              graph = scopedCodeMapGraph(delta, request);
+              incrementalProviderCount++;
+            }
+          }
+        }
+        if (!graph) {
+          graph = scopedCodeMapGraph(await provider.indexProject(childRequest), request);
+        }
         if (graph.projectId !== request.projectId) {
           throw new Error(`Code intelligence provider ${providerId} returned project ${graph.projectId} for ${request.projectId}`);
         }
@@ -474,6 +575,24 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     const coverage = makeCoverage(withStructure, providerCoverage, contributions, excludedLanguages);
     const snapshot: CodeGraphSnapshot = { ...withStructure, coverage };
     assertValidCodeGraphSnapshot(snapshot);
+    if (baseline && !projectExclusionChanged) {
+      if (activeProviderCount === 0 && baseline.changes.length === 0) {
+        request.onIncrementalApplied?.("cache-hit");
+      } else if (reusedProviderCount === activeProviderCount && activeProviderCount > 0 && baseline.changes.length === 0) {
+        request.onIncrementalApplied?.("cache-hit");
+      } else if (reusedProviderCount + incrementalProviderCount > 0) {
+        request.onIncrementalApplied?.("incremental");
+      }
+    }
     return snapshot;
+  }
+
+  async indexIncremental(
+    request: CodeIndexRequest,
+    baseline: CodeGraphSnapshot,
+    changes: readonly import("./code-intelligence.js").CodeFileChange[],
+  ): Promise<CodeGraphSnapshot | null> {
+    if (this.#providers.length !== 1 || !this.#providers[0]?.indexIncremental) return null;
+    return this.#providers[0].indexIncremental(request, baseline, changes);
   }
 }

@@ -37,8 +37,8 @@ let exitHandlerInstalled = false;
 export function resolveIsolatedRefreshTimeoutMs(env: NodeJS.ProcessEnv, override?: number): number {
   const raw = env.QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS?.trim();
   const value = override ?? (raw ? Number(raw) : DEFAULT_TIMEOUT_MS);
-  if (!Number.isSafeInteger(value) || value < 100 || value > 900_000 || (override === undefined && raw && !/^\d+$/.test(raw)))
-    throw new RangeError("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS must be an integer from 100 to 900000");
+  if (!Number.isSafeInteger(value) || value < 100 || value > 1_800_000 || (override === undefined && raw && !/^\d+$/.test(raw)))
+    throw new RangeError("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS must be an integer from 100 to 1800000");
   return value;
 }
 

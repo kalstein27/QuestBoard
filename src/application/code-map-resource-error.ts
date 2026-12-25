@@ -35,7 +35,7 @@ export function workerHeapError(kind: "read" | "refresh", heapMiB: number, elaps
 
 export function workerTimeoutError(kind: "read" | "refresh", limitMs: number, elapsedMs: number): CodeMapResourceError {
   const environmentVariable = kind === "read" ? "QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS" : "QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS";
-  const recommendedValue = Math.min(kind === "read" ? 120000 : 900000, Math.ceil(Math.max(limitMs, elapsedMs) * 1.5));
+  const recommendedValue = Math.min(kind === "read" ? 120000 : 1800000, Math.ceil(Math.max(limitMs, elapsedMs) * 1.5));
   return new CodeMapResourceError({
     code: kind === "read" ? "read_worker_timeout" : "refresh_worker_timeout",
     message: `Isolated Code Map ${kind} timed out after ${limitMs} ms (elapsed ${elapsedMs} ms; ${environmentVariable})`,

@@ -135,7 +135,7 @@ diagnostic identifiers. Do not commit or share raw logs.
 | `QUESTBOARD_CODE_MAP_ISOLATED_HEAP_MIB` | Shared Node worker old-space limit (64–4096 MiB) | `512` |
 | `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_HEAP_MIB` | Index worker-specific old-space override (64–4096 MiB) | shared limit |
 | `QUESTBOARD_CODE_MAP_ISOLATED_READ_HEAP_MIB` | Read worker-specific old-space override (64–4096 MiB) | shared limit |
-| `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS` | Isolated refresh deadline (100–900000 ms) | `240000` |
+| `QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS` | Isolated refresh deadline (100–1800000 ms) | `240000` |
 | `QUESTBOARD_CODE_MAP_ISOLATED_READ_TIMEOUT_MS` | Isolated read deadline (100–120000 ms) | `20000` |
 | `QUESTBOARD_PHP_EXECUTABLE` | PHP executable for lexical AST extraction, including isolated workers | `php` |
 | `QUESTBOARD_CODE_MAP_PHP_STRICT` | `1` rejects any PHP AST parse failure; `0` skips explicitly diagnosed files and publishes degraded coverage | `0` |

@@ -28,6 +28,7 @@ import {
   type CodeSourceSubsystemRead,
 } from "./code-map-subsystem-read.js";
 import {
+  inferCodeLanguageFromPath,
   materializeCodeFileHierarchy,
   type CodeFileInventory,
 } from "./code-map-hierarchy.js";
@@ -88,6 +89,69 @@ export type CodeMapRefreshLogEvent = Readonly<Pick<
 > & { elapsedMs: number; errorCode?: string }>;
 
 export type CodeMapRefreshMode = "full" | "incremental" | "cache-hit";
+
+const INDEXED_SOURCE_LANGUAGES = new Set([
+  "typescript", "javascript", "php", "swift", "powershell", "shellscript", "csharp",
+]);
+
+function isIndexedSourceOrConfigPath(relativePath: string): boolean {
+  const language = inferCodeLanguageFromPath(relativePath)?.toLowerCase();
+  if (language && INDEXED_SOURCE_LANGUAGES.has(language)) return true;
+  const base = relativePath.split("/").pop()?.toLowerCase() ?? "";
+  return base === "buildserver.json"
+    || base === "questboard-code-map.json"
+    || base === "composer.json"
+    || base === "composer.lock"
+    || base === "package.json"
+    || base === "package-lock.json"
+    || /^tsconfig(?:\..+)?\.json$/.test(base)
+    || /^jsconfig(?:\..+)?\.json$/.test(base)
+    || base === "package.swift"
+    || base === "package.resolved"
+    || relativePath.includes(".xcodeproj/")
+    || relativePath.includes(".xcworkspace/");
+}
+
+export function diffCodeMapManifestEntries(
+  before: CodeMapSourceManifest,
+  after: CodeMapSourceManifest,
+): {
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  changes: Array<{ path: string; kind: "added" | "modified" | "deleted" }>;
+} {
+  const parse = (manifest: CodeMapSourceManifest): Map<string, string> => {
+    const map = new Map<string, string>();
+    for (const entry of manifest.entries) {
+      const idx = entry.indexOf("\0");
+      if (idx > 0) map.set(entry.slice(0, idx), entry.slice(idx + 1));
+    }
+    return map;
+  };
+  const prev = parse(before);
+  const next = parse(after);
+  const added: string[] = [];
+  const modified: string[] = [];
+  const deleted: string[] = [];
+  for (const [path, meta] of next) {
+    const prior = prev.get(path);
+    if (prior === undefined) added.push(path);
+    else if (prior !== meta) modified.push(path);
+  }
+  for (const path of prev.keys()) {
+    if (!next.has(path)) deleted.push(path);
+  }
+  added.sort();
+  modified.sort();
+  deleted.sort();
+  const changes: Array<{ path: string; kind: "added" | "modified" | "deleted" }> = [
+    ...added.map((path) => ({ path, kind: "added" as const })),
+    ...modified.map((path) => ({ path, kind: "modified" as const })),
+    ...deleted.map((path) => ({ path, kind: "deleted" as const })),
+  ].sort((a, b) => a.path.localeCompare(b.path));
+  return { added, modified, deleted, changes };
+}
 export type CodeMapIsolatedReadOperation =
   "query" | "continuations" | "subsystems" | "subsystem_read" | "status"
   | "source_structure_preview" | "source_structure_apply" | "web_bootstrap"
@@ -990,6 +1054,16 @@ export class CodeMapService {
     return assertCurrent;
   }
 
+  async indexIncremental(
+    request: CodeIndexRequest,
+    baseline: CodeGraphSnapshot,
+    changes: readonly import("./code-intelligence.js").CodeFileChange[],
+  ): Promise<CodeGraphSnapshot | null> {
+    if (!this.#provider.indexIncremental) return null;
+    const normalized = this.#normalizedRefreshRequest(request);
+    return this.#provider.indexIncremental(normalized, baseline, changes);
+  }
+
   async refresh(request: CodeIndexRequest): Promise<CodeMapRefreshResult> {
     request = this.#normalizedRefreshRequest(request);
     this.#persistence?.validateStorageRootForProject?.(request.rootPath);
@@ -1016,16 +1090,41 @@ export class CodeMapService {
       request = full;
     }
     const sourceState = this.#persistence?.sourceState;
+    let beforeManifest: CodeMapSourceManifest | undefined;
     let before: string | undefined;
     let beforeTruncated = false;
     try {
-      const manifest = measureCodeMapIndexStage("file_inventory",
+      beforeManifest = measureCodeMapIndexStage("file_inventory",
         () => sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths));
-      before = manifest?.fingerprint ?? measureCodeMapIndexStage("file_inventory",
+      before = beforeManifest?.fingerprint ?? measureCodeMapIndexStage("file_inventory",
         () => sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths));
-      beforeTruncated = manifest?.truncated ?? false;
+      beforeTruncated = beforeManifest?.truncated ?? false;
     } catch { /* No verified baseline: persist unknown, not current. */ }
-    const providerGraph = scopedCodeMapGraph(await this.#provider.indexProject(request), request);
+
+    // Freeze the file universe to files present when indexing begins so files
+    // added mid-refresh are ignored cleanly and picked up by the next refresh.
+    const baselinePaths = beforeManifest && !beforeManifest.truncated
+      ? new Set(beforeManifest.entries.map((entry) => {
+          const idx = entry.indexOf("\0");
+          return idx > 0 ? entry.slice(0, idx) : entry;
+        }))
+      : undefined;
+
+    const previousManifest = this.#sourceManifests.get(request.projectId);
+    let incrementalBaseline: CodeIndexRequest["incrementalBaseline"];
+    if (sameScope && cached && previousManifest && !previousManifest.truncated
+      && beforeManifest && !beforeManifest.truncated) {
+      const manifestDelta = diffCodeMapManifestEntries(previousManifest, beforeManifest);
+      incrementalBaseline = { graph: cached.graph, changes: manifestDelta.changes };
+    }
+    let reportedMode: CodeMapRefreshMode | undefined;
+    const providerRequest: CodeIndexRequest = {
+      ...request,
+      ...(baselinePaths ? { baselinePaths } : {}),
+      ...(incrementalBaseline ? { incrementalBaseline } : {}),
+      onIncrementalApplied: (mode) => { reportedMode = mode; },
+    };
+    const providerGraph = scopedCodeMapGraph(await this.#provider.indexProject(providerRequest), request);
     if (providerGraph.projectId !== request.projectId) {
       throw new Error(
         `Code intelligence provider returned project ${providerGraph.projectId} for ${request.projectId}`,
@@ -1039,10 +1138,11 @@ export class CodeMapService {
     assertValidCodeGraphSnapshot(providerGraph);
 
     const graph = this.#fileInventory
-      ? await measureCodeMapIndexStage("file_inventory", async () => materializeCodeFileHierarchy(
-          providerGraph,
-          scopedCodeMapFiles(await this.#fileInventory!.listFiles(request.rootPath), request),
-        ))
+      ? await measureCodeMapIndexStage("file_inventory", async () => {
+          const listed = scopedCodeMapFiles(await this.#fileInventory!.listFiles(request.rootPath), request);
+          const bounded = baselinePaths ? listed.filter((entry) => baselinePaths.has(entry.path)) : listed;
+          return materializeCodeFileHierarchy(providerGraph, bounded);
+        })
       : providerGraph;
 
     const projection = measureCodeMapIndexStage("scip_normalization", () => projectCodeArchitecture(graph));
@@ -1053,14 +1153,15 @@ export class CodeMapService {
     // exposes the previous snapshot while the daemon claims "current".
     assertCurrent();
     await measureCodeMapIndexStage("snapshot_save", () => this.#recordFreshIndex(
-      request.projectId, request.rootPath, graph, request.excludedPaths ?? [], before, beforeTruncated, assertCurrent));
+      request.projectId, request.rootPath, graph, request.excludedPaths ?? [],
+      beforeManifest, before, beforeTruncated, assertCurrent));
     this.#cache.set(request.projectId, snapshot);
     this.#hydrationAttempted.add(request.projectId);
     this.#hydrationDiagnostics.delete(request.projectId);
 
     return {
       ...snapshot,
-      mode: request.changes?.length ? "incremental" : "full",
+      mode: reportedMode ?? (request.changes?.length ? "incremental" : "full"),
       changedCodeNodeIds: changedRawNodeIds,
       changedArchitectureNodeIds: changedMacroNodeIds,
     };
@@ -1215,7 +1316,7 @@ export class CodeMapService {
   }
 
   #recordFreshIndex(projectId: string, rootPath: string, graph: CodeGraphSnapshot, excludedPaths: readonly string[],
-    before: string | undefined, beforeTruncated: boolean, assertCurrent: () => void): void {
+    beforeManifest: CodeMapSourceManifest | undefined, before: string | undefined, beforeTruncated: boolean, assertCurrent: () => void): void {
     const persistence = this.#persistence;
     if (!persistence) {
       this.#indexedExcludedPaths.set(projectId, normalizeCodeMapExcludedPaths(excludedPaths));
@@ -1240,7 +1341,27 @@ export class CodeMapService {
       };
     }
     if (before !== undefined && sourceManifestFingerprint !== undefined && before !== sourceManifestFingerprint) {
-      throw new CodeMapQueryError("code_map_snapshot_changed", "Source changed during indexing; previous snapshot preserved, retry refresh");
+      const canPublishBaseline = Boolean(
+        beforeManifest && !beforeManifest.truncated
+        && sourceManifest && !sourceManifest.truncated
+        && (() => {
+          const midDelta = diffCodeMapManifestEntries(beforeManifest, sourceManifest);
+          // Files added during indexing were excluded via baselinePaths.
+          // Non-source modifications (e.g. docs/notes) also cannot invalidate the indexed code graph.
+          const affectedIndexedSource = [...midDelta.modified, ...midDelta.deleted]
+            .some(isIndexedSourceOrConfigPath);
+          return !affectedIndexedSource;
+        })(),
+      );
+      if (canPublishBaseline && beforeManifest) {
+        // Publish honestly against the exact pre-index baseline; subsequent reads
+        // and incremental refreshes will see the mid-index additions as stale/changed.
+        sourceManifest = beforeManifest;
+        sourceManifestFingerprint = beforeManifest.fingerprint;
+        state = { snapshotSource: "fresh-index", freshness: "stale", staleReason: "source_changed" };
+      } else {
+        throw new CodeMapQueryError("code_map_snapshot_changed", "Source changed during indexing; previous snapshot preserved, retry refresh");
+      }
     }
     if (before === undefined || beforeTruncated) {
       sourceManifestFingerprint = undefined;

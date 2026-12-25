@@ -43,7 +43,8 @@ test("G1/G5 worker environment and timeout use explicit bounded settings", () =>
   assert.equal(resolveIsolatedRefreshTimeoutMs({}), 240_000);
   assert.equal(resolveIsolatedRefreshTimeoutMs({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: "600000" }), 600_000);
   assert.equal(resolveIsolatedRefreshTimeoutMs({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: "600000" }, 200), 200);
-  for (const raw of ["99", "900001", "1e4", "invalid"]) {
+  assert.equal(resolveIsolatedRefreshTimeoutMs({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: "1800000" }), 1_800_000);
+  for (const raw of ["99", "1800001", "1e4", "invalid"]) {
     assert.throws(() => resolveIsolatedRefreshTimeoutMs({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS: raw }), /REFRESH_TIMEOUT_MS/);
   }
   const oom = isolatedWorkerExit("refresh", null, "SIGABRT", "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory");

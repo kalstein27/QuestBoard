@@ -784,6 +784,73 @@ test("Swift persistent empty preparation stops after one deferred retry without 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("Swift skips redundant deferred prepare retries for files with zero prepared owners", async () => {
+  const root = await mkdtemp(join(tmpdir(), "questboard-swift-skip-empty-file-retry-"));
+  try {
+    const executable = join(root, "count-sourcekit");
+    await writeFile(join(root, "buildServer.json"), "{}");
+    await writeFile(join(root, "A.swift"), "func indexed() {}\n");
+    await writeFile(join(root, "Unbuilt.swift"), "func one() {}\nfunc two() {}\nfunc three() {}\n");
+    const logPath = join(root, "prepare-count.log");
+    await writeFile(executable, `#!${process.execPath}\n` + String.raw`
+const fs = require("node:fs");
+const { basename } = require("node:path");
+const { fileURLToPath } = require("node:url");
+const logPath = ${JSON.stringify(logPath)};
+let buf = Buffer.alloc(0);
+process.stdin.on("data", chunk => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const i = buf.indexOf("\r\n\r\n");
+    if (i < 0) return;
+    const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, i).toString())[1]);
+    if (buf.length < i + 4 + len) return;
+    const msg = JSON.parse(buf.subarray(i + 4, i + 4 + len).toString());
+    buf = buf.subarray(i + 4 + len);
+    if (msg.method === "exit") process.exit(0);
+    if (!Object.hasOwn(msg, "id")) continue;
+    let result = null;
+    if (msg.method === "initialize") result = { capabilities: { callHierarchyProvider: true, documentSymbolProvider: true } };
+    if (msg.method === "textDocument/documentSymbol") {
+      const f = basename(fileURLToPath(msg.params.textDocument.uri));
+      if (f === "A.swift") {
+        const r = { start: { line: 0, character: 5 }, end: { line: 0, character: 12 } };
+        result = [{ name: "indexed()", kind: 12, range: r, selectionRange: r }];
+      } else {
+        result = [0, 1, 2].map((line, idx) => {
+          const name = ["one", "two", "three"][idx];
+          const r = { start: { line, character: 5 }, end: { line, character: 5 + name.length } };
+          return { name: name + "()", kind: 12, range: r, selectionRange: r };
+        });
+      }
+    }
+    if (msg.method === "textDocument/prepareCallHierarchy") {
+      const f = basename(fileURLToPath(msg.params.textDocument.uri));
+      fs.appendFileSync(logPath, f + ":" + msg.params.position.line + "\n");
+      if (f === "A.swift") {
+        const r = { start: { line: 0, character: 5 }, end: { line: 0, character: 12 } };
+        result = [{ name: "indexed()", kind: 12, range: r, selectionRange: r, uri: msg.params.textDocument.uri }];
+      } else {
+        result = [];
+      }
+    }
+    if (msg.method === "callHierarchy/outgoingCalls") result = [];
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result });
+    process.stdout.write("Content-Length: " + Buffer.byteLength(reply) + "\r\n\r\n" + reply);
+  }
+});
+`, { mode: 0o700 });
+    const graph = await new SourceKitLspProvider({
+      executable,
+      inventory: { listFiles: async () => [{ path: "A.swift" }, { path: "Unbuilt.swift" }] },
+    }).indexProject({ projectId: "skip-empty-retry", rootPath: root });
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n").filter(l => l.startsWith("Unbuilt.swift:"));
+    assert.equal(calls.length, 3);
+    assert.deepEqual(graph.coverage?.languages[0]?.semanticFunctionDiagnostics?.failureReasons,
+      [{ reason: "prepare_empty", functionCount: 3 }]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("Swift supplemental Xcode context preserves original paths and source-proven calls", async () => {
   const root = await mkdtemp(join(tmpdir(), "questboard-swift-multiple-builds-"));
   try {

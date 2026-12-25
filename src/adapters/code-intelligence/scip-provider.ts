@@ -306,9 +306,14 @@ export function scipArtifactSha256(indexPath: string): string | undefined {
 
 export class WorkerScipGraphLoader implements ScipGraphLoader {
   async load(input: ScipGraphLoadInput): Promise<CodeGraphSnapshot> {
+    const cloneableRequest: CodeIndexRequest = {
+      projectId: input.request.projectId,
+      rootPath: input.request.rootPath,
+      ...(input.request.excludedPaths ? { excludedPaths: [...input.request.excludedPaths] } : {}),
+    };
     return await new Promise<CodeGraphSnapshot>((resolvePromise, reject) => {
       const worker = new Worker(new URL("./scip-normalizer-worker.js", import.meta.url), {
-        workerData: input,
+        workerData: { ...input, request: cloneableRequest },
       });
       let settled = false;
       worker.once("message", (message: { ok: true; graph: CodeGraphSnapshot } | { ok: false; error: string }) => {
@@ -342,7 +347,8 @@ async function writeJavaScriptOverlayProject(
   if (!existsSync(request.rootPath)) return undefined;
   const inventory = await new FileSystemCodeFileInventory().listFiles(request.rootPath);
   const files = inventory
-    .filter((entry) => inferCodeLanguageFromPath(entry.path) === "javascript")
+    .filter((entry) => (!request.baselinePaths || request.baselinePaths.has(entry.path))
+      && inferCodeLanguageFromPath(entry.path) === "javascript")
     .map((entry) => resolve(request.rootPath, entry.path));
   if (files.length === 0) return undefined;
 

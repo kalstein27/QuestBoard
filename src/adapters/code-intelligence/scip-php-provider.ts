@@ -193,7 +193,9 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     if (!request.rootPath.trim()) throw new Error("SCIP PHP rootPath must not be empty");
     const inventory = await measureCodeMapIndexStage("file_inventory",
       () => new FileSystemCodeFileInventory().listFiles(request.rootPath));
-    const phpFiles = inventory.filter((entry) => inferCodeLanguageFromPath(entry.path) === "php");
+    const phpFiles = inventory.filter((entry) =>
+      (!request.baselinePaths || request.baselinePaths.has(entry.path))
+      && inferCodeLanguageFromPath(entry.path) === "php");
     if (phpFiles.length === 0) {
       return normalizeScipGraph({
         projectId: request.projectId,

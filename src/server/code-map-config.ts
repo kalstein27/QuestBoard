@@ -2,7 +2,7 @@ import { accessSync, constants } from "node:fs";
 import { stageCodeMapSnapshot } from "../adapters/code-intelligence/code-map-persistence.js";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import type { CodeFidelityLevel, CodeIntelligenceProvider } from "../application/code-intelligence.js";
+import type { CodeFidelityLevel, CodeGraphSnapshot, CodeIntelligenceProvider } from "../application/code-intelligence.js";
 import { CodeMapProviderRegistry, codeProviderExecutableLabel, type CodeProviderDefinition } from "../application/code-map-provider-registry.js";
 import { CompositeCodeIntelligenceProvider } from "../application/composite-code-intelligence-provider.js";
 import { CodeMapService } from "../application/code-map-service.js";
@@ -83,6 +83,12 @@ function withProviderMetadata(
       if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
       return provider.indexProject(request);
     },
+    ...(provider.indexIncremental ? {
+      indexIncremental: (request, baseline, changes) => {
+        if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
+        return provider.indexIncremental!(request, baseline, changes);
+      },
+    } : {}),
   };
 }
 
@@ -117,6 +123,30 @@ export function semanticFactsProvider(
   service: CodeMapService,
   providerId: QuestBoardCodeMapProvider,
 ): CodeIntelligenceProvider {
+  const filterGraph = (graph: CodeGraphSnapshot): CodeGraphSnapshot => {
+    const nodes = graph.nodes.filter((node) =>
+      node.provenance?.some((entry) => entry.providerId === providerId),
+    );
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    const relations = graph.relations.filter((relation) =>
+      relation.provenance?.some((entry) => entry.providerId === providerId)
+      && nodeIds.has(relation.from)
+      && nodeIds.has(relation.to),
+    );
+    const providerRuns = graph.providerRuns?.filter((run) => run.providerId === providerId);
+    return {
+      schemaVersion: graph.schemaVersion,
+      projectId: graph.projectId,
+      rootPath: graph.rootPath,
+      indexedAt: graph.indexedAt,
+      nodes,
+      relations,
+      ...(providerId === "scip-php" && graph.unresolvedPhpMethodCalls
+        ? { unresolvedPhpMethodCalls: graph.unresolvedPhpMethodCalls } : {}),
+      ...(providerRuns?.length ? { providerRuns } : {}),
+      ...(graph.coverage ? { coverage: graph.coverage } : {}),
+    };
+  };
   return withProviderMetadata(
     {
       providerId,
@@ -128,28 +158,11 @@ export function semanticFactsProvider(
         if (graph.coverage && graph.coverage.providers.find((entry) => entry.providerId === providerId)?.status !== "fresh") {
           throw new Error(`Semantic provider ${providerId} did not produce a fresh contribution`);
         }
-        const nodes = graph.nodes.filter((node) =>
-          node.provenance?.some((entry) => entry.providerId === providerId),
-        );
-        const nodeIds = new Set(nodes.map((node) => node.id));
-        const relations = graph.relations.filter((relation) =>
-          relation.provenance?.some((entry) => entry.providerId === providerId)
-          && nodeIds.has(relation.from)
-          && nodeIds.has(relation.to),
-        );
-        const providerRuns = graph.providerRuns?.filter((run) => run.providerId === providerId);
-        return {
-          schemaVersion: graph.schemaVersion,
-          projectId: graph.projectId,
-          rootPath: graph.rootPath,
-          indexedAt: graph.indexedAt,
-          nodes,
-          relations,
-          ...(providerId === "scip-php" && graph.unresolvedPhpMethodCalls
-            ? { unresolvedPhpMethodCalls: graph.unresolvedPhpMethodCalls } : {}),
-          ...(providerRuns?.length ? { providerRuns } : {}),
-          ...(graph.coverage ? { coverage: graph.coverage } : {}),
-        };
+        return filterGraph(graph);
+      },
+      async indexIncremental(request, baseline, changes) {
+        const delta = await service.indexIncremental(request, baseline, changes);
+        return delta ? filterGraph(delta) : null;
       },
     },
     providerMetadata(providerId),

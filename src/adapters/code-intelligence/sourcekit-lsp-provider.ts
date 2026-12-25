@@ -767,6 +767,8 @@ export interface SourceKitLspProviderOptions {
   buildServerExecutable?: string;
   /** Only used for verified source symlinks in an isolated build context. */
   sourceRootAlias?: string;
+  /** Internal flag for incremental passes that touch only unbuilt Swift files. */
+  allowZeroOwners?: boolean;
   onFileResult?: (result: {
     path: string; indexed: boolean; reason?: string;
     discoveredFunctions?: number; preparedFunctions?: number; resolvedFunctions?: number;
@@ -785,7 +787,8 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
   async #indexWithSupplementalBuilds(request: CodeIndexRequest, budget: LocalDefinitionBudget): Promise<CodeGraphSnapshot> {
     const root = await realpath(resolve(request.rootPath));
     const files = scopedCodeMapFiles(await (this.#options.inventory ?? new FileSystemCodeFileInventory())
-      .listFiles(root), request).filter(file => file.path.endsWith(".swift"))
+      .listFiles(root), request).filter(file =>
+        file.path.endsWith(".swift") && (!request.baselinePaths || request.baselinePaths.has(file.path)))
       .sort((a, b) => a.path.localeCompare(b.path));
     const contexts = this.#options.supplementalBuilds ?? [];
     const groups = contexts.map(() => [] as typeof files);
@@ -913,6 +916,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const reasons = new Map<string, number>();
     const failures = new Map<string, number>();
     const gaps = new Map<string, number>();
+    const unindexedFileReasons: Record<string, string> = {};
     for (const lang of swift) {
       for (const item of lang?.semanticFunctionDiagnostics?.rejectedEvidenceReasons ?? [])
         reasons.set(item.reason, (reasons.get(item.reason) ?? 0) + item.rangeCount);
@@ -920,6 +924,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         failures.set(item.reason, (failures.get(item.reason) ?? 0) + item.functionCount);
       for (const item of lang?.semanticFileGapReasons ?? [])
         gaps.set(item.reason, (gaps.get(item.reason) ?? 0) + item.fileCount);
+      Object.assign(unindexedFileReasons, lang?.semanticUnindexedFileReasons ?? {});
     }
     const indexed = swift.reduce((sum, lang) => sum + (lang?.semanticIndexedFileCount ?? 0), 0);
     const degraded = indexed < files.length;
@@ -953,10 +958,147 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           ...(gaps.size ? { semanticFileGapReasons: [...gaps]
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
+          semanticUnindexedFileReasons: unindexedFileReasons,
           fidelity: "semantic-call", providerIds: [PROVIDER_ID], degraded,
         }],
       },
     };
+  }
+
+  async indexIncremental(
+    request: CodeIndexRequest,
+    baseline: CodeGraphSnapshot,
+    changes: readonly import("../../application/code-intelligence.js").CodeFileChange[],
+  ): Promise<CodeGraphSnapshot | null> {
+    const swiftChanges = changes.filter((change) => change.path.endsWith(".swift"));
+    if (swiftChanges.length === 0) return baseline;
+    const prevSwift = baseline.coverage?.languages.find((lang) => lang.language === "swift");
+    if (!prevSwift || prevSwift.semanticUnindexedFileReasons === undefined) return null;
+    if (prevSwift.semanticFileGapReasons?.some((gap) => gap.reason === "file_limit" || gap.reason === "function_limit")) {
+      return null;
+    }
+
+    const root = await realpath(resolve(request.rootPath));
+    const allSwiftFiles = scopedCodeMapFiles(
+      await (this.#options.inventory ?? new FileSystemCodeFileInventory()).listFiles(root),
+      request,
+    ).filter((file) => file.path.endsWith(".swift") && (!request.baselinePaths || request.baselinePaths.has(file.path)))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const projectLimit = this.#options.supplementalFileLimits?.get(request.projectId);
+    const effectiveMaxFiles = (this.#options.supplementalBuilds?.length && projectLimit?.rootPath === root
+      ? projectLimit.maxFiles : this.#options.maxFiles) ?? DEFAULT_SOURCEKIT_MAX_FILES;
+    if (allSwiftFiles.length > effectiveMaxFiles) return null;
+
+    const allSwiftSet = new Set(allSwiftFiles.map((file) => file.path));
+    const deletedPaths = new Set(swiftChanges.filter((c) => c.kind === "deleted").map((c) => c.path));
+    const modifiedPaths = new Set(swiftChanges.filter((c) => c.kind === "modified").map((c) => c.path));
+    const addedPaths = new Set(swiftChanges.filter((c) => c.kind === "added").map((c) => c.path));
+    const changedTargets = new Set([...deletedPaths, ...modifiedPaths]);
+
+    // 1-hop reverse caller expansion: any file calling a modified/deleted Swift
+    // file must be re-queried so stale or dangling call edges are updated accurately.
+    const nodePath = new Map<string, string>();
+    for (const node of baseline.nodes) {
+      if (node.location?.path) nodePath.set(node.id, node.location.path);
+    }
+    const reparsePaths = new Set<string>(
+      [...addedPaths, ...modifiedPaths].filter((p) => allSwiftSet.has(p)),
+    );
+    for (const relation of baseline.relations) {
+      if (relation.kind !== "calls") continue;
+      const toPath = nodePath.get(relation.to);
+      if (!toPath || !changedTargets.has(toPath)) continue;
+      const fromPath = nodePath.get(relation.from);
+      if (fromPath && allSwiftSet.has(fromPath)) reparsePaths.add(fromPath);
+    }
+
+    if (reparsePaths.size > 50 || (allSwiftFiles.length > 10 && reparsePaths.size * 2 >= allSwiftFiles.length)) {
+      return null;
+    }
+
+    const reparseFiles = allSwiftFiles.filter((file) => reparsePaths.has(file.path));
+    const prevUnindexed = prevSwift.semanticUnindexedFileReasons;
+    const expectsIndexedOwner = [...reparsePaths].some((p) => !addedPaths.has(p) && prevUnindexed[p] === undefined);
+
+    let deltaGraph: CodeGraphSnapshot | undefined;
+    if (reparseFiles.length > 0) {
+      deltaGraph = await new SourceKitLspProvider({
+        ...this.#options,
+        allowZeroOwners: !expectsIndexedOwner,
+        inventory: { listFiles: async () => reparseFiles },
+      }).indexProject(request);
+    }
+
+    const dropPaths = new Set([...deletedPaths, ...reparsePaths]);
+    const mergedNodes = new Map<string, CodeNode>();
+    for (const node of baseline.nodes) {
+      const path = node.location?.path;
+      if (path && dropPaths.has(path)) continue;
+      mergedNodes.set(node.id, node);
+    }
+    for (const node of deltaGraph?.nodes ?? []) {
+      mergedNodes.set(node.id, node);
+    }
+
+    const mergedRelations = new Map<string, CodeRelation>();
+    for (const relation of baseline.relations) {
+      const fromPath = nodePath.get(relation.from);
+      if (fromPath && dropPaths.has(fromPath)) continue;
+      if (!mergedNodes.has(relation.from) || !mergedNodes.has(relation.to)) continue;
+      mergedRelations.set(relation.id, relation);
+    }
+    for (const relation of deltaGraph?.relations ?? []) {
+      if (!mergedNodes.has(relation.from) || !mergedNodes.has(relation.to)) continue;
+      mergedRelations.set(relation.id, relation);
+    }
+
+    const mergedUnindexed: Record<string, string> = {};
+    for (const [path, reason] of Object.entries(prevUnindexed)) {
+      if (!dropPaths.has(path) && allSwiftSet.has(path)) mergedUnindexed[path] = reason;
+    }
+    const deltaSwift = deltaGraph?.coverage?.languages.find((lang) => lang.language === "swift");
+    for (const [path, reason] of Object.entries(deltaSwift?.semanticUnindexedFileReasons ?? {})) {
+      if (allSwiftSet.has(path)) mergedUnindexed[path] = reason;
+    }
+    const gapCounts = new Map<string, number>();
+    for (const reason of Object.values(mergedUnindexed)) {
+      gapCounts.set(reason, (gapCounts.get(reason) ?? 0) + 1);
+    }
+    const indexedFiles = Math.max(0, allSwiftFiles.length - Object.keys(mergedUnindexed).length);
+    const degraded = indexedFiles < allSwiftFiles.length;
+    const merged: CodeGraphSnapshot = {
+      schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+      projectId: request.projectId,
+      rootPath: request.rootPath,
+      indexedAt: new Date().toISOString(),
+      nodes: [...mergedNodes.values()],
+      relations: [...mergedRelations.values()],
+      coverage: {
+        degraded,
+        providers: [{
+          providerId: PROVIDER_ID, status: "fresh", fidelity: "semantic-call",
+          languages: ["swift"], nodeCount: mergedNodes.size, relationCount: mergedRelations.size,
+        }],
+        languages: [{
+          language: "swift",
+          fileCount: allSwiftFiles.length,
+          semanticEligibleFileCount: allSwiftFiles.length,
+          semanticIndexedFileCount: indexedFiles,
+          ...(deltaSwift?.semanticFunctionDiagnostics
+            ? { semanticFunctionDiagnostics: deltaSwift.semanticFunctionDiagnostics }
+            : prevSwift.semanticFunctionDiagnostics
+              ? { semanticFunctionDiagnostics: prevSwift.semanticFunctionDiagnostics } : {}),
+          ...(gapCounts.size ? { semanticFileGapReasons: [...gapCounts]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
+          semanticUnindexedFileReasons: mergedUnindexed,
+          fidelity: "semantic-call",
+          providerIds: [PROVIDER_ID],
+          degraded,
+        }],
+      },
+    };
+    return merged;
   }
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
@@ -972,7 +1114,8 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
       return this.#indexWithSupplementalBuilds(request, budget);
     let rootPath = resolve(request.rootPath);
     const swiftFiles = scopedCodeMapFiles(await (this.#options.inventory ?? new FileSystemCodeFileInventory())
-      .listFiles(rootPath), request).filter((entry) => entry.path.endsWith(".swift"))
+      .listFiles(rootPath), request).filter((entry) =>
+        entry.path.endsWith(".swift") && (!request.baselinePaths || request.baselinePaths.has(entry.path)))
       .sort((a, b) => a.path.localeCompare(b.path));
     const nodes = new Map<string, CodeNode>();
     const relations = new Map<string, CodeRelation>();
@@ -999,6 +1142,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const sourceCache = new Map<string, Promise<SwiftSource | null>>();
     const reported = new Set<string>();
     const gapCounts = new Map<string, number>();
+    const unindexedFileReasons: Record<string, string> = {};
     const boundedReasons = new Set([
       "invalid_project_path", "file_size_or_content_limit", "file_read_unavailable",
       "document_symbols_unavailable", "document_symbol_positions_unavailable", "function_limit",
@@ -1009,6 +1153,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
       if (!result.indexed) {
         const reason = result.reason && boundedReasons.has(result.reason) ? result.reason : "sourcekit_error";
         gapCounts.set(reason, (gapCounts.get(reason) ?? 0) + 1);
+        unindexedFileReasons[result.path] = reason;
       }
       this.#options.onFileResult?.(result);
     };
@@ -1077,173 +1222,173 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           let rejectedEvidence = 0;
           const methods = positions.slice(0, count);
           const emptyLocalPositions = new Set<string>();
-          for (let index = 0; index < methods.length; index++) {
-            const method = methods[index]!;
+          const deferredEmpty: typeof methods = [];
+          const runMethod = async (method: (typeof methods)[number], isFirstPass: boolean): Promise<void> => {
             const { name: queriedName, position } = method;
-            if (index < count) visitedFunctions++;
+            if (isFirstPass) visitedFunctions++;
             let functionFailure: string | null = "prepare_empty";
             for (let attempt = 0; attempt < 2; attempt++) {
               try {
-            const timeoutMs = attempt === 0 ? 8000 : 30000;
-            const prepared = await client.request<HierarchyItem[] | null>(
-              "textDocument/prepareCallHierarchy", { textDocument: { uri }, position }, timeoutMs);
-            if (!prepared?.length) break;
-            functionFailure = "owner_rejected";
-            let ownerFound = false;
-            let outgoingResolved = true;
-            for (const item of prepared) {
-              const exactOwner = matchesQualifiedOwner(item, method);
-              const qualifiedButDifferentOwner = method.ownerPath
-                && item.name.slice(0, item.name.indexOf("(")).includes(".")
-                && !exactOwner;
-              if (qualifiedButDifferentOwner) continue;
-              // A stale SourceKit selection can overlap another same-named
-              // method. Bind it to the *current documentSymbol query* only when
-              // the full declared owner and signature both agree.
-              const correctedItem = exactOwner && method.currentPosition && !method.ambiguousSignature
-                ? { ...item, selectionRange: { ...item.selectionRange, start: method.currentPosition } }
-                : item;
-              const caller = await nodeForItem(rootPath, correctedItem, loadSource, this.#options.sourceRootAlias);
-              const lspSelection = item.selectionRange.start;
-              const sameLspPosition = lspSelection.line === position.line
-                && lspSelection.character === position.character;
-              const sameCurrentPosition = caller?.location?.startLine === position.line + 1
-                && caller.location.startColumn === position.character + 1;
-              if (!caller || caller.name !== queriedName || caller.location?.path !== file.path
-                || (!sameLspPosition && !sameCurrentPosition)) continue;
-              ownerFound = true;
-              nodes.set(caller.id, caller);
-              const outgoing = await client.request<OutgoingCall[] | null>(
-                "callHierarchy/outgoingCalls", { item }, timeoutMs);
-              if (!Array.isArray(outgoing)) outgoingResolved = false;
-              const callerSource = await loadSource(caller.location!.path);
-              if (!callerSource) continue;
-              const callerStartLine = caller.location!.startLine!;
-              const fallbackEndLine = callerSource.declarations.find((decl) =>
-                decl.line > callerStartLine && decl.column <= caller.location!.startColumn!)?.line
-                ?? callerSource.lines.length + 1;
-              const bodyEnd = swiftFunctionBodyEnd(callerSource, callerStartLine,
-                caller.location!.startColumn!);
-              const callerEndLine = bodyEnd ? bodyEnd.line + 1 : fallbackEndLine;
-              // SourceKit can include calls lexically owned by a nested local
-              // function in the enclosing function's outgoingCall ranges.
-              const nestedFunctionBodies: Range[] = bodyEnd
-                ? callerSource.declarations.flatMap((decl) => {
-                  if (decl.line <= callerStartLine || decl.line >= bodyEnd.line) return [];
-                  const end = swiftFunctionBodyEnd(callerSource, decl.line, decl.column);
-                  if (!end || end.line > bodyEnd.line) return [];
-                  return [{ start: { line: decl.line - 1, character: decl.column - 1 },
-                    end: { line: end.line - 1, character: end.character } }];
-                }) : [];
-              const sourceLineShift = callerStartLine - 1 - lspSelection.line;
-              const addRelation = (target: CodeNode, evidence: NonNullable<CodeRelation["evidence"]>) => {
-                if (!evidence.length) return;
-                nodes.set(target.id, target);
-                const key = caller.id + ":calls:" + target.id;
-                const id = identity("relation", key);
-                const existing = relations.get(id);
-                const merged = [...new Map([...(existing?.evidence ?? []), ...evidence]
-                  .map(entry => [JSON.stringify(entry.location), entry])).values()];
-                relations.set(id, {
-                  id, from: caller.id, to: target.id, kind: "calls", confidence: 1,
-                  evidence: merged.slice(0, 24), provenance: PROVENANCE,
-                });
-              };
-              for (const call of outgoing ?? []) {
-                const callee = await nodeForItem(rootPath, call.to, loadSource, this.#options.sourceRootAlias);
-                if (!callee || !call.fromRanges?.length) continue;
-                const declaredCalleeLabels = currentSwiftCalleeLabels(
-                  await loadSource(callee.location!.path), callee);
-                const suppliedRanges = call.fromRanges.slice(0, 24);
-                const matchedPositions = new Set<string>();
-                const mismatchedLabels: Range[] = [];
-                const evidence = suppliedRanges
-                  .map((range) => {
-                    const verified = verifiedCallRange(callerSource, range, callee,
-                      callerStartLine, callerEndLine, sourceLineShift, (reason) => {
-                        rejectedEvidence++;
-                        rejectedEvidenceReasons.set(reason, (rejectedEvidenceReasons.get(reason) ?? 0) + 1);
-                        if (reason === "callee_label_mismatch") mismatchedLabels.push(range);
-                      }, bodyEnd?.character, nestedFunctionBodies, declaredCalleeLabels);
-                    if (!verified) return null;
-                    const key = verified.start.line + ":" + verified.start.character;
-                    if (matchedPositions.has(key)) {
-                      deduplicatedEvidenceRanges++;
-                      return null;
+                const timeoutMs = attempt === 0 ? 8000 : 30000;
+                const prepared = await client.request<HierarchyItem[] | null>(
+                  "textDocument/prepareCallHierarchy", { textDocument: { uri }, position }, timeoutMs);
+                if (!prepared?.length) break;
+                functionFailure = "owner_rejected";
+                let ownerFound = false;
+                let outgoingResolved = true;
+                for (const item of prepared) {
+                  const exactOwner = matchesQualifiedOwner(item, method);
+                  const qualifiedButDifferentOwner = method.ownerPath
+                    && item.name.slice(0, item.name.indexOf("(")).includes(".")
+                    && !exactOwner;
+                  if (qualifiedButDifferentOwner) continue;
+                  // A stale SourceKit selection can overlap another same-named
+                  // method. Bind it to the *current documentSymbol query* only when
+                  // the full declared owner and signature both agree.
+                  const correctedItem = exactOwner && method.currentPosition && !method.ambiguousSignature
+                    ? { ...item, selectionRange: { ...item.selectionRange, start: method.currentPosition } }
+                    : item;
+                  const caller = await nodeForItem(rootPath, correctedItem, loadSource, this.#options.sourceRootAlias);
+                  const lspSelection = item.selectionRange.start;
+                  const sameLspPosition = lspSelection.line === position.line
+                    && lspSelection.character === position.character;
+                  const sameCurrentPosition = caller?.location?.startLine === position.line + 1
+                    && caller.location.startColumn === position.character + 1;
+                  if (!caller || caller.name !== queriedName || caller.location?.path !== file.path
+                    || (!sameLspPosition && !sameCurrentPosition)) continue;
+                  ownerFound = true;
+                  nodes.set(caller.id, caller);
+                  const outgoing = await client.request<OutgoingCall[] | null>(
+                    "callHierarchy/outgoingCalls", { item }, timeoutMs);
+                  if (!Array.isArray(outgoing)) outgoingResolved = false;
+                  const callerSource = await loadSource(caller.location!.path);
+                  if (!callerSource) continue;
+                  const callerStartLine = caller.location!.startLine!;
+                  const fallbackEndLine = callerSource.declarations.find((decl) =>
+                    decl.line > callerStartLine && decl.column <= caller.location!.startColumn!)?.line
+                    ?? callerSource.lines.length + 1;
+                  const bodyEnd = swiftFunctionBodyEnd(callerSource, callerStartLine,
+                    caller.location!.startColumn!);
+                  const callerEndLine = bodyEnd ? bodyEnd.line + 1 : fallbackEndLine;
+                  // SourceKit can include calls lexically owned by a nested local
+                  // function in the enclosing function's outgoingCall ranges.
+                  const nestedFunctionBodies: Range[] = bodyEnd
+                    ? callerSource.declarations.flatMap((decl) => {
+                      if (decl.line <= callerStartLine || decl.line >= bodyEnd.line) return [];
+                      const end = swiftFunctionBodyEnd(callerSource, decl.line, decl.column);
+                      if (!end || end.line > bodyEnd.line) return [];
+                      return [{ start: { line: decl.line - 1, character: decl.column - 1 },
+                        end: { line: end.line - 1, character: end.character } }];
+                    }) : [];
+                  const sourceLineShift = callerStartLine - 1 - lspSelection.line;
+                  const addRelation = (target: CodeNode, evidence: NonNullable<CodeRelation["evidence"]>) => {
+                    if (!evidence.length) return;
+                    nodes.set(target.id, target);
+                    const key = caller.id + ":calls:" + target.id;
+                    const id = identity("relation", key);
+                    const existing = relations.get(id);
+                    const merged = [...new Map([...(existing?.evidence ?? []), ...evidence]
+                      .map(entry => [JSON.stringify(entry.location), entry])).values()];
+                    relations.set(id, {
+                      id, from: caller.id, to: target.id, kind: "calls", confidence: 1,
+                      evidence: merged.slice(0, 24), provenance: PROVENANCE,
+                    });
+                  };
+                  for (const call of outgoing ?? []) {
+                    const callee = await nodeForItem(rootPath, call.to, loadSource, this.#options.sourceRootAlias);
+                    if (!callee || !call.fromRanges?.length) continue;
+                    const declaredCalleeLabels = currentSwiftCalleeLabels(
+                      await loadSource(callee.location!.path), callee);
+                    const suppliedRanges = call.fromRanges.slice(0, 24);
+                    const matchedPositions = new Set<string>();
+                    const mismatchedLabels: Range[] = [];
+                    const evidence = suppliedRanges
+                      .map((range) => {
+                        const verified = verifiedCallRange(callerSource, range, callee,
+                          callerStartLine, callerEndLine, sourceLineShift, (reason) => {
+                            rejectedEvidence++;
+                            rejectedEvidenceReasons.set(reason, (rejectedEvidenceReasons.get(reason) ?? 0) + 1);
+                            if (reason === "callee_label_mismatch") mismatchedLabels.push(range);
+                          }, bodyEnd?.character, nestedFunctionBodies, declaredCalleeLabels);
+                        if (!verified) return null;
+                        const key = verified.start.line + ":" + verified.start.character;
+                        if (matchedPositions.has(key)) {
+                          deduplicatedEvidenceRanges++;
+                          return null;
+                        }
+                        matchedPositions.add(key);
+                        return verified;
+                      })
+                      .filter((range): range is Range => range !== null)
+                      .map((range) => ({
+                        location: {
+                          path: caller.location!.path,
+                          startLine: range.start.line + 1,
+                          startColumn: range.start.character + 1,
+                          endLine: range.end.line + 1,
+                          endColumn: range.end.character + 1,
+                        },
+                        label: "SourceKit-LSP outgoingCall",
+                      }));
+                    addRelation(callee, evidence);
+                    // A stale callHierarchy target can have the correct call site
+                    // but the wrong overload/owner. Ask SourceKit for the current
+                    // definition only for demonstrably mismatched call labels.
+                    for (const rejectedRange of mismatchedLabels.slice(0, 2)) {
+                      const { signature: _staleSignature, ...unlabeledCallee } = callee;
+                      const site = verifiedCallRange(callerSource, rejectedRange,
+                        unlabeledCallee, callerStartLine, callerEndLine,
+                        sourceLineShift, undefined, bodyEnd?.character, nestedFunctionBodies);
+                      if (!site) continue;
+                      let answer: DefinitionLocation | DefinitionLink
+                        | Array<DefinitionLocation | DefinitionLink> | null;
+                      try {
+                        answer = await client.request("textDocument/definition", {
+                          textDocument: { uri },
+                          position: { line: site.start.line, character: site.start.character + 1 },
+                        }, 5000);
+                      } catch { continue; } // Failed semantic lookup cannot create a fact.
+                      const definitions = Array.isArray(answer) ? answer : answer ? [answer] : [];
+                      if (definitions.length !== 1) continue;
+                      const definition = definitions[0]!;
+                      const targetUri = "targetUri" in definition ? definition.targetUri : definition.uri;
+                      const targetRange = "targetSelectionRange" in definition
+                        ? definition.targetSelectionRange : definition.range;
+                      if (!targetRange?.start) continue;
+                      const target = await nodeForItem(rootPath, {
+                        ...call.to, name: callee.name + "()", uri: targetUri,
+                        selectionRange: targetRange,
+                      }, loadSource, this.#options.sourceRootAlias);
+                      if (!target || target.location!.startLine !== targetRange.start.line + 1) continue;
+                      const labels = currentSwiftCalleeLabels(
+                        await loadSource(target.location!.path), target);
+                      if (!labels) continue;
+                      const confirmed = verifiedCallRange(callerSource, rejectedRange,
+                        target, callerStartLine, callerEndLine, sourceLineShift, undefined,
+                        bodyEnd?.character, nestedFunctionBodies, labels);
+                      if (!confirmed || confirmed.start.line !== site.start.line
+                        || confirmed.start.character !== site.start.character) continue;
+                      addRelation(target, [{
+                        location: {
+                          path: caller.location!.path,
+                          startLine: confirmed.start.line + 1, startColumn: confirmed.start.character + 1,
+                          endLine: confirmed.end.line + 1, endColumn: confirmed.end.character + 1,
+                        },
+                        label: "SourceKit-LSP definition",
+                      }]);
                     }
-                    matchedPositions.add(key);
-                    return verified;
-                  })
-                  .filter((range): range is Range => range !== null)
-                  .map((range) => ({
-                    location: {
-                      path: caller.location!.path,
-                      startLine: range.start.line + 1,
-                      startColumn: range.start.character + 1,
-                      endLine: range.end.line + 1,
-                      endColumn: range.end.character + 1,
-                    },
-                    label: "SourceKit-LSP outgoingCall",
-                  }));
-                addRelation(callee, evidence);
-                // A stale callHierarchy target can have the correct call site
-                // but the wrong overload/owner. Ask SourceKit for the current
-                // definition only for demonstrably mismatched call labels.
-                for (const rejectedRange of mismatchedLabels.slice(0, 2)) {
-                  const { signature: _staleSignature, ...unlabeledCallee } = callee;
-                  const site = verifiedCallRange(callerSource, rejectedRange,
-                    unlabeledCallee, callerStartLine, callerEndLine,
-                    sourceLineShift, undefined, bodyEnd?.character, nestedFunctionBodies);
-                  if (!site) continue;
-                  let answer: DefinitionLocation | DefinitionLink
-                    | Array<DefinitionLocation | DefinitionLink> | null;
-                  try {
-                    answer = await client.request("textDocument/definition", {
-                      textDocument: { uri },
-                      position: { line: site.start.line, character: site.start.character + 1 },
-                    }, 5000);
-                  } catch { continue; } // Failed semantic lookup cannot create a fact.
-                  const definitions = Array.isArray(answer) ? answer : answer ? [answer] : [];
-                  if (definitions.length !== 1) continue;
-                  const definition = definitions[0]!;
-                  const targetUri = "targetUri" in definition ? definition.targetUri : definition.uri;
-                  const targetRange = "targetSelectionRange" in definition
-                    ? definition.targetSelectionRange : definition.range;
-                  if (!targetRange?.start) continue;
-                  const target = await nodeForItem(rootPath, {
-                    ...call.to, name: callee.name + "()", uri: targetUri,
-                    selectionRange: targetRange,
-                  }, loadSource, this.#options.sourceRootAlias);
-                  if (!target || target.location!.startLine !== targetRange.start.line + 1) continue;
-                  const labels = currentSwiftCalleeLabels(
-                    await loadSource(target.location!.path), target);
-                  if (!labels) continue;
-                  const confirmed = verifiedCallRange(callerSource, rejectedRange,
-                    target, callerStartLine, callerEndLine, sourceLineShift, undefined,
-                    bodyEnd?.character, nestedFunctionBodies, labels);
-                  if (!confirmed || confirmed.start.line !== site.start.line
-                    || confirmed.start.character !== site.start.character) continue;
-                  addRelation(target, [{
-                    location: {
-                      path: caller.location!.path,
-                      startLine: confirmed.start.line + 1, startColumn: confirmed.start.character + 1,
-                      endLine: confirmed.end.line + 1, endColumn: confirmed.end.character + 1,
-                    },
-                    label: "SourceKit-LSP definition",
-                  }]);
+                  }
                 }
-              }
-            }
-            if (ownerFound) {
-              preparedFunctions++;
-              filePrepared++;
-              functionFailure = outgoingResolved ? null : "outgoing_unavailable";
-              if (outgoingResolved) {
-                fileResolved++;
-                resolvedFunctions++;
-              }
-            }
-            break;
+                if (ownerFound) {
+                  preparedFunctions++;
+                  filePrepared++;
+                  functionFailure = outgoingResolved ? null : "outgoing_unavailable";
+                  if (outgoingResolved) {
+                    fileResolved++;
+                    resolvedFunctions++;
+                  }
+                }
+                break;
               } catch (error) {
                 if (!(error instanceof Error) || !error.message.includes("timed out:")) throw error;
                 await client.close();
@@ -1259,12 +1404,25 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
               }
             }
             // A later same-file query can make SourceKit's initially empty owner available.
-            // Revisit only original empty replies once; keep all owner/evidence guards unchanged.
-            if (functionFailure === "prepare_empty" && index < count && count > 1) methods.push(method);
+            // Revisit original empty replies once only if at least one sibling owner in
+            // this file was prepared; files completely absent from the build index skip
+            // a redundant second pass.
+            if (functionFailure === "prepare_empty" && isFirstPass && count > 1) deferredEmpty.push(method);
             else if (functionFailure) {
               recordFunctionFailure(file.path, queriedName, position.line + 1, functionFailure);
               if (functionFailure === "prepare_empty")
                 emptyLocalPositions.add(position.line + ":" + position.character);
+            }
+          };
+          for (const method of methods) await runMethod(method, true);
+          if (deferredEmpty.length) {
+            if (filePrepared > 0) {
+              for (const method of deferredEmpty) await runMethod(method, false);
+            } else {
+              for (const method of deferredEmpty) {
+                recordFunctionFailure(file.path, method.name, method.position.line + 1, "prepare_empty");
+                emptyLocalPositions.add(method.position.line + ":" + method.position.character);
+              }
             }
           }
           // Keep the current document open: later reopen can lose SourceKit
@@ -1309,11 +1467,11 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           if (!reported.has(file.path)) observe({ path: file.path, indexed: false,
             reason: index >= maxFiles ? "file_limit" : "function_limit" });
         }
-        if ((visitedFunctions > 0 && preparedFunctions === 0)
-          || (indexedFiles === 0 && preparedFunctions === 0)) {
+        if (!this.#options.allowZeroOwners && ((visitedFunctions > 0 && preparedFunctions === 0)
+          || (indexedFiles === 0 && preparedFunctions === 0))) {
           throw new Error("SourceKit-LSP returned no call hierarchy owners; verify Xcode build index");
         }
-        if (visitedFunctions > 0 && resolvedFunctions === 0) {
+        if (!this.#options.allowZeroOwners && visitedFunctions > 0 && resolvedFunctions === 0) {
           throw new Error("SourceKit-LSP returned no resolved outgoing call hierarchies; verify Xcode build index");
         }
       } catch (error) {
@@ -1360,6 +1518,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           ...(gapCounts.size ? { semanticFileGapReasons: [...gapCounts]
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
+          semanticUnindexedFileReasons: unindexedFileReasons,
           fidelity: "semantic-call", providerIds: [PROVIDER_ID],
           degraded: indexedFiles < swiftFiles.length,
         }],
