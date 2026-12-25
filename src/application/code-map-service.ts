@@ -107,9 +107,7 @@ function isIndexedSourceOrConfigPath(relativePath: string): boolean {
     || /^tsconfig(?:\..+)?\.json$/.test(base)
     || /^jsconfig(?:\..+)?\.json$/.test(base)
     || base === "package.swift"
-    || base === "package.resolved"
-    || relativePath.includes(".xcodeproj/")
-    || relativePath.includes(".xcworkspace/");
+    || base === "package.resolved";
 }
 
 export function diffCodeMapManifestEntries(

@@ -359,7 +359,17 @@ test("Swift file-level incremental indexing expands 1-hop callers, matches full 
     assert.equal(incSwift?.semanticIndexedFileCount, fullSwift?.semanticIndexedFileCount);
     assert.deepEqual(incSwift?.semanticFileGapReasons, fullSwift?.semanticFileGapReasons);
 
-    // 5. Modifying buildServer.json forces a safe full fallback!
+    // 5. Updating .xcodeproj/project.pbxproj or *.xcscheme alone stays incremental (0 Swift LSP queries)!
+    await writeFile(logPath, "");
+    await mkdir(join(root, "App.xcodeproj", "xcshareddata", "xcschemes"), { recursive: true });
+    await writeFile(join(root, "App.xcodeproj", "project.pbxproj"), "// build 752\n");
+    await writeFile(join(root, "App.xcodeproj", "xcshareddata", "xcschemes", "App.xcscheme"), "<Scheme/>\n");
+    const pbxprojOnly = await executor(request);
+    assert.equal(pbxprojOnly.mode, "incremental");
+    const logPbx = (await readFile(logPath, "utf8")).trim().split("\n").filter(Boolean);
+    assert.deepEqual(logPbx, []);
+
+    // 6. Modifying buildServer.json still forces a safe full fallback!
     await writeFile(logPath, "");
     await writeFile(join(root, "buildServer.json"), '{"updated":true}');
     const fourth = await executor(request);

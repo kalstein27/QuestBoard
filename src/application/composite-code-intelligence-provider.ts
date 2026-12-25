@@ -352,11 +352,13 @@ function isProviderGlobalConfigChange(
     const base = path.split("/").pop()?.toLowerCase() ?? "";
     if (base === "questboard-code-map.json") return true;
     if (providerId === "sourcekit-lsp") {
+      // SourceKit-LSP consumes buildServer.json and the compiled Xcode index store,
+      // not .xcodeproj/.xcscheme metadata directly. Excluding .xcodeproj/.xcworkspace
+      // prevents routine build-number bumps (e.g. xcodegen/TestFlight) from forcing
+      // full Swift re-indexing; actual .swift additions/edits are already tracked in changes.
       return base === "buildserver.json"
         || base === "package.swift"
-        || base === "package.resolved"
-        || path.includes(".xcodeproj/")
-        || path.includes(".xcworkspace/");
+        || base === "package.resolved";
     }
     if (providerId === "scip-typescript") {
       return base === "package.json"
