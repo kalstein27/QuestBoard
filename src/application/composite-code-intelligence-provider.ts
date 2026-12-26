@@ -31,6 +31,8 @@ export interface CompositeCodeIntelligenceProviderOptions {
   now?: () => string;
   /** Inject only for synthetic inventory/provider fixtures. */
   rootIdentity?: (rootPath: string) => string;
+  /** Optional upper file-size bound for conservative lexical declarations. */
+  maxLexicalSourceBytes?: number;
 }
 
 interface ProviderContribution {
@@ -140,16 +142,21 @@ function mergeProviderGraphs(
   const nodes: CodeNode[] = [];
   const relations: CodeRelation[] = [];
   const nodeByMergeKey = new Map<string, CodeNode>();
+  const nodeIndexById = new Map<string, number>();
   const disputedLexicalExtent = new Set<string>();
   const nodeIdByProviderId = new Map<string, Map<string, string>>();
   const usedNodeIds = new Set<string>();
   const relationByMergeKey = new Map<string, CodeRelation>();
+  const relationIndexById = new Map<string, number>();
   const usedRelationIds = new Set<string>();
+  const annotatedContributions = contributions.map((contribution) => ({
+    providerId: contribution.providerId,
+    graph: annotateContribution(contribution),
+  }));
 
-  for (const contribution of contributions) {
-    const graph = annotateContribution(contribution);
+  for (const { providerId, graph } of annotatedContributions) {
     const idMap = new Map<string, string>();
-    nodeIdByProviderId.set(contribution.providerId, idMap);
+    nodeIdByProviderId.set(providerId, idMap);
 
     for (const node of graph.nodes) {
       const key = nodeMergeKey(node);
@@ -170,7 +177,7 @@ function mergeProviderGraphs(
           ...(existing.exported === undefined && node.exported !== undefined ? { exported: node.exported } : {}),
           provenance: mergeProvenance(existing.provenance, node.provenance ?? []),
         };
-        const index = nodes.findIndex((candidate) => candidate.id === existing.id);
+        const index = nodeIndexById.get(existing.id)!;
         if (existing.lexicalExtent && node.lexicalExtent
           && locationKey(existing.lexicalExtent) !== locationKey(node.lexicalExtent)) disputedLexicalExtent.add(key);
         nodes[index] = merged;
@@ -183,6 +190,7 @@ function mergeProviderGraphs(
         id = `code:node:${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
       }
       const added = id === node.id ? node : { ...node, id };
+      nodeIndexById.set(id, nodes.length);
       nodes.push(added);
       usedNodeIds.add(id);
       nodeByMergeKey.set(key, added);
@@ -190,9 +198,8 @@ function mergeProviderGraphs(
     }
   }
 
-  for (const contribution of contributions) {
-    const graph = annotateContribution(contribution);
-    const idMap = nodeIdByProviderId.get(contribution.providerId)!;
+  for (const { providerId, graph } of annotatedContributions) {
+    const idMap = nodeIdByProviderId.get(providerId)!;
     for (const relation of graph.relations) {
       const remapped: CodeRelation = {
         ...relation,
@@ -209,7 +216,7 @@ function mergeProviderGraphs(
           ...(evidence ? { evidence } : {}),
           provenance: mergeProvenance(existing.provenance, remapped.provenance ?? []),
         };
-        const index = relations.findIndex((candidate) => candidate.id === existing.id);
+        const index = relationIndexById.get(existing.id)!;
         relations[index] = merged;
         relationByMergeKey.set(key, merged);
         continue;
@@ -218,6 +225,7 @@ function mergeProviderGraphs(
       let id = remapped.id;
       if (usedRelationIds.has(id)) id = stableRelationId(key);
       const added = id === remapped.id ? remapped : { ...remapped, id };
+      relationIndexById.set(id, relations.length);
       relations.push(added);
       usedRelationIds.add(id);
       relationByMergeKey.set(key, added);
@@ -316,6 +324,8 @@ function languageCoverage(
           ? { semanticFunctionDiagnostics: semanticScopes[0].semanticFunctionDiagnostics } : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticUnindexedFileReasons
           ? { semanticUnindexedFileReasons: semanticScopes[0].semanticUnindexedFileReasons } : {}),
+        ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticSymbolFingerprints
+          ? { semanticSymbolFingerprints: semanticScopes[0].semanticSymbolFingerprints } : {}),
         fidelity,
         providerIds,
         degraded: affectedByProviderFailure || semanticScopes.some(scope => scope.degraded),
@@ -418,6 +428,7 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
   readonly #fileInventory: CodeFileInventory;
   readonly #now: () => string;
   readonly #rootIdentity: (rootPath: string) => string;
+  readonly #maxLexicalSourceBytes: number | undefined;
   readonly #lastGood = new Map<string, Map<string, { scope: string; graph: CodeGraphSnapshot }>>();
 
   constructor(
@@ -431,6 +442,7 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     this.#fileInventory = fileInventory;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#rootIdentity = options.rootIdentity ?? (rootPath => realpathSync.native(rootPath));
+    this.#maxLexicalSourceBytes = options.maxLexicalSourceBytes;
     this.providerId = providers.length === 0
       ? "file-inventory"
       : providers.length === 1
@@ -449,8 +461,9 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
     const rootIdentity = this.#resolveRoot(request.rootPath);
-    const listedFiles = await measureCodeMapIndexStage("file_inventory",
-      () => this.#fileInventory.listFiles(request.rootPath));
+    const listedFiles = request.inventoryFiles
+      ?? await measureCodeMapIndexStage("file_inventory",
+        () => this.#fileInventory.listFiles(request.rootPath));
     const allFiles = request.baselinePaths
       ? Object.assign(
           listedFiles.filter((entry) => request.baselinePaths!.has(entry.path)),
@@ -477,7 +490,11 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     const contributions: ProviderContribution[] = [];
     const providerCoverage: CodeProviderCoverage[] = [];
     const baseline = !allFiles.truncated ? request.incrementalBaseline : undefined;
-    const { incrementalBaseline: _ignoredBaseline, onIncrementalApplied: _ignoredCallback, ...childRequest } = request;
+    const { incrementalBaseline: _ignoredBaseline, onIncrementalApplied: _ignoredCallback, ...baseChildRequest } = request;
+    const childRequest: CodeIndexRequest = {
+      ...baseChildRequest,
+      inventoryFiles: allFiles,
+    };
     const projectExclusionChanged = Boolean(baseline?.changes.some(({ path }) =>
       path.split("/").pop()?.toLowerCase() === "questboard-code-map.json"));
     let activeProviderCount = 0;
@@ -573,7 +590,12 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
       { ...merged, indexedAt: this.#now() },
       inventory,
     ));
-    const withStructure = await addConservativeSourceDeclarations(withFiles, inventory, request.rootPath);
+    const withStructure = await addConservativeSourceDeclarations(
+      withFiles,
+      inventory,
+      request.rootPath,
+      this.#maxLexicalSourceBytes,
+    );
     const coverage = makeCoverage(withStructure, providerCoverage, contributions, excludedLanguages);
     const snapshot: CodeGraphSnapshot = { ...withStructure, coverage };
     assertValidCodeGraphSnapshot(snapshot);

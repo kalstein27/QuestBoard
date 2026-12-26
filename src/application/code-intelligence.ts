@@ -125,6 +125,8 @@ export interface CodeLanguageCoverage {
   };
   /** Per-file unindexed reason map used for exact incremental coverage merging. */
   semanticUnindexedFileReasons?: Readonly<Record<string, string>>;
+  /** Per-owner-node body fingerprints used for intra-file Swift incremental reuse. */
+  semanticSymbolFingerprints?: Readonly<Record<string, string>>;
   fidelity: CodeFidelityLevel;
   providerIds: readonly string[];
   /** True only when a configured provider that could contribute to this language is stale/failed. */
@@ -244,6 +246,8 @@ export interface CodeIndexRequest {
   changes?: readonly CodeFileChange[];
   /** Internal baseline path allowlist captured before indexing; files added during indexing are ignored. */
   baselinePaths?: ReadonlySet<string>;
+  /** Internal precomputed project file inventory shared across providers during one refresh. */
+  inventoryFiles?: readonly { path: string; language?: string }[] & { truncated?: boolean | undefined };
   /** Internal verified previous snapshot and manifest-derived delta for incremental reuse. */
   incrementalBaseline?: {
     graph: CodeGraphSnapshot;

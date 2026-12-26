@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,6 +16,8 @@ import {
   FileSystemCodeMapSourceStateProvider,
 } from "../src/adapters/code-intelligence/code-map-persistence.js";
 import { SourceKitLspProvider } from "../src/adapters/code-intelligence/sourcekit-lsp-provider.js";
+import { ScipTypeScriptCodeIntelligenceProvider } from "../src/adapters/code-intelligence/scip-provider.js";
+import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
 import { createConfiguredCodeMapRuntime } from "../src/server/code-map-config.js";
 import { createIsolatedCodeMapRefreshExecutor } from "../src/server/code-map-isolated-refresh.js";
 
@@ -503,6 +505,503 @@ process.stdin.on("data", chunk => {
         return true;
       },
     );
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Swift intra-file body-hash reuse skips unchanged shifted functions, matches full index, and recovers SwiftUI var body calls", {
+  skip: process.platform === "win32", timeout: 25_000,
+}, async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-intra-")));
+  try {
+    const root = join(temp, "project");
+    const storeDir = join(temp, "storage");
+    const fullStoreDir = join(temp, "full-storage");
+    const prepLog = join(temp, "prep.log");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "buildServer.json"), "{}");
+    await writeFile(prepLog, "");
+    const executable = join(root, "intra-swift-lsp");
+    await writeFile(executable, `#!${process.execPath}\n` + String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath, pathToFileURL } = require("node:url");
+const prepLog = ${JSON.stringify(prepLog)};
+const rootDir = process.cwd();
+let buf = Buffer.alloc(0);
+
+function parseFile(filePath) {
+  const text = fs.readFileSync(filePath, "utf8");
+  const lines = text.split(/\r?\n/);
+  const decls = [];
+  for (let i = 0; i < lines.length; i++) {
+    const fn = /^(\s*)func\s+([A-Za-z_]\w*)\s*\(\)/.exec(lines[i]);
+    if (fn) {
+      const col = lines[i].indexOf(fn[2], fn[1].length + 4);
+      decls.push({ name: fn[2], sig: fn[2] + "()", kind: 12, line: i, col, text: lines[i] });
+      continue;
+    }
+    const body = /^(\s*)var\s+(body)\s*:\s*some\s+View\s*\{/.exec(lines[i]);
+    if (body) {
+      const col = lines[i].indexOf("body", body[1].length + 3);
+      decls.push({ name: "body", sig: "DemoView.body", kind: 7, line: i, col, text: lines[i] });
+      continue;
+    }
+    const stored = /^(\s*)var\s+(count)\s*:\s*Int\s*=/.exec(lines[i]);
+    if (stored) {
+      const col = lines[i].indexOf("count", stored[1].length + 3);
+      decls.push({ name: "count", sig: "DemoView.count", kind: 7, line: i, col, text: lines[i], stored: true });
+    }
+  }
+  return { lines, decls };
+}
+
+function allTargets() {
+  const map = new Map();
+  for (const name of fs.readdirSync(rootDir)) {
+    if (!name.endsWith(".swift")) continue;
+    const full = path.join(rootDir, name);
+    for (const d of parseFile(full).decls) {
+      if (d.kind === 12) map.set(d.name, { file: full, uri: pathToFileURL(full).href, ...d });
+    }
+  }
+  return map;
+}
+
+process.stdin.on("data", chunk => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf("\r\n\r\n");
+    if (idx < 0) return;
+    const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, idx).toString())[1]);
+    if (buf.length < idx + 4 + len) return;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString());
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === "exit") process.exit(0);
+    if (!Object.hasOwn(msg, "id")) continue;
+    let result = null;
+    if (msg.method === "initialize") {
+      result = { capabilities: { callHierarchyProvider: true, documentSymbolProvider: true } };
+    } else if (msg.method === "textDocument/documentSymbol") {
+      const file = fileURLToPath(msg.params.textDocument.uri);
+      const { decls } = parseFile(file);
+      const structRange = { start: { line: 0, character: 0 }, end: { line: 0, character: 8 } };
+      const bodyChildren = decls.filter(d => d.kind === 7).map(d => {
+        const r = { start: { line: d.line, character: d.col }, end: { line: d.line, character: d.col + d.name.length } };
+        return { name: d.name, kind: 7, range: r, selectionRange: r };
+      });
+      const fnSyms = decls.filter(d => d.kind === 12).map(d => {
+        const r = { start: { line: d.line, character: d.col }, end: { line: d.line, character: d.col + d.name.length } };
+        return { name: d.name + "()", kind: 12, range: r, selectionRange: r };
+      });
+      result = bodyChildren.length
+        ? [{ name: "DemoView", kind: 23, range: structRange, selectionRange: structRange, children: [...bodyChildren, ...fnSyms] }]
+        : fnSyms;
+    } else if (msg.method === "textDocument/prepareCallHierarchy") {
+      const file = fileURLToPath(msg.params.textDocument.uri);
+      const d = parseFile(file).decls.find(x => x.line === msg.params.position.line);
+      if (d) {
+        fs.appendFileSync(prepLog, "prep:" + d.name + "\n");
+        const r = { start: { line: d.line, character: d.col }, end: { line: d.line, character: d.col + d.name.length } };
+        result = [{ name: d.sig, kind: d.kind, range: r, selectionRange: r, uri: msg.params.textDocument.uri }];
+      } else {
+        result = [];
+      }
+    } else if (msg.method === "callHierarchy/outgoingCalls") {
+      const file = fileURLToPath(msg.params.item.uri);
+      const d = parseFile(file).decls.find(x => x.line === msg.params.item.selectionRange.start.line);
+      const all = allTargets();
+      const outgoing = [];
+      if (d) {
+        for (const m of d.text.matchAll(/\{\s*([A-Za-z_]\w*)\(\)/g)) {
+          const target = all.get(m[1]);
+          if (!target) continue;
+          const col = d.text.indexOf(m[1] + "()", d.col + d.name.length);
+          const toRange = { start: { line: target.line, character: target.col }, end: { line: target.line, character: target.col + target.name.length } };
+          outgoing.push({
+            to: { name: target.sig, kind: 12, uri: target.uri, range: toRange, selectionRange: toRange },
+            fromRanges: [{ start: { line: d.line, character: col }, end: { line: d.line, character: col + target.name.length } }],
+          });
+        }
+      }
+      result = outgoing;
+    }
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result });
+    process.stdout.write("Content-Length: " + Buffer.byteLength(reply) + "\r\n\r\n" + reply);
+  }
+});
+`, { mode: 0o755 });
+
+    await writeFile(join(root, "Large.swift"), [
+      "func alpha() {}",
+      "func edited() {}",
+      "func beta() { gamma() }",
+      "func gamma() {}",
+      "func unrelated() { alpha() }",
+      "",
+    ].join("\n"));
+    await writeFile(join(root, "DemoView.swift"), [
+      "struct DemoView {",
+      "  var count: Int = 0",
+      "  var body: some View { renderChild() }",
+      "  func renderChild() {}",
+      "}",
+      "",
+    ].join("\n"));
+
+    const env = {
+      ...process.env,
+      QUESTBOARD_CODE_MAP: "1",
+      QUESTBOARD_CODE_MAP_PROVIDERS: "sourcekit-lsp",
+      QUESTBOARD_CODE_MAP_STORAGE_ROOT: storeDir,
+      QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE: executable,
+    };
+    const rootReader = {
+      listCodeMapManualRelations: () => [],
+      getProject: (id: string) => id === "p1" ? { id, rootPath: root, codeMapExcludedPaths: [] } : undefined,
+    } as never;
+    const service = createConfiguredCodeMapRuntime(env, rootReader).service!;
+
+    // 1. Full refresh: recovers SwiftUI var body -> renderChild() and ignores stored var count!
+    const r1 = await service.refresh({ projectId: "p1", rootPath: root });
+    assert.equal(r1.mode, "full");
+    const preps1 = (await readFile(prepLog, "utf8")).trim().split("\n").filter(Boolean);
+    assert.ok(preps1.includes("prep:body"), "SwiftUI var body must be queried");
+    assert.ok(!preps1.includes("prep:count"), "stored var count must not be queried");
+    const bodyNode = r1.graph.nodes.find((n) => n.name === "body" && n.location?.path === "DemoView.swift");
+    const childNode = r1.graph.nodes.find((n) => n.name === "renderChild");
+    assert.ok(bodyNode && childNode);
+    assert.ok(r1.graph.relations.some((r) => r.kind === "calls" && r.from === bodyNode.id && r.to === childNode.id));
+
+    // 2. Edit ONLY `edited()` in Large.swift AND insert 3 blank lines above beta/gamma/unrelated!
+    await writeFile(prepLog, "");
+    await writeFile(join(root, "Large.swift"), [
+      "func alpha() {}",
+      "func edited() { alpha() }",
+      "",
+      "",
+      "",
+      "func beta() { gamma() }",
+      "func gamma() {}",
+      "func unrelated() { alpha() }",
+      "",
+    ].join("\n"));
+    const r2 = await service.refresh({ projectId: "p1", rootPath: root });
+    assert.equal(r2.mode, "incremental");
+    const preps2 = (await readFile(prepLog, "utf8")).trim().split("\n").filter(Boolean);
+    // Only `edited` changed; alpha, beta, gamma, unrelated must all be reused with 0 prepareCallHierarchy RPCs!
+    assert.deepEqual(preps2, ["prep:edited"]);
+
+    // 3. Exact equivalence against a fresh full index (including shifted line numbers and shifted evidence)!
+    const fullService = createConfiguredCodeMapRuntime({
+      ...env, QUESTBOARD_CODE_MAP_STORAGE_ROOT: fullStoreDir,
+    }, rootReader).service!;
+    const full = await fullService.refresh({ projectId: "p1", rootPath: root });
+    assert.deepEqual(normalizedFacts(r2.graph), normalizedFacts(full.graph));
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("SCIP TypeScript incremental short-circuits normalization when artifact SHA-256 is unchanged", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-scip-ts-sha-")));
+  try {
+    const root = join(temp, "project");
+    const storageRoot = join(temp, "storage");
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src", "app.ts"), "export function run() {}\n");
+    let artifactBytes = Buffer.from("fake-scip-v1");
+    let readCalls = 0;
+    const provider = new ScipTypeScriptCodeIntelligenceProvider(
+      {
+        async run(_exe, args) {
+          const outIdx = args.indexOf("--output");
+          await writeFile(args[outIdx + 1]!, artifactBytes);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+      {
+        storageRoot,
+        indexReader: {
+          async read() {
+            readCalls++;
+            return {
+              documents: [{
+                relativePath: "src/app.ts",
+                language: "typescript",
+                symbols: [{ symbol: "scip-ts npm . . `src/app.ts`/run().", displayName: "run", documentation: [], relationships: [] }],
+                occurrences: [{
+                  symbol: "scip-ts npm . . `src/app.ts`/run().",
+                  symbolRoles: 1,
+                  range: { startLine: 0, startCharacter: 16, endLine: 0, endCharacter: 19 },
+                  enclosingRange: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 24 },
+                }],
+              }],
+              externalSymbols: [],
+            };
+          },
+        },
+        now: () => "2026-12-26T00:00:00.000Z",
+      },
+    );
+    const request = { projectId: "p-ts", rootPath: root };
+    const first = await provider.indexProject(request);
+    assert.equal(readCalls, 1);
+
+    // Unindexed TS file changed, artifact SHA-256 unchanged -> 0 deserialization/normalization calls!
+    const reused = await provider.indexIncremental(request, first, [{ path: "scratch/ignored.ts", kind: "added" }]);
+    assert.equal(reused, first);
+    assert.equal(readCalls, 1);
+
+    // Artifact SHA-256 changes -> re-reads and normalizes!
+    artifactBytes = Buffer.from("fake-scip-v2");
+    const updated = await provider.indexIncremental(request, first, [{ path: "src/app.ts", kind: "modified" }]);
+    assert.ok(updated && updated !== first);
+    assert.equal(readCalls, 2);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("SCIP PHP incremental selects only changed files and 1-hop callers via native bridge indexOnly", {
+  skip: process.platform === "win32",
+}, async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-scip-php-inc-")));
+  try {
+    const root = join(temp, "project");
+    const storageRoot = join(temp, "storage");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor", "bin"), { recursive: true });
+    await mkdir(join(root, "vendor", "davidrjenni", "scip-php", "bin"), { recursive: true });
+    await mkdir(join(root, "vendor", "davidrjenni", "scip-php", "src", "Composer"), { recursive: true });
+    await writeFile(join(root, "composer.json"), JSON.stringify({ autoload: { "psr-4": { "App\\": "src/" } } }));
+    await writeFile(join(root, "composer.lock"), "{}");
+    await writeFile(join(root, "vendor", "autoload.php"), "<?php\n");
+    await writeFile(join(root, "vendor", "bin", "scip-php"), "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(join(root, "vendor", "davidrjenni", "scip-php", "bin", "scip-php"), "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(join(root, "vendor", "davidrjenni", "scip-php", "src", "Composer", "Composer.php"), "<?php\n");
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() {}\n");
+    await writeFile(join(root, "src", "Caller.php"), "<?php function callLeaf() { leaf(); }\n");
+    await writeFile(join(root, "src", "Unrelated.php"), "<?php function other() {}\n");
+
+    const allDocs = {
+      "src/Callee.php": {
+        relativePath: "src/Callee.php",
+        language: "php",
+        symbols: [{ symbol: "scip-php composer . . leaf().", displayName: "leaf", documentation: [], relationships: [] }],
+        occurrences: [{
+          symbol: "scip-php composer . . leaf().",
+          symbolRoles: 1,
+          range: { startLine: 0, startCharacter: 15, endLine: 0, endCharacter: 19 },
+          enclosingRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 24 },
+        }],
+      },
+      "src/Caller.php": {
+        relativePath: "src/Caller.php",
+        language: "php",
+        symbols: [{ symbol: "scip-php composer . . callLeaf().", displayName: "callLeaf", documentation: [], relationships: [] }],
+        occurrences: [
+          {
+            symbol: "scip-php composer . . callLeaf().",
+            symbolRoles: 1,
+            range: { startLine: 0, startCharacter: 15, endLine: 0, endCharacter: 23 },
+            enclosingRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 37 },
+          },
+          {
+            symbol: "scip-php composer . . leaf().",
+            symbolRoles: 0,
+            range: { startLine: 0, startCharacter: 28, endLine: 0, endCharacter: 32 },
+          },
+        ],
+      },
+      "src/Unrelated.php": {
+        relativePath: "src/Unrelated.php",
+        language: "php",
+        symbols: [{ symbol: "scip-php composer . . other().", displayName: "other", documentation: [], relationships: [] }],
+        occurrences: [{
+          symbol: "scip-php composer . . other().",
+          symbolRoles: 1,
+          range: { startLine: 0, startCharacter: 15, endLine: 0, endCharacter: 20 },
+          enclosingRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 25 },
+        }],
+      },
+    };
+    let observedSelection: unknown;
+    let nextDocs: (typeof allDocs)[keyof typeof allDocs][] = Object.values(allDocs);
+    const provider = new ScipPhpProvider(
+      {
+        async run(_exe, args) {
+          const selectionFile = args[args.length - 1]!;
+          observedSelection = JSON.parse(await readFile(selectionFile, "utf8"));
+          await writeFile(join(root, "index.scip"), "mock-php-scip");
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+      {
+        storageRoot,
+        indexReader: {
+          async read() {
+            return { documents: nextDocs, externalSymbols: [] };
+          },
+        },
+        now: () => "2026-12-26T00:00:00.000Z",
+      },
+    );
+
+    const request = { projectId: "p-php", rootPath: root };
+    const full = await provider.indexProject(request);
+    assert.ok(Array.isArray(observedSelection));
+    assert.equal(full.nodes.filter((n) => n.kind === "function" || n.kind === "method").length, 3);
+
+    // Modify Callee.php -> incremental bridge receives indexOnly: ["src/Callee.php", "src/Caller.php"] (NOT Unrelated.php)!
+    nextDocs = [allDocs["src/Callee.php"], allDocs["src/Caller.php"]];
+    const inc = await provider.indexIncremental(request, full, [{ path: "src/Callee.php", kind: "modified" }]);
+    assert.ok(inc);
+    assert.deepEqual(observedSelection, {
+      paths: ["src/Callee.php", "src/Caller.php", "src/Unrelated.php"],
+      indexOnly: ["src/Callee.php", "src/Caller.php"],
+    });
+    assert.deepEqual(normalizedFacts(inc), normalizedFacts(full));
+    const phpCov = inc.coverage?.languages.find((l) => l.language === "php");
+    assert.equal(phpCov?.semanticEligibleFileCount, 3);
+    assert.equal(phpCov?.semanticIndexedFileCount, 3);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Swift classifies not_in_build_index vs compiler_index_stale and merges multi-log supplemental compile commands", {
+  skip: process.platform === "win32", timeout: 25_000,
+}, async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-p3-")));
+  try {
+    const root = join(temp, "project");
+    const derived = join(temp, "DerivedData");
+    const unitsDir = join(derived, "Index.noindex", "DataStore", "v5", "units");
+    const macLogs = join(temp, "MacDerived", "Logs", "Build");
+    const macIndex = join(temp, "MacDerived", "Index.noindex", "DataStore");
+    const capturedCompilePath = join(temp, "captured-compile.json");
+    await mkdir(join(root, "MacHost"), { recursive: true });
+    await mkdir(unitsDir, { recursive: true });
+    await mkdir(macLogs, { recursive: true });
+    await mkdir(macIndex, { recursive: true });
+
+    await writeFile(join(root, "buildServer.json"), JSON.stringify({ build_root: derived }));
+    await writeFile(join(root, "Fresh.swift"), "func ok() {}\n");
+    await writeFile(join(root, "Stale.swift"), "func staleFn() {}\n");
+    await writeFile(join(root, "Unbuilt.swift"), "func unbuiltFn() {}\n");
+    await writeFile(join(root, "MacHost", "A.swift"), "func macA() {}\n");
+    await writeFile(join(root, "MacHost", "B.swift"), "func macB() {}\n");
+
+    // Set unit mtimes: Fresh unit is newer than Fresh.swift; Stale unit is 60s older than Stale.swift; Unbuilt has no unit.
+    const now = new Date();
+    const older = new Date(now.getTime() - 60_000);
+    const newer = new Date(now.getTime() + 10_000);
+    await writeFile(join(unitsDir, "Fresh.o-111AAA"), "u");
+    await utimes(join(unitsDir, "Fresh.o-111AAA"), newer, newer);
+    await writeFile(join(unitsDir, "Stale.o-222BBB"), "u");
+    await utimes(join(unitsDir, "Stale.o-222BBB"), older, older);
+
+    // Two supplemental logs: newer incremental log only has A.swift (-DNEW), older full log has A.swift (-DOLD) and B.swift (-DB).
+    const oldLog = join(macLogs, "old.xcactivitylog");
+    const newLog = join(macLogs, "new.xcactivitylog");
+    await writeFile(oldLog, "old");
+    await utimes(oldLog, older, older);
+    await writeFile(newLog, "new");
+    await utimes(newLog, now, now);
+
+    const parser = join(temp, "mock-xcode-build-server");
+    const macA = join(root, "MacHost", "A.swift");
+    const macB = join(root, "MacHost", "B.swift");
+    await writeFile(parser, `#!${process.execPath}\n` + String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const logFile = path.basename(args[args.indexOf("-l") + 1]);
+const outFile = args[args.indexOf("-o") + 1];
+const macA = ${JSON.stringify(macA)};
+const macB = ${JSON.stringify(macB)};
+if (logFile === "new.xcactivitylog") {
+  fs.writeFileSync(outFile, JSON.stringify([{ file: macA, flag: "-DNEW" }]));
+} else {
+  fs.writeFileSync(outFile, JSON.stringify([{ file: macA, flag: "-DOLD" }, { file: macB, flag: "-DB" }]));
+}
+`, { mode: 0o755 });
+
+    const lsp = join(temp, "p3-swift-lsp");
+    await writeFile(lsp, `#!${process.execPath}\n` + String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const capture = ${JSON.stringify(capturedCompilePath)};
+if (fs.existsSync(path.join(process.cwd(), ".compile"))) {
+  fs.copyFileSync(path.join(process.cwd(), ".compile"), capture);
+}
+let buf = Buffer.alloc(0);
+process.stdin.on("data", chunk => {
+  buf = Buffer.concat([buf, chunk]);
+  for (;;) {
+    const idx = buf.indexOf("\r\n\r\n");
+    if (idx < 0) return;
+    const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, idx).toString())[1]);
+    if (buf.length < idx + 4 + len) return;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString());
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === "exit") process.exit(0);
+    if (!Object.hasOwn(msg, "id")) continue;
+    let result = null;
+    if (msg.method === "initialize") {
+      result = { capabilities: { callHierarchyProvider: true, documentSymbolProvider: true } };
+    } else if (msg.method === "textDocument/documentSymbol") {
+      const text = fs.readFileSync(fileURLToPath(msg.params.textDocument.uri), "utf8");
+      const m = /^func\s+([A-Za-z_]\w*)\(\)/.exec(text);
+      const r = m ? { start: { line: 0, character: 5 }, end: { line: 0, character: 5 + m[1].length } } : null;
+      result = m ? [{ name: m[1] + "()", kind: 12, range: r, selectionRange: r }] : [];
+    } else if (msg.method === "textDocument/prepareCallHierarchy") {
+      const file = fileURLToPath(msg.params.textDocument.uri);
+      const base = path.basename(file);
+      if (base === "Stale.swift" || base === "Unbuilt.swift") {
+        result = [];
+      } else {
+        const text = fs.readFileSync(file, "utf8");
+        const m = /^func\s+([A-Za-z_]\w*)\(\)/.exec(text);
+        const r = { start: { line: 0, character: 5 }, end: { line: 0, character: 5 + m[1].length } };
+        result = [{ name: m[1] + "()", kind: 12, range: r, selectionRange: r, uri: msg.params.textDocument.uri }];
+      }
+    } else if (msg.method === "callHierarchy/outgoingCalls") {
+      result = [];
+    }
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result });
+    process.stdout.write("Content-Length: " + Buffer.byteLength(reply) + "\r\n\r\n" + reply);
+  }
+});
+`, { mode: 0o755 });
+
+    const provider = new SourceKitLspProvider({
+      executable: lsp,
+      buildServerExecutable: parser,
+      supplementalBuilds: [{ sourcePrefixes: ["MacHost/"], logsPath: macLogs, indexStorePath: macIndex }],
+      inventory: {
+        listFiles: async () => [
+          { path: "Fresh.swift" },
+          { path: "Stale.swift" },
+          { path: "Unbuilt.swift" },
+          { path: "MacHost/A.swift" },
+          { path: "MacHost/B.swift" },
+        ],
+      },
+    });
+    const graph = await provider.indexProject({ projectId: "p3-test", rootPath: root });
+    const swift = graph.coverage?.languages.find((l) => l.language === "swift");
+    assert.equal(swift?.semanticUnindexedFileReasons?.["Stale.swift"], "compiler_index_stale");
+    assert.equal(swift?.semanticUnindexedFileReasons?.["Unbuilt.swift"], "not_in_build_index");
+    assert.equal(swift?.semanticUnindexedFileReasons?.["Fresh.swift"], undefined);
+
+    const mergedCompile = JSON.parse(await readFile(capturedCompilePath, "utf8")) as Array<{ file: string; flag: string }>;
+    assert.equal(mergedCompile.length, 2);
+    assert.equal(mergedCompile.find((e) => e.file === macA)?.flag, "-DNEW", "newest log flags must win");
+    assert.equal(mergedCompile.find((e) => e.file === macB)?.flag, "-DB", "older log must backfill missing files");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

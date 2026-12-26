@@ -13,7 +13,22 @@ if (!$loader instanceof Composer\Autoload\ClassLoader) throw new RuntimeExceptio
 ini_set('memory_limit', '1G');
 $input = file_get_contents($argv[1], false, null, 0, 16 * 1024 * 1024 + 1);
 if ($input === false || strlen($input) > 16 * 1024 * 1024) throw new RuntimeException('Native PHP file selection exceeds input bound');
-$paths = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
+$decoded = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
+$indexOnlyFilter = null;
+if (is_array($decoded) && !array_is_list($decoded) && isset($decoded['paths']) && is_array($decoded['paths']) && array_is_list($decoded['paths'])) {
+    $paths = $decoded['paths'];
+    if (isset($decoded['indexOnly'])) {
+        if (!is_array($decoded['indexOnly']) || !array_is_list($decoded['indexOnly']) || count($decoded['indexOnly']) > 50000) {
+            throw new RuntimeException('Invalid native PHP incremental selection');
+        }
+        $indexOnlyFilter = [];
+        foreach ($decoded['indexOnly'] as $rel) {
+            if (is_string($rel) && $rel !== '') $indexOnlyFilter[$rel] = true;
+        }
+    }
+} else {
+    $paths = $decoded;
+}
 if (!is_array($paths) || !array_is_list($paths) || count($paths) > 50000) throw new RuntimeException('Invalid native PHP file selection');
 $manifest = json_decode(file_get_contents($root . '/composer.json'), true, 64, JSON_THROW_ON_ERROR);
 $key = static function (string $path): string {
@@ -110,11 +125,13 @@ $types->collect(...$files);
 $nativeParser = new ScipPhp\Parser\Parser();
 $documents = []; $external = [];
 foreach ($files as $file) {
+    $relativePath = substr(str_replace('\\', '/', $file), strlen($rootKey));
+    if ($indexOnlyFilter !== null && !isset($indexOnlyFilter[$relativePath])) continue;
     $indexer = new ScipPhp\DocIndexer($composer, $namer, $types);
     $nativeParser->traverse($file, $indexer, $indexer->index(...));
     $documents[] = new Scip\Document([
         'language'=>Scip\Language::PHP,
-        'relative_path'=>substr(str_replace('\\', '/', $file), strlen($rootKey)),
+        'relative_path'=>$relativePath,
         'occurrences'=>$indexer->occurrences,
         'symbols'=>array_values($indexer->symbols),
         'position_encoding'=>Scip\PositionEncoding::UTF8CodeUnitOffsetFromLineStart,

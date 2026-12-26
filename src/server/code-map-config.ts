@@ -97,17 +97,20 @@ function createCompositeService(
   providerRegistry?: CodeMapProviderRegistry,
   manualRelations?: CodeMapManualRelationReader,
   persistence?: CodeMapPersistenceConfig,
+  maxLexicalSourceBytes?: number,
 ): CodeMapService {
+  const inventory = new FileSystemCodeFileInventory();
   return new CodeMapService(
     new CompositeCodeIntelligenceProvider(
       providers,
-      new FileSystemCodeFileInventory(),
+      inventory,
+      maxLexicalSourceBytes !== undefined ? { maxLexicalSourceBytes } : {},
     ),
     undefined,
     providerRegistry,
     manualRelations,
     persistence,
-    new FileSystemCodeFileInventory(),
+    inventory,
   );
 }
 
@@ -444,51 +447,29 @@ export function resolveQuestBoardCodeMapConfig(
   };
 }
 
-export function createConfiguredCodeMapService(
-  env: NodeJS.ProcessEnv = process.env,
-  providerRegistryOverride?: CodeMapProviderRegistry,
-  manualRelations?: CodeMapManualRelationReader,
-  persistence?: CodeMapPersistenceConfig,
-): CodeMapService | undefined {
-  const config = resolveQuestBoardCodeMapConfig(env);
-  if (!config) return undefined;
-  const providerRegistry = providerRegistryOverride ?? createQuestBoardCodeMapProviderRegistry(config, env);
-
-  const configuredProviders = config.providers ?? [config.provider];
-  if (configuredProviders.length > 1) {
-    const semanticProviders = configuredProviders.map((providerId) => {
-      const childEnv: NodeJS.ProcessEnv = { ...env };
-      delete childEnv.QUESTBOARD_CODE_MAP_PROVIDERS;
-      childEnv.QUESTBOARD_CODE_MAP = "1";
-      childEnv.QUESTBOARD_CODE_MAP_PROVIDER = providerId;
-      const childService = createConfiguredCodeMapService(childEnv);
-      if (!childService) throw new Error(`Code Map provider ${providerId} unexpectedly resolved without a service`);
-      return semanticFactsProvider(childService, providerId);
-    });
-    return createCompositeService(semanticProviders, providerRegistry, manualRelations, persistence);
-  }
-
-  if (config.provider === "scip-typescript") {
+function createConfiguredSemanticProvider(
+  providerId: QuestBoardCodeMapProvider,
+  storageRoot: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): CodeIntelligenceProvider {
+  const executable = providerExecutable(providerId, env, cwd);
+  if (providerId === "scip-typescript") {
     const provider = new ScipTypeScriptCodeIntelligenceProvider(
       new ExecFileScipProcessRunner(),
       {
-        storageRoot: config.storageRoot,
-        indexerExecutable: config.executable,
+        storageRoot,
+        indexerExecutable: executable,
         // The complete index pipeline already lives in a disposable process.
         // Avoid a second worker's full-graph structured clone inside it.
         ...(env.QUESTBOARD_CODE_MAP_ISOLATED_CHILD === "1"
           ? { graphLoader: { load: loadScipGraphInProcess } } : {}),
       },
     );
-    return createCompositeService([
-      withProviderMetadata(provider, {
-        languages: ["typescript", "javascript"],
-        fidelity: "semantic-call",
-      }, config.storageRoot),
-    ], providerRegistry, manualRelations, persistence);
+    return withProviderMetadata(provider, providerMetadata(providerId), storageRoot);
   }
 
-  if (config.provider === "sourcekit-lsp") {
+  if (providerId === "sourcekit-lsp") {
     const supplementalFileLimits = sourceKitSupplementalFileLimits(env.QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT);
     const maxFiles = resolveSourceKitMaxFiles(env);
     const maxFunctions = resolveSourceKitMaxFunctions(env);
@@ -511,34 +492,46 @@ export function createConfiguredCodeMapService(
       }
       supplementalBuilds = parsed as NonNullable<SourceKitLspProviderOptions["supplementalBuilds"]>;
     }
-    return createCompositeService([
-      withProviderMetadata(new SourceKitLspProvider({
-        executable: config.executable,
-        maxFiles,
-        maxFunctions,
-        maxFileBytes,
-        localDefinitionMaxRequests,
-        localDefinitionTimeoutMs,
-        ...(supplementalBuilds ? { supplementalBuilds } : {}),
-        ...(supplementalFileLimits ? { supplementalFileLimits } : {}),
-        ...(env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE?.trim()
-          ? { buildServerExecutable: env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE.trim() } : {}),
-      }),
-        { languages: ["swift"], fidelity: "semantic-call" }, config.storageRoot),
-    ], providerRegistry, manualRelations, persistence);
+    return withProviderMetadata(new SourceKitLspProvider({
+      executable,
+      maxFiles,
+      maxFunctions,
+      maxFileBytes,
+      localDefinitionMaxRequests,
+      localDefinitionTimeoutMs,
+      ...(supplementalBuilds ? { supplementalBuilds } : {}),
+      ...(supplementalFileLimits ? { supplementalFileLimits } : {}),
+      ...(env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE?.trim()
+        ? { buildServerExecutable: env.QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE.trim() } : {}),
+    }), providerMetadata(providerId), storageRoot);
   }
 
   const provider = new ScipPhpProvider(new ExecFileScipProcessRunner(), {
-    storageRoot: config.storageRoot,
+    storageRoot,
     ...(env.QUESTBOARD_CODE_MAP_ISOLATED_CHILD === "1"
       ? { graphLoader: { load: loadScipGraphInProcess } } : {}),
     ...(env.QUESTBOARD_SCIP_PHP_EXECUTABLE?.trim()
       ? { indexerExecutable: env.QUESTBOARD_SCIP_PHP_EXECUTABLE.trim() }
       : {}),
   });
-  return createCompositeService([
-    withProviderMetadata(provider, { languages: ["php"], fidelity: "semantic-call" }, config.storageRoot),
-  ], providerRegistry, manualRelations, persistence);
+  return withProviderMetadata(provider, providerMetadata(providerId), storageRoot);
+}
+
+export function createConfiguredCodeMapService(
+  env: NodeJS.ProcessEnv = process.env,
+  providerRegistryOverride?: CodeMapProviderRegistry,
+  manualRelations?: CodeMapManualRelationReader,
+  persistence?: CodeMapPersistenceConfig,
+): CodeMapService | undefined {
+  const config = resolveQuestBoardCodeMapConfig(env);
+  if (!config) return undefined;
+  const providerRegistry = providerRegistryOverride ?? createQuestBoardCodeMapProviderRegistry(config, env);
+  const configuredProviders = config.providers ?? [config.provider];
+  const cwd = process.cwd();
+  const providers = configuredProviders.map((providerId) =>
+    createConfiguredSemanticProvider(providerId, config.storageRoot, env, cwd));
+  const maxLexicalSourceBytes = resolveSourceKitMaxFileKiB(env) * 1024;
+  return createCompositeService(providers, providerRegistry, manualRelations, persistence, maxLexicalSourceBytes);
 }
 
 function executableCandidates(executable: string, env: NodeJS.ProcessEnv): string[] {

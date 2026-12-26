@@ -727,8 +727,23 @@ function relationKindForRoles(roles: number): CodeRelationKind {
   return "depends_on";
 }
 
+interface PendingRelation {
+  id: string;
+  from: string;
+  to: string;
+  kind: CodeRelationKind;
+  confidence: number;
+  evidenceByKey?: Map<string, NonNullable<CodeRelation["evidence"]>[number]>;
+  provenanceByProvider?: Map<string, NonNullable<CodeRelation["provenance"]>[number]>;
+}
+
+function evidenceSortKey(item: NonNullable<CodeRelation["evidence"]>[number]): string {
+  return JSON.stringify([item.location.path, item.location.startLine, item.location.startColumn,
+    item.location.endLine, item.location.endColumn]);
+}
+
 function addRelation(
-  output: Map<string, CodeRelation>,
+  output: Map<string, PendingRelation>,
   from: string,
   to: string,
   kind: CodeRelationKind,
@@ -740,36 +755,77 @@ function addRelation(
   // without allowing self-containment or self-structural relations.
   if (from === to && kind !== "calls") return;
   const identity = `${from}->${kind}->${to}`;
-  const existing = output.get(identity);
-  if (existing) {
-    const byEvidence = new Map<string, NonNullable<CodeRelation["evidence"]>[number]>();
-    for (const item of [...(existing.evidence ?? []), ...(evidence ?? [])]) {
-      const key = JSON.stringify([item.location.path, item.location.startLine, item.location.startColumn,
-        item.location.endLine, item.location.endColumn]);
+  let pending = output.get(identity);
+  if (!pending) {
+    pending = { id: stableId("relation", identity), from, to, kind, confidence };
+    output.set(identity, pending);
+  } else if (confidence > pending.confidence) {
+    pending.confidence = confidence;
+  }
+  if (evidence?.length) {
+    let byEvidence = pending.evidenceByKey;
+    if (!byEvidence) {
+      byEvidence = new Map();
+      pending.evidenceByKey = byEvidence;
+    }
+    for (const item of evidence) {
+      const key = evidenceSortKey(item);
       const previous = byEvidence.get(key);
-      const labels = [previous?.label, item.label].filter((label): label is string => Boolean(label));
-      byEvidence.set(key, { ...item,
-        ...((item.receiverClass ?? previous?.receiverClass)
-          ? { receiverClass: (item.receiverClass ?? previous?.receiverClass)! } : {}),
-        ...(labels.length ? { label: [...new Set(labels.flatMap((label) => label.split(" | ")))].sort().join(" | ") } : {}),
+      if (!previous) {
+        byEvidence.set(key, item);
+        continue;
+      }
+      const labels = [previous.label, item.label].filter((label): label is string => Boolean(label));
+      const receiverClass = item.receiverClass ?? previous.receiverClass;
+      byEvidence.set(key, {
+        ...item,
+        ...(receiverClass ? { receiverClass } : {}),
+        ...(labels.length
+          ? {
+              label: previous.label === item.label
+                ? item.label!
+                : [...new Set(labels.flatMap((label) => label.split(" | ")))].sort().join(" | "),
+            }
+          : {}),
       });
     }
-    const mergedEvidence = [...byEvidence.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, item]) => item);
-    const byProvider = new Map((existing.provenance ?? []).map((item) => [item.providerId, item]));
-    for (const item of provenance ?? []) byProvider.set(item.providerId, item);
-    output.set(identity, {
-      ...existing,
-      confidence: Math.max(existing.confidence, confidence),
-      ...(mergedEvidence.length ? { evidence: mergedEvidence } : {}),
-      ...(byProvider.size ? { provenance: [...byProvider.values()].sort((a, b) => a.providerId.localeCompare(b.providerId)) } : {}),
-    });
-    return;
   }
-  output.set(identity, {
-    id: stableId("relation", identity), from, to, kind, confidence,
-    ...(evidence ? { evidence } : {}),
-    ...(provenance ? { provenance } : {}),
-  });
+  if (provenance?.length) {
+    let byProvider = pending.provenanceByProvider;
+    if (!byProvider) {
+      byProvider = new Map();
+      pending.provenanceByProvider = byProvider;
+    }
+    for (const item of provenance) byProvider.set(item.providerId, item);
+  }
+}
+
+function finalizeRelations(pending: Map<string, PendingRelation>): CodeRelation[] {
+  const result: CodeRelation[] = [];
+  for (const entry of pending.values()) {
+    let evidence: CodeRelation["evidence"];
+    if (entry.evidenceByKey && entry.evidenceByKey.size > 0) {
+      evidence = entry.evidenceByKey.size === 1
+        ? [...entry.evidenceByKey.values()]
+        : [...entry.evidenceByKey.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, item]) => item);
+    }
+    let provenance: CodeRelation["provenance"];
+    if (entry.provenanceByProvider && entry.provenanceByProvider.size > 0) {
+      provenance = entry.provenanceByProvider.size === 1
+        ? [...entry.provenanceByProvider.values()]
+        : [...entry.provenanceByProvider.values()].sort((a, b) => a.providerId.localeCompare(b.providerId));
+    }
+    result.push({
+      id: entry.id,
+      from: entry.from,
+      to: entry.to,
+      kind: entry.kind,
+      confidence: entry.confidence,
+      ...(evidence ? { evidence } : {}),
+      ...(provenance ? { provenance } : {}),
+    });
+  }
+  return result;
 }
 
 /** Decode SCIP UTF8-byte columns once into JS/AST UTF16 code units. */
@@ -1231,7 +1287,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     }
   }
 
-  const relations = new Map<string, CodeRelation>();
+  const relations = new Map<string, PendingRelation>();
   for (const anonymous of phpAnonymousScopes) {
     const parent = immediateLexicalContainer(phpClosureContainersByDocument.get(anonymous.document) ?? [], anonymous.range);
     if (parent?.ownerId && parent.ownerId !== anonymous.ownerId) {
@@ -1439,19 +1495,34 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     }
   }
 
+  // Pre-index definitions with enclosing ranges once per document, sorted by ascending
+  // span so both containment and occurrence-owner resolution find the smallest enclosing
+  // definition in a zero-allocation linear scan instead of re-filtering and sorting per site.
+  const enclosingDefsByDocument = new Map<ScipDocument, readonly { nodeId: string; enclosingRange: ScipRange }[]>();
+  for (const [doc, docDefs] of definitionsByDocument) {
+    const sorted = docDefs
+      .filter((def): def is typeof def & { occurrence: { enclosingRange: ScipRange } } => Boolean(def.occurrence.enclosingRange))
+      .map((def) => ({ nodeId: def.nodeId, enclosingRange: def.occurrence.enclosingRange, span: rangeSpan(def.occurrence.enclosingRange) }))
+      .sort((left, right) => left.span - right.span)
+      .map(({ nodeId, enclosingRange }) => ({ nodeId, enclosingRange }));
+    enclosingDefsByDocument.set(doc, sorted);
+  }
+
   for (const definition of definitions) {
     if (directlyContained.has(definition.nodeId) || !definition.occurrence.range) continue;
-    const candidates = (definitionsByDocument.get(definition.document) ?? [])
-      .filter((candidate) =>
-        candidate.nodeId !== definition.nodeId
-        && candidate.occurrence.enclosingRange
-        && rangeContains(candidate.occurrence.enclosingRange, definition.occurrence.range!),
-      )
-      .sort((left, right) =>
-        rangeSpan(left.occurrence.enclosingRange!) - rangeSpan(right.occurrence.enclosingRange!),
-      );
-    const parent = candidates[0];
-    if (parent) addRelation(relations, parent.nodeId, definition.nodeId, "contains");
+    const targetRange = definition.occurrence.range;
+    const enclosingDefs = enclosingDefsByDocument.get(definition.document) ?? [];
+    let parentId: string | undefined;
+    for (const candidate of enclosingDefs) {
+      if (candidate.nodeId === definition.nodeId) continue;
+      if (targetRange.startLine < candidate.enclosingRange.startLine
+        || targetRange.startLine > candidate.enclosingRange.endLine) continue;
+      if (rangeContains(candidate.enclosingRange, targetRange)) {
+        parentId = candidate.nodeId;
+        break;
+      }
+    }
+    if (parentId) addRelation(relations, parentId, definition.nodeId, "contains");
   }
 
   // SCIP resolves an inherited static call to the *declaring* method.
@@ -1495,7 +1566,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   }
 
   for (const document of input.index.documents) {
-    const documentDefinitions = definitionsByDocument.get(document) ?? [];
+    const enclosingDefs = enclosingDefsByDocument.get(document) ?? [];
     const source = input.sourceTextByPath?.get(document.relativePath);
     const lineStarts = source ? lineStartOffsets(source) : undefined;
     const fileNativeSites = phpFileUnresolvedNativeSites.get(document);
@@ -1568,14 +1639,20 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       }
       // If PHP AST knows this reference belongs to an anonymous function or
       // an unmatched function, fail closed rather than using an outer owner.
-      const owner = lexical
-        ? lexical.ownerId
-        : phpOwners
-          ? undefined
-          : documentDefinitions
-            .filter((definition) => definition.occurrence.enclosingRange
-              && rangeContains(definition.occurrence.enclosingRange, occurrence.range!))
-            .sort((left, right) => rangeSpan(left.occurrence.enclosingRange!) - rangeSpan(right.occurrence.enclosingRange!))[0]?.nodeId;
+      let owner: string | undefined;
+      if (lexical) {
+        owner = lexical.ownerId;
+      } else if (!phpOwners) {
+        const occRange = occurrence.range!;
+        for (const candidate of enclosingDefs) {
+          if (occRange.startLine < candidate.enclosingRange.startLine
+            || occRange.startLine > candidate.enclosingRange.endLine) continue;
+          if (rangeContains(candidate.enclosingRange, occRange)) {
+            owner = candidate.nodeId;
+            break;
+          }
+        }
+      }
       if (!owner) continue;
       const baseRelationKind = source && lineStarts && isInstantiationOccurrence(source, lineStarts, occurrence.range)
         ? "instantiates"
@@ -1855,6 +1932,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   for (const name of omittedUnresolvedSites.values()) {
     unresolvedCounts.set(name, (unresolvedCounts.get(name) ?? 0) + 1);
   }
+  const finalizedRelations = finalizeRelations(relations);
   const snapshot: CodeGraphSnapshot = {
     schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
     projectId: input.projectId,
@@ -1862,7 +1940,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     indexedAt: input.indexedAt,
     nodes: [...nodeBySymbol.values(), ...registrationNodes, ...externalNodeBySymbol.values(),
       ...phpSyntheticFileNodes.values(), ...phpAnonymousNodes.values(), ...phpSyntaxOnlyFiles, ...phpSyntaxOnlyNodes],
-    relations: [...relations.values()],
+    relations: finalizedRelations,
     ...(providerId === "scip-php" ? {
       unresolvedPhpMethodCalls: [...unresolvedCounts].sort(([a], [b]) => a.localeCompare(b))
         .map(([name, count]) => ({ name, count })),

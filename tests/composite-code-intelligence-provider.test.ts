@@ -294,3 +294,28 @@ test("PHP semantic provider failure never returns a successful file-only graph o
   assert.equal(service.getCached(request.projectId)?.graph, lastGood,
     "failed PHP refresh cannot replace the last successful Code Map cache");
 });
+
+test("composite shares precomputed inventoryFiles across child providers without redundant walks", async () => {
+  let listCalls = 0;
+  const countingInventory = {
+    async listFiles() {
+      listCalls++;
+      return [{ path: "src/app.ts", language: "typescript" }, { path: "README.md" }];
+    },
+  };
+  let observedInventoryLength: number | undefined;
+  const child: CodeIntelligenceProvider = {
+    providerId: "scip-typescript",
+    languages: ["typescript"],
+    fidelity: "semantic-call",
+    capabilities: { incrementalIndexing: false, impactAnalysis: false, callTrace: true },
+    async indexProject(req) {
+      observedInventoryLength = req.inventoryFiles?.length;
+      return { ...tsGraph(), nodes: [], relations: [] };
+    },
+  };
+  const composed = new CompositeCodeIntelligenceProvider([child], countingInventory);
+  await composed.indexProject(request);
+  assert.equal(listCalls, 1);
+  assert.equal(observedInventoryLength, 2);
+});

@@ -345,7 +345,8 @@ async function writeJavaScriptOverlayProject(
   request: CodeIndexRequest,
 ): Promise<string | undefined> {
   if (!existsSync(request.rootPath)) return undefined;
-  const inventory = await new FileSystemCodeFileInventory().listFiles(request.rootPath);
+  const inventory = request.inventoryFiles
+    ?? await new FileSystemCodeFileInventory().listFiles(request.rootPath);
   const files = inventory
     .filter((entry) => (!request.baselinePaths || request.baselinePaths.has(entry.path))
       && inferCodeLanguageFromPath(entry.path) === "javascript")
@@ -409,6 +410,64 @@ export class ScipTypeScriptCodeIntelligenceProvider implements CodeIntelligenceP
     this.#indexReader = options.indexReader ?? new BundledScipIndexReader();
     this.#graphLoader = options.graphLoader ?? (options.indexReader ? undefined : new WorkerScipGraphLoader());
     this.#now = options.now ?? (() => new Date().toISOString());
+  }
+
+  async indexIncremental(
+    request: CodeIndexRequest,
+    baseline: CodeGraphSnapshot,
+    changes: readonly import("../../application/code-intelligence.js").CodeFileChange[],
+  ): Promise<CodeGraphSnapshot | null> {
+    const baselineRun = baseline.providerRuns?.find((run) => run.providerId === this.providerId);
+    if (!baselineRun?.nativeArtifactSha256) return null;
+    if (!request.rootPath.trim()) throw new Error("SCIP rootPath must not be empty");
+    const outputDirectory = indexDirectory(this.#storageRoot, request);
+    const indexPath = join(outputDirectory, "index.scip");
+    mkdirSync(dirname(indexPath), { recursive: true });
+    const previousArtifactSha256 = scipArtifactSha256(indexPath);
+    const javascriptOverlayProject = await measureCodeMapIndexStage("file_inventory",
+      () => writeJavaScriptOverlayProject(outputDirectory, request));
+    const projectArgs = javascriptOverlayProject ? [".", javascriptOverlayProject] : [];
+
+    await measureCodeMapIndexStage("external_indexer", () => observeCodeMapIndexer({
+      providerId: this.providerId,
+      configuredExecutable: this.#indexerExecutable,
+      invokedExecutable: this.#indexerExecutable,
+      source: process.env.QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE?.trim() ? "environment" : "bundled",
+    }, () => this.#runner.run(this.#indexerExecutable,
+      ["index", "--output", indexPath, ...projectArgs], { cwd: request.rootPath })));
+    const indexedAt = this.#now();
+    const indexArtifactSha256 = scipArtifactSha256(indexPath);
+    recordCodeMapIndexArtifact(this.providerId, {
+      ...(indexArtifactSha256 ? { artifactBytes: statSync(indexPath).size } : {}),
+      ...(indexArtifactSha256 ? { artifactSha256: indexArtifactSha256 } : {}),
+      ...(previousArtifactSha256 && indexArtifactSha256
+        ? { artifactUnchanged: previousArtifactSha256 === indexArtifactSha256 } : {}),
+    });
+    // When scip-typescript emits the exact same index.scip artifact bytes as the
+    // baseline run and none of the changed paths are indexed baseline files (e.g.,
+    // edits outside tsconfig scope), skip protobuf decoding and graph normalization.
+    if (indexArtifactSha256 && indexArtifactSha256 === baselineRun.nativeArtifactSha256) {
+      const baselinePaths = new Set(
+        baseline.nodes.map((node) => node.location?.path).filter((path): path is string => Boolean(path)),
+      );
+      if (!changes.some((change) => baselinePaths.has(change.path))) {
+        return baseline;
+      }
+    }
+    if (this.#graphLoader) {
+      return await this.#graphLoader.load({ indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256 });
+    }
+    const index = await this.#indexReader.read(indexPath);
+    return normalizeScipGraph({
+      projectId: request.projectId,
+      rootPath: request.rootPath,
+      indexedAt,
+      index,
+      sourceTextByPath: readIndexedSourceText(request.rootPath, index),
+      ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
+      providerId: this.providerId,
+      indexArtifactSha256,
+    });
   }
 
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {

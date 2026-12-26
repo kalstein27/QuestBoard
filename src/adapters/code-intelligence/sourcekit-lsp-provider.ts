@@ -90,14 +90,41 @@ function currentSwiftCalleeLabels(source: SwiftSource | null, callee: CodeNode):
   return labels;
 }
 
-function functionName(name: string): string | null {
+function functionName(name: string, kind?: number): string | null {
   // Accessors, operators and SDK declarations are not modeled as function-to-function calls.
-  return name.match(/(?:^|\.)([A-Za-z_][A-Za-z_0-9]*)\s*\(/)?.[1] ?? null;
+  const fn = name.match(/(?:^|\.)([A-Za-z_][A-Za-z_0-9]*)\s*\(/)?.[1];
+  if (fn) return fn;
+  if (kind === 7 && /(?:^|\.)body$/.test(name)) return "body";
+  return null;
 }
 
-function sourcePosition(source: SwiftSource, name: string, start: Position): Position | null {
+/** Verify a current-source SwiftUI computed `var body: ... { ... }` declaration. */
+function isComputedSwiftBody(source: SwiftSource, start: Position): Position | null {
   if (!Number.isInteger(start.line) || !Number.isInteger(start.character)
     || start.line < 0 || start.character < 0) return null;
+  const line = source.lines[start.line];
+  if (!line || line.trimStart().startsWith("//")) return null;
+  const match = /\bvar\s+body\b/.exec(line);
+  if (!match) return null;
+  const column = match.index + match[0].lastIndexOf("body");
+  if (Math.abs(column - start.character) > 2) return null;
+  const lookahead = source.lines.slice(start.line, start.line + 4).join("\n").slice(column + 4);
+  // Require a type annotation and body block `{` before any `=` or `;`, excluding `{ get }` protocol stubs.
+  const colonIdx = lookahead.indexOf(":");
+  if (colonIdx < 0 || colonIdx > 80) return null;
+  const afterColon = lookahead.slice(colonIdx + 1);
+  const braceIdx = afterColon.indexOf("{");
+  if (braceIdx < 0 || braceIdx > 200) return null;
+  const beforeBrace = afterColon.slice(0, braceIdx);
+  if (/[=;]/.test(beforeBrace)) return null;
+  if (/^\{\s*(?:get|set)(?:\s+(?:get|set))?\s*\}/.test(afterColon.slice(braceIdx))) return null;
+  return { line: start.line, character: column };
+}
+
+function sourcePosition(source: SwiftSource, name: string, start: Position, kind?: number): Position | null {
+  if (!Number.isInteger(start.line) || !Number.isInteger(start.character)
+    || start.line < 0 || start.character < 0) return null;
+  if (kind === 7 && name === "body") return isComputedSwiftBody(source, start);
   const candidates = source.declarations.filter((decl) => decl.name === name);
   const atLine = candidates.filter((decl) => decl.line === start.line + 1);
   // Prefer current-source syntax anchors. Never guess between overloads in the same file.
@@ -127,9 +154,9 @@ type BodyScan = { sites: InvocationSite[]; declarations: Position[]; filterName?
 
 /** Current-source body boundary, never a source of semantic call edges. */
 function swiftFunctionBodyEnd(source: SwiftSource, startLine: number, startColumn: number,
-  scan?: BodyScan): Position | null {
+  scan?: BodyScan, allowNoParameters = false): Position | null {
   let parameterDepth = 0;
-  let sawParameters = false;
+  let sawParameters = allowNoParameters;
   let inBody = false;
   let braceDepth = 0;
   let commentDepth = 0;
@@ -351,6 +378,61 @@ function verifiedCallRange(
   return null;
 }
 
+/**
+ * Inspect Xcode's Index.noindex/DataStore/v5/units directory once per indexing
+ * pass to distinguish unbuilt targets (`not_in_build_index`) from files edited
+ * after the last compiler build (`compiler_index_stale`).
+ */
+async function readXcodeUnitMtimes(rootPath: string): Promise<Map<string, number> | undefined> {
+  try {
+    const raw = JSON.parse(await readFile(join(rootPath, "buildServer.json"), "utf8")) as {
+      indexStorePath?: unknown;
+      build_root?: unknown;
+    };
+    const storePath = typeof raw.indexStorePath === "string" && raw.indexStorePath.trim()
+      ? raw.indexStorePath.trim()
+      : typeof raw.build_root === "string" && raw.build_root.trim()
+        ? join(raw.build_root.trim(), "Index.noindex", "DataStore")
+        : undefined;
+    if (!storePath) return undefined;
+    const unitsDir = join(storePath, "v5", "units");
+    const names = await readdir(unitsDir);
+    const mtimes = new Map<string, number>();
+    await Promise.all(names.map(async (name) => {
+      if (name.includes(".pcm-")) return;
+      const match = /^(.+?)(?:\.swift)?\.o-[A-Za-z0-9]+$/.exec(name);
+      if (!match) return;
+      const stem = match[1]!;
+      try {
+        const info = await stat(join(unitsDir, name));
+        const prior = mtimes.get(stem) ?? 0;
+        if (info.mtimeMs > prior) mtimes.set(stem, info.mtimeMs);
+      } catch { /* ignore disappearing unit files */ }
+    }));
+    return mtimes.size > 0 ? mtimes : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function classifySwiftPreparationGap(
+  filePath: string,
+  filePrepared: number,
+  sourceMtimeMs: number | undefined,
+  unitMtimes: ReadonlyMap<string, number> | undefined,
+): "call_hierarchy_unavailable" | "not_in_build_index" | "compiler_index_stale" {
+  if (!unitMtimes) return "call_hierarchy_unavailable";
+  const stem = basename(filePath, ".swift");
+  const unitMtimeMs = unitMtimes.get(stem);
+  if (unitMtimeMs === undefined) {
+    return filePrepared === 0 ? "not_in_build_index" : "call_hierarchy_unavailable";
+  }
+  if (sourceMtimeMs !== undefined && sourceMtimeMs > unitMtimeMs + 1000) {
+    return "compiler_index_stale";
+  }
+  return "call_hierarchy_unavailable";
+}
+
 function semanticIndexFailure(cause: unknown): Error & { code: string } {
   const error = new Error("SourceKit-LSP semantic indexing failed; preserving last-good snapshot", {
     cause,
@@ -378,6 +460,49 @@ function localSwiftPath(rootPath: string, uri: string, sourceRootAlias?: string)
     ? local.split(sep).join("/") : null;
 }
 
+function swiftSymbolBodySlice(
+  source: SwiftSource,
+  startLine: number,
+  startColumn: number,
+  allowNoParameters = false,
+): { bodyEnd: Position; text: string } | null {
+  const bodyEnd = swiftFunctionBodyEnd(source, startLine, startColumn, undefined, allowNoParameters);
+  if (!bodyEnd) return null;
+  const startRow = startLine - 1;
+  const endRow = bodyEnd.line - 1;
+  if (startRow < 0 || endRow >= source.lines.length || endRow < startRow) return null;
+  if (startRow === endRow) {
+    return { bodyEnd, text: source.lines[startRow]!.slice(startColumn - 1, bodyEnd.character + 1) };
+  }
+  const parts = [source.lines[startRow]!.slice(startColumn - 1)];
+  for (let row = startRow + 1; row < endRow; row++) parts.push(source.lines[row]!);
+  parts.push(source.lines[endRow]!.slice(0, bodyEnd.character + 1));
+  return { bodyEnd, text: parts.join("\n") };
+}
+
+function swiftSymbolFingerprint(bodyText: string): string {
+  return createHash("sha256").update(bodyText).digest("hex").slice(0, 16);
+}
+
+function baselineSignatureMatchesMethod(
+  baselineSignature: string | undefined,
+  method: { name: string; signature?: string; ownerPath?: string },
+): boolean {
+  if (!baselineSignature) return false;
+  if (method.signature && method.ownerPath) {
+    const suffix = "." + method.signature;
+    if (baselineSignature.endsWith(suffix)) {
+      const actualOwner = baselineSignature.slice(0, -suffix.length);
+      return actualOwner === method.ownerPath || actualOwner.endsWith("." + method.ownerPath);
+    }
+    return false;
+  }
+  if (method.signature) {
+    return baselineSignature === method.signature || baselineSignature.endsWith("." + method.signature);
+  }
+  return baselineSignature === method.name || baselineSignature.startsWith(method.name + "(");
+}
+
 async function nodeForItem(
   rootPath: string, item: HierarchyItem,
   loadSource: (path: string) => Promise<SwiftSource | null>,
@@ -385,11 +510,11 @@ async function nodeForItem(
 ): Promise<CodeNode | null> {
   const path = localSwiftPath(rootPath, item.uri, sourceRootAlias);
   if (!path || !item.selectionRange?.start) return null;
-  const name = functionName(item.name);
+  const name = functionName(item.name, item.kind);
   if (!name) return null;
   const source = await loadSource(path);
   if (!source) return null;
-  const start = sourcePosition(source, name, item.selectionRange.start);
+  const start = sourcePosition(source, name, item.selectionRange.start, item.kind);
   // Stale/ambiguous LSP coordinates are not trusted semantic declarations.
   if (!start) return null;
   const location: CodeSourceLocation = {
@@ -414,26 +539,32 @@ function methodPositions(symbols: readonly DocumentSymbol[], source: SwiftSource
   positions: {
     name: string; position: Position; currentPosition?: Position;
     signature?: string; ownerPath?: string; ambiguousSignature?: boolean;
+    isComputedProperty?: boolean;
   }[];
   missingPositions: number;
 } {
   const positions: {
     name: string; position: Position; currentPosition?: Position;
     signature?: string; ownerPath?: string; ambiguousSignature?: boolean;
+    isComputedProperty?: boolean;
   }[] = [];
   let missingPositions = 0;
   const currentPositions = new Set<string>();
   const visit = (symbol: DocumentSymbol, owners: readonly string[] = []) => {
-    if (symbol.kind === 6 || symbol.kind === 12) {
-      const name = functionName(symbol.name);
+    const isComputedBody = symbol.kind === 7 && symbol.name === "body"
+      && symbol.selectionRange?.start !== undefined
+      && Boolean(isComputedSwiftBody(source, symbol.selectionRange.start));
+    if (symbol.kind === 6 || symbol.kind === 12 || isComputedBody) {
+      const name = functionName(symbol.name, symbol.kind);
       const current = name && symbol.selectionRange?.start
-        ? sourcePosition(source, name, symbol.selectionRange.start) : null;
+        ? sourcePosition(source, name, symbol.selectionRange.start, symbol.kind) : null;
       if (current && name) {
         // Query SourceKit at its own documentSymbol coordinates. The current
         // source anchor is for identity/evidence only, not for LSP requests.
         positions.push({
           name, position: symbol.selectionRange.start, currentPosition: current,
           signature: symbol.name, ...(owners.length ? { ownerPath: owners.join(".") } : {}),
+          ...(isComputedBody ? { isComputedProperty: true } : {}),
         });
         currentPositions.add(`${current.line}:${current.character}`);
       }
@@ -759,6 +890,17 @@ async function recoverLocalCalls(
   }
 }
 
+interface SwiftIntraFileReuseContext {
+  baselineNodesByPath: ReadonlyMap<string, readonly CodeNode[]>;
+  baselineNodesById: ReadonlyMap<string, CodeNode>;
+  baselineCallsByCallerId: ReadonlyMap<string, readonly CodeRelation[]>;
+  baselineFingerprints: Readonly<Record<string, string>>;
+  cleanBaselinePaths: ReadonlySet<string>;
+  changedOrDeletedPaths: ReadonlySet<string>;
+  changedSymbolNamesByPath: ReadonlyMap<string, ReadonlySet<string>>;
+  lspStats: { queried: number; prepared: number };
+}
+
 export interface SourceKitLspProviderOptions {
   executable?: string;
   inventory?: CodeFileInventory;
@@ -783,6 +925,8 @@ export interface SourceKitLspProviderOptions {
   sourceRootAlias?: string;
   /** Internal flag for incremental passes that touch only unbuilt Swift files. */
   allowZeroOwners?: boolean;
+  /** Internal baseline context enabling intra-file unchanged-function reuse. */
+  intraFileReuse?: SwiftIntraFileReuseContext;
   onFileResult?: (result: {
     path: string; indexed: boolean; reason?: string;
     discoveredFunctions?: number; preparedFunctions?: number; resolvedFunctions?: number;
@@ -798,10 +942,15 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
 
   constructor(options: SourceKitLspProviderOptions = {}) { this.#options = options; }
 
+  async #listFiles(root: string, request: CodeIndexRequest) {
+    if (this.#options.inventory) return this.#options.inventory.listFiles(root);
+    if (request.inventoryFiles) return request.inventoryFiles;
+    return new FileSystemCodeFileInventory().listFiles(root);
+  }
+
   async #indexWithSupplementalBuilds(request: CodeIndexRequest, budget: LocalDefinitionBudget): Promise<CodeGraphSnapshot> {
     const root = await realpath(resolve(request.rootPath));
-    const files = scopedCodeMapFiles(await (this.#options.inventory ?? new FileSystemCodeFileInventory())
-      .listFiles(root), request).filter(file =>
+    const files = scopedCodeMapFiles(await this.#listFiles(root, request), request).filter(file =>
         file.path.endsWith(".swift") && (!request.baselinePaths || request.baselinePaths.has(file.path)))
       .sort((a, b) => a.path.localeCompare(b.path));
     const contexts = this.#options.supplementalBuilds ?? [];
@@ -829,20 +978,23 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const childOptions: SourceKitLspProviderOptions = { ...this.#options, maxFiles };
     delete childOptions.supplementalBuilds;
     delete childOptions.supplementalFileLimits;
-    const graphs: CodeGraphSnapshot[] = [];
-    if (primary.length) {
-      graphs.push(await new SourceKitLspProvider({
-        ...childOptions, inventory: { listFiles: async () => primary },
-      }).#indexProject(request, budget));
-    }
-    for (let i = 0; i < contexts.length; i++) {
-      const assigned = groups[i]!;
-      if (!assigned.length) continue;
+    const totalMaxFunctions = this.#options.maxFunctions ?? DEFAULT_SOURCEKIT_MAX_FUNCTIONS;
+    const activeContextCount = (primary.length ? 1 : 0) + groups.filter((group) => group.length > 0).length;
+    const perContextBudget = (): LocalDefinitionBudget => ({
+      remaining: Math.max(0, Math.ceil(budget.remaining / Math.max(1, activeContextCount))),
+      remainingMs: budget.remainingMs,
+    });
+    const runPrimary = async (): Promise<CodeGraphSnapshot> => new SourceKitLspProvider({
+      ...childOptions, maxFunctions: totalMaxFunctions, inventory: { listFiles: async () => primary },
+    }).#indexProject(request, perContextBudget());
+
+    const runSupplemental = async (index: number): Promise<CodeGraphSnapshot> => {
+      const assigned = groups[index]!;
       const workspace = await mkdtemp(join(tmpdir(), "questboard-swift-context-"));
       try {
         // The Xcode build server is scheme-scoped. Never replace the primary
         // project's buildServer.json or compiler-index cache.
-        const context = contexts[i]!;
+        const context = contexts[index]!;
         const logRoot = await realpath(resolve(root, context.logsPath));
         const logDirectory = (await stat(logRoot)).isDirectory();
         const buildLogs = logDirectory ? logRoot : dirname(logRoot);
@@ -876,37 +1028,69 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           path, time: (await stat(path)).mtimeMs,
         })));
         byNewest.sort((a, b) => b.time - a.time);
-        let found = false;
-        for (const { path } of byNewest.slice(0, 8)) {
+        const assignedRealPaths = new Set(await Promise.all(assigned.map(async (file) => {
+          try { return await realpath(join(root, file.path)); } catch { return join(root, file.path); }
+        })));
+        const mergedByKey = new Map<string, unknown>();
+        const coveredAssigned = new Set<string>();
+        for (const [logIdx, { path }] of byNewest.slice(0, 8).entries()) {
+          const outPath = join(workspace, `.compile.${logIdx}`);
           try {
             await promisify(execFile)(this.#options.buildServerExecutable ?? "xcode-build-server",
-              ["parse", "-l", path, "-o", join(workspace, ".compile")],
+              ["parse", "-l", path, "-o", outPath],
               { timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
-            const entries = JSON.parse(await readFile(join(workspace, ".compile"), "utf8")) as unknown;
-            if (Array.isArray(entries) && entries.length > 0) { found = true; break; }
+            const entries = JSON.parse(await readFile(outPath, "utf8")) as unknown;
+            if (!Array.isArray(entries) || entries.length === 0) continue;
+            for (const entry of entries) {
+              const fileField = entry && typeof entry === "object" && typeof (entry as { file?: unknown }).file === "string"
+                ? (entry as { file: string }).file
+                : undefined;
+              let key = fileField ?? JSON.stringify(entry);
+              if (fileField) {
+                try { key = await realpath(fileField); } catch { /* keep raw fileField */ }
+                if (assignedRealPaths.has(key)) coveredAssigned.add(key);
+              }
+              if (!mergedByKey.has(key)) mergedByKey.set(key, entry);
+            }
+            // Stop as soon as every assigned Swift file has compiler flags (or when
+            // entries don't carry explicit per-file paths, e.g. minimal fixtures).
+            if (coveredAssigned.size >= assignedRealPaths.size
+              || entries.every((e) => !e || typeof e !== "object" || typeof (e as { file?: unknown }).file !== "string")) {
+              break;
+            }
           } catch { /* Try an earlier completed Xcode build log. */ }
+          finally { await rm(outPath, { force: true }); }
         }
-        if (!found) throw new Error("No usable supplemental Swift compiler commands");
+        if (mergedByKey.size === 0) throw new Error("No usable supplemental Swift compiler commands");
+        await writeFile(join(workspace, ".compile"), JSON.stringify([...mergedByKey.values()]));
         for (const file of assigned) {
           const original = await realpath(join(root, file.path));
           const alias = await realpath(join(workspace, file.path));
           if (original !== alias) throw new Error("Supplemental Swift source is not an exact alias");
         }
-        const used = graphs.reduce((sum, graph) =>
-          sum + (graph.coverage?.languages.find(l => l.language === "swift")
-            ?.semanticFunctionDiagnostics?.attemptedCount ?? 0), 0);
-        const remaining = (this.#options.maxFunctions ?? DEFAULT_SOURCEKIT_MAX_FUNCTIONS) - used;
-        if (remaining <= 0) throw new Error("Supplemental Swift contexts exceed the function budget");
-        graphs.push(await new SourceKitLspProvider({
-          ...childOptions, maxFunctions: remaining,
+        return await new SourceKitLspProvider({
+          ...childOptions, maxFunctions: totalMaxFunctions,
           sourceRootAlias: root,
           inventory: { listFiles: async () => assigned },
-        }).#indexProject({ ...request, rootPath: workspace }, budget));
+        }).#indexProject({ ...request, rootPath: workspace }, perContextBudget());
       } catch (error) {
         throw semanticIndexFailure(error);
       } finally {
         await rm(workspace, { recursive: true, force: true });
       }
+    };
+
+    const tasks: Promise<CodeGraphSnapshot>[] = [];
+    if (primary.length) tasks.push(runPrimary());
+    for (let i = 0; i < contexts.length; i++) {
+      if (groups[i]!.length) tasks.push(runSupplemental(i));
+    }
+    const graphs = await Promise.all(tasks);
+    const totalAttempted = graphs.reduce((sum, graph) =>
+      sum + (graph.coverage?.languages.find((lang) => lang.language === "swift")
+        ?.semanticFunctionDiagnostics?.attemptedCount ?? 0), 0);
+    if (totalAttempted > totalMaxFunctions) {
+      throw semanticIndexFailure(new Error("Supplemental Swift contexts exceed the function budget"));
     }
     const nodes = new Map<string, CodeNode>();
     const relations = new Map<string, CodeRelation>();
@@ -931,6 +1115,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const failures = new Map<string, number>();
     const gaps = new Map<string, number>();
     const unindexedFileReasons: Record<string, string> = {};
+    const symbolFingerprints: Record<string, string> = {};
     for (const lang of swift) {
       for (const item of lang?.semanticFunctionDiagnostics?.rejectedEvidenceReasons ?? [])
         reasons.set(item.reason, (reasons.get(item.reason) ?? 0) + item.rangeCount);
@@ -939,6 +1124,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
       for (const item of lang?.semanticFileGapReasons ?? [])
         gaps.set(item.reason, (gaps.get(item.reason) ?? 0) + item.fileCount);
       Object.assign(unindexedFileReasons, lang?.semanticUnindexedFileReasons ?? {});
+      Object.assign(symbolFingerprints, lang?.semanticSymbolFingerprints ?? {});
     }
     const indexed = swift.reduce((sum, lang) => sum + (lang?.semanticIndexedFileCount ?? 0), 0);
     const degraded = indexed < files.length;
@@ -973,6 +1159,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
           semanticUnindexedFileReasons: unindexedFileReasons,
+          ...(Object.keys(symbolFingerprints).length ? { semanticSymbolFingerprints: symbolFingerprints } : {}),
           fidelity: "semantic-call", providerIds: [PROVIDER_ID], degraded,
         }],
       },
@@ -994,7 +1181,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
 
     const root = await realpath(resolve(request.rootPath));
     const allSwiftFiles = scopedCodeMapFiles(
-      await (this.#options.inventory ?? new FileSystemCodeFileInventory()).listFiles(root),
+      await this.#listFiles(root, request),
       request,
     ).filter((file) => file.path.endsWith(".swift") && (!request.baselinePaths || request.baselinePaths.has(file.path)))
       .sort((a, b) => a.path.localeCompare(b.path));
@@ -1032,19 +1219,78 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
 
     const reparseFiles = allSwiftFiles.filter((file) => reparsePaths.has(file.path));
     const prevUnindexed = prevSwift.semanticUnindexedFileReasons;
+    const prevFingerprints = prevSwift.semanticSymbolFingerprints;
     const expectsIndexedOwner = [...reparsePaths].some((p) => !addedPaths.has(p) && prevUnindexed[p] === undefined);
+
+    let intraFileReuse: SwiftIntraFileReuseContext | undefined;
+    if (reparseFiles.length > 0 && prevFingerprints && Object.keys(prevFingerprints).length > 0) {
+      const baselineNodesByPath = new Map<string, CodeNode[]>();
+      const baselineNodesById = new Map<string, CodeNode>();
+      for (const node of baseline.nodes) {
+        baselineNodesById.set(node.id, node);
+        const path = node.location?.path;
+        if (!path) continue;
+        const bucket = baselineNodesByPath.get(path) ?? [];
+        bucket.push(node);
+        baselineNodesByPath.set(path, bucket);
+      }
+      const baselineCallsByCallerId = new Map<string, CodeRelation[]>();
+      for (const relation of baseline.relations) {
+        if (relation.kind !== "calls") continue;
+        const bucket = baselineCallsByCallerId.get(relation.from) ?? [];
+        bucket.push(relation);
+        baselineCallsByCallerId.set(relation.from, bucket);
+      }
+      const cleanBaselinePaths = new Set<string>();
+      for (const file of reparseFiles) {
+        if (!addedPaths.has(file.path) && prevUnindexed[file.path] === undefined) {
+          cleanBaselinePaths.add(file.path);
+        }
+      }
+      // Conservative cross-file shadowing guard: per changed/added/deleted file,
+      // collect symbol names declared in that file so other files mentioning them
+      // are re-queried without invalidating unchanged siblings inside the same file.
+      const changedSymbolNamesByPath = new Map<string, Set<string>>();
+      for (const path of changedTargets) {
+        const names = changedSymbolNamesByPath.get(path) ?? new Set<string>();
+        for (const node of baselineNodesByPath.get(path) ?? []) names.add(node.name);
+        changedSymbolNamesByPath.set(path, names);
+      }
+      for (const path of [...modifiedPaths, ...addedPaths]) {
+        if (!allSwiftSet.has(path)) continue;
+        try {
+          const text = await readFile(resolve(root, path), "utf8");
+          const names = changedSymbolNamesByPath.get(path) ?? new Set<string>();
+          for (const decl of swiftSourceFunctionDeclarations(text)) names.add(decl.name);
+          changedSymbolNamesByPath.set(path, names);
+        } catch { /* unreadable file will be handled normally */ }
+      }
+      if (cleanBaselinePaths.size > 0) {
+        intraFileReuse = {
+          baselineNodesByPath,
+          baselineNodesById,
+          baselineCallsByCallerId,
+          baselineFingerprints: prevFingerprints,
+          cleanBaselinePaths,
+          changedOrDeletedPaths: changedTargets,
+          changedSymbolNamesByPath,
+          lspStats: { queried: 0, prepared: 0 },
+        };
+      }
+    }
 
     let deltaGraph: CodeGraphSnapshot | undefined;
     if (reparseFiles.length > 0) {
       deltaGraph = await new SourceKitLspProvider({
         ...this.#options,
         allowZeroOwners: true,
+        ...(intraFileReuse ? { intraFileReuse } : {}),
         inventory: { listFiles: async () => reparseFiles },
       }).indexProject(request);
       const deltaDiag = deltaGraph.coverage?.languages.find((lang) => lang.language === "swift")?.semanticFunctionDiagnostics;
-      const deltaPrepared = deltaDiag?.preparedCount ?? 0;
-      const deltaAttempted = deltaDiag?.attemptedCount ?? 0;
-      if (expectsIndexedOwner && deltaPrepared === 0 && deltaAttempted > 0) {
+      const lspQueried = intraFileReuse ? intraFileReuse.lspStats.queried : (deltaDiag?.attemptedCount ?? 0);
+      const lspPrepared = intraFileReuse ? intraFileReuse.lspStats.prepared : (deltaDiag?.preparedCount ?? 0);
+      if (expectsIndexedOwner && lspPrepared === 0 && lspQueried > 0) {
         // Distinguish a genuinely broken Xcode build index from locally edited /
         // not-yet-rebuilt files by probing one unchanged previously-indexed file.
         const indexedBaselinePaths = new Set(
@@ -1102,6 +1348,16 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     for (const [path, reason] of Object.entries(deltaSwift?.semanticUnindexedFileReasons ?? {})) {
       if (allSwiftSet.has(path)) mergedUnindexed[path] = reason;
     }
+    const mergedFingerprints: Record<string, string> = {};
+    for (const [nodeId, hash] of Object.entries(prevFingerprints ?? {})) {
+      const path = nodePath.get(nodeId);
+      if (mergedNodes.has(nodeId) && (!path || !dropPaths.has(path))) {
+        mergedFingerprints[nodeId] = hash;
+      }
+    }
+    for (const [nodeId, hash] of Object.entries(deltaSwift?.semanticSymbolFingerprints ?? {})) {
+      if (mergedNodes.has(nodeId)) mergedFingerprints[nodeId] = hash;
+    }
     const gapCounts = new Map<string, number>();
     for (const reason of Object.values(mergedUnindexed)) {
       gapCounts.set(reason, (gapCounts.get(reason) ?? 0) + 1);
@@ -1134,6 +1390,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
           semanticUnindexedFileReasons: mergedUnindexed,
+          ...(Object.keys(mergedFingerprints).length ? { semanticSymbolFingerprints: mergedFingerprints } : {}),
           fidelity: "semantic-call",
           providerIds: [PROVIDER_ID],
           degraded,
@@ -1155,8 +1412,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     if (this.#options.supplementalBuilds?.length)
       return this.#indexWithSupplementalBuilds(request, budget);
     let rootPath = resolve(request.rootPath);
-    const swiftFiles = scopedCodeMapFiles(await (this.#options.inventory ?? new FileSystemCodeFileInventory())
-      .listFiles(rootPath), request).filter((entry) =>
+    const swiftFiles = scopedCodeMapFiles(await this.#listFiles(rootPath, request), request).filter((entry) =>
         entry.path.endsWith(".swift") && (!request.baselinePaths || request.baselinePaths.has(entry.path)))
       .sort((a, b) => a.path.localeCompare(b.path));
     const nodes = new Map<string, CodeNode>();
@@ -1185,10 +1441,13 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const reported = new Set<string>();
     const gapCounts = new Map<string, number>();
     const unindexedFileReasons: Record<string, string> = {};
+    const symbolFingerprints: Record<string, string> = {};
+    const reuse = this.#options.intraFileReuse;
     const boundedReasons = new Set([
       "invalid_project_path", "file_size_or_content_limit", "file_read_unavailable",
       "document_symbols_unavailable", "document_symbol_positions_unavailable", "function_limit",
-      "call_hierarchy_unavailable", "outgoing_calls_unavailable", "source_evidence_mismatch", "file_limit",
+      "call_hierarchy_unavailable", "not_in_build_index", "compiler_index_stale",
+      "outgoing_calls_unavailable", "source_evidence_mismatch", "file_limit",
     ]);
     const observe = (result: Parameters<NonNullable<SourceKitLspProviderOptions["onFileResult"]>>[0]) => {
       reported.add(result.path);
@@ -1221,6 +1480,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           new Error("Swift semantic indexing requires a project-local Xcode BSP buildServer.json"),
         );
       }
+      const unitMtimes = await readXcodeUnitMtimes(rootPath);
       const executable = this.#options.executable ?? "/usr/bin/xcrun";
       let client = new LspSession(rootPath, executable);
       let consecutiveTimeouts = 0;
@@ -1234,7 +1494,10 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             continue;
           }
           let source: string;
+          let sourceMtimeMs: number | undefined;
           try {
+            const info = await stat(abs);
+            sourceMtimeMs = info.mtimeMs;
             source = await readFile(abs, "utf8");
             if (Buffer.byteLength(source) > maxFileBytes || source.includes("\0")) {
               observe({ path: file.path, indexed: false, reason: "file_size_or_content_limit" });
@@ -1267,7 +1530,10 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           const deferredEmpty: typeof methods = [];
           const runMethod = async (method: (typeof methods)[number], isFirstPass: boolean): Promise<void> => {
             const { name: queriedName, position } = method;
-            if (isFirstPass) visitedFunctions++;
+            if (isFirstPass) {
+              visitedFunctions++;
+              if (reuse) reuse.lspStats.queried++;
+            }
             let functionFailure: string | null = "prepare_empty";
             for (let attempt = 0; attempt < 2; attempt++) {
               try {
@@ -1280,8 +1546,10 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
                 let outgoingResolved = true;
                 for (const item of prepared) {
                   const exactOwner = matchesQualifiedOwner(item, method);
+                  const openParen = item.name.indexOf("(");
+                  const qualifierHead = openParen >= 0 ? item.name.slice(0, openParen) : item.name;
                   const qualifiedButDifferentOwner = method.ownerPath
-                    && item.name.slice(0, item.name.indexOf("(")).includes(".")
+                    && qualifierHead.includes(".")
                     && !exactOwner;
                   if (qualifiedButDifferentOwner) continue;
                   // A stale SourceKit selection can overlap another same-named
@@ -1309,8 +1577,10 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
                   const fallbackEndLine = callerSource.declarations.find((decl) =>
                     decl.line > callerStartLine && decl.column <= caller.location!.startColumn!)?.line
                     ?? callerSource.lines.length + 1;
-                  const bodyEnd = swiftFunctionBodyEnd(callerSource, callerStartLine,
-                    caller.location!.startColumn!);
+                  const bodySlice = swiftSymbolBodySlice(callerSource, callerStartLine,
+                    caller.location!.startColumn!, method.isComputedProperty === true);
+                  const bodyEnd = bodySlice?.bodyEnd ?? null;
+                  if (bodySlice) symbolFingerprints[caller.id] = swiftSymbolFingerprint(bodySlice.text);
                   const callerEndLine = bodyEnd ? bodyEnd.line + 1 : fallbackEndLine;
                   // SourceKit can include calls lexically owned by a nested local
                   // function in the enclosing function's outgoingCall ranges.
@@ -1424,6 +1694,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
                 if (ownerFound) {
                   preparedFunctions++;
                   filePrepared++;
+                  if (reuse) reuse.lspStats.prepared++;
                   functionFailure = outgoingResolved ? null : "outgoing_unavailable";
                   if (outgoingResolved) {
                     fileResolved++;
@@ -1456,7 +1727,123 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
                 emptyLocalPositions.add(position.line + ":" + position.character);
             }
           };
-          for (const method of methods) await runMethod(method, true);
+          // Intra-file incremental reuse: for cleanly indexed baseline files,
+          // skip prepareCallHierarchy/outgoingCalls for methods whose normalized
+          // signature+body is unchanged and independent of modified symbols.
+          const reusedMatches = new Map<number, {
+            baselineNode: CodeNode;
+            reusedNode: CodeNode;
+            bodyHash: string;
+            bodyText: string;
+            deltaLine: number;
+          }>();
+          const fileIdRemap = new Map<string, string>();
+          if (reuse && reuse.cleanBaselinePaths.has(file.path) && symbols?.length
+            && missingPositions === 0 && count === positions.length) {
+            const baselineInFile = (reuse.baselineNodesByPath.get(file.path) ?? [])
+              .filter((node) => node.location?.startLine !== undefined && node.location?.startColumn !== undefined);
+            const candidateByMethod = new Map<number, { baselineNode: CodeNode; bodyHash: string; bodyText: string }>();
+            const claimCount = new Map<string, number>();
+            for (let i = 0; i < methods.length; i++) {
+              const m = methods[i]!;
+              const pos = m.currentPosition ?? m.position;
+              const slice = swiftSymbolBodySlice(currentSource, pos.line + 1, pos.character + 1, m.isComputedProperty === true);
+              if (!slice) continue;
+              const hash = swiftSymbolFingerprint(slice.text);
+              const matched = baselineInFile.filter((node) =>
+                node.name === m.name
+                && baselineSignatureMatchesMethod(node.signature, m)
+                && reuse.baselineFingerprints[node.id] === hash);
+              if (matched.length === 1) {
+                const baselineNode = matched[0]!;
+                candidateByMethod.set(i, { baselineNode, bodyHash: hash, bodyText: slice.text });
+                claimCount.set(baselineNode.id, (claimCount.get(baselineNode.id) ?? 0) + 1);
+              }
+            }
+            const uniqueMatched = new Map<number, { baselineNode: CodeNode; bodyHash: string; bodyText: string }>();
+            const matchedBaselineIds = new Set<string>();
+            for (const [i, match] of candidateByMethod) {
+              if (claimCount.get(match.baselineNode.id) === 1) {
+                uniqueMatched.set(i, match);
+                matchedBaselineIds.add(match.baselineNode.id);
+              }
+            }
+            const dirtyBaselineIds = new Set<string>(
+              baselineInFile.filter((n) => !matchedBaselineIds.has(n.id)).map((n) => n.id),
+            );
+            const localDirtyNames = new Set<string>();
+            for (let i = 0; i < methods.length; i++) {
+              if (!uniqueMatched.has(i)) localDirtyNames.add(methods[i]!.name);
+            }
+            for (const node of baselineInFile) {
+              if (dirtyBaselineIds.has(node.id)) localDirtyNames.add(node.name);
+            }
+            // Invalidate any matched method calling a dirty/changed target or mentioning a shadowed name.
+            const combinedDirtyNames = new Set<string>(localDirtyNames);
+            for (const [otherPath, names] of reuse.changedSymbolNamesByPath) {
+              if (otherPath === file.path) continue;
+              for (const name of names) combinedDirtyNames.add(name);
+            }
+            const dirtyNamePattern = combinedDirtyNames.size > 0 && combinedDirtyNames.size <= 256
+              ? new RegExp("\\b(?:" + [...combinedDirtyNames]
+                .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")\\b")
+              : null;
+            const tooManyDirtyNames = combinedDirtyNames.size > 256;
+            let changed = true;
+            while (changed) {
+              changed = false;
+              for (const [i, match] of [...uniqueMatched.entries()]) {
+                const calls = reuse.baselineCallsByCallerId.get(match.baselineNode.id) ?? [];
+                const callsDirty = calls.some((rel) => {
+                  const target = reuse.baselineNodesById.get(rel.to);
+                  const targetPath = target?.location?.path;
+                  if (!targetPath) return true;
+                  if (targetPath === file.path) return dirtyBaselineIds.has(rel.to);
+                  return reuse.changedOrDeletedPaths.has(targetPath);
+                });
+                const mentionsDirty = tooManyDirtyNames || (dirtyNamePattern !== null && dirtyNamePattern.test(match.bodyText));
+                if (callsDirty || mentionsDirty) {
+                  uniqueMatched.delete(i);
+                  dirtyBaselineIds.add(match.baselineNode.id);
+                  changed = true;
+                }
+              }
+            }
+            for (const [i, match] of uniqueMatched) {
+              const m = methods[i]!;
+              const pos = m.currentPosition ?? m.position;
+              const newStartLine = pos.line + 1;
+              const newStartColumn = pos.character + 1;
+              const deltaLine = newStartLine - match.baselineNode.location!.startLine!;
+              const canonicalIdentity = ["syntax-declaration", file.path, "function", m.name,
+                newStartLine, newStartColumn].join(":");
+              const reusedNode: CodeNode = {
+                ...match.baselineNode,
+                id: identity("node", canonicalIdentity),
+                canonicalIdentity,
+                location: { path: file.path, startLine: newStartLine, startColumn: newStartColumn },
+              };
+              reusedMatches.set(i, {
+                baselineNode: match.baselineNode,
+                reusedNode,
+                bodyHash: match.bodyHash,
+                bodyText: match.bodyText,
+                deltaLine,
+              });
+              fileIdRemap.set(match.baselineNode.id, reusedNode.id);
+              nodes.set(reusedNode.id, reusedNode);
+              symbolFingerprints[reusedNode.id] = match.bodyHash;
+              visitedFunctions++;
+              preparedFunctions++;
+              resolvedFunctions++;
+              filePrepared++;
+              fileResolved++;
+            }
+          }
+          for (let i = 0; i < methods.length; i++) {
+            if (reusedMatches.has(i)) continue;
+            await runMethod(methods[i]!, true);
+          }
           if (deferredEmpty.length) {
             if (filePrepared > 0) {
               for (const method of deferredEmpty) await runMethod(method, false);
@@ -1464,6 +1851,36 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
               for (const method of deferredEmpty) {
                 recordFunctionFailure(file.path, method.name, method.position.line + 1, "prepare_empty");
                 emptyLocalPositions.add(method.position.line + ":" + method.position.character);
+              }
+            }
+          }
+          if (reuse && reusedMatches.size > 0) {
+            for (const match of reusedMatches.values()) {
+              const outgoing = reuse.baselineCallsByCallerId.get(match.baselineNode.id) ?? [];
+              for (const rel of outgoing) {
+                const newFrom = match.reusedNode.id;
+                const newTo = fileIdRemap.get(rel.to) ?? rel.to;
+                const targetNode = nodes.get(newTo) ?? reuse.baselineNodesById.get(rel.to);
+                if (!targetNode) continue;
+                nodes.set(targetNode.id, targetNode);
+                const shiftedEvidence = rel.evidence?.map((ev) => ev.location.path === file.path
+                  ? {
+                      ...ev,
+                      location: {
+                        ...ev.location,
+                        ...(ev.location.startLine !== undefined ? { startLine: ev.location.startLine + match.deltaLine } : {}),
+                        ...(ev.location.endLine !== undefined ? { endLine: ev.location.endLine + match.deltaLine } : {}),
+                      },
+                    }
+                  : ev);
+                const newId = identity("relation", newFrom + ":calls:" + newTo);
+                relations.set(newId, {
+                  ...rel,
+                  id: newId,
+                  from: newFrom,
+                  to: newTo,
+                  ...(shiftedEvidence ? { evidence: shiftedEvidence } : {}),
+                });
               }
             }
           }
@@ -1475,7 +1892,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           const reason = symbols == null ? "document_symbols_unavailable"
             : missingPositions > 0 ? "document_symbol_positions_unavailable"
             : count !== positions.length ? "function_limit"
-            : filePrepared !== count ? "call_hierarchy_unavailable"
+            : filePrepared !== count ? classifySwiftPreparationGap(file.path, filePrepared, sourceMtimeMs, unitMtimes)
             : fileResolved !== count ? "outgoing_calls_unavailable"
             : rejectedEvidence > 0 ? "source_evidence_mismatch"
             : undefined;
@@ -1561,6 +1978,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
           semanticUnindexedFileReasons: unindexedFileReasons,
+          ...(Object.keys(symbolFingerprints).length ? { semanticSymbolFingerprints: symbolFingerprints } : {}),
           fidelity: "semantic-call", providerIds: [PROVIDER_ID],
           degraded: indexedFiles < swiftFiles.length,
         }],

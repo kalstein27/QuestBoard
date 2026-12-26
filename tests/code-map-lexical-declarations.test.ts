@@ -46,3 +46,35 @@ test("lexical source declarations produce source-located syntax containment with
     assert.equal(classifyCodeFileType("macos/App/Info.plist").type, "configuration_or_data");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("lexical source declarations align default size limit to 768 KiB and honor explicit maxSourceBytes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "qb-lexical-large-"));
+  try {
+    const padding = "// " + "x".repeat(120) + "\n";
+    const body = padding.repeat(4800) + "struct LargeView {}\nfunc renderLarge() {}\n";
+    assert.ok(Buffer.byteLength(body) > 512 * 1024 && Buffer.byteLength(body) < 768 * 1024);
+    writeFileSync(join(root, "LargeView.swift"), body);
+    const inventory = [{ path: "LargeView.swift", language: "swift" }];
+    const graph: CodeGraphSnapshot = {
+      schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+      projectId: "lexical-large",
+      rootPath: root,
+      indexedAt: "2026-12-25T00:00:00Z",
+      nodes: [{
+        id: "file-0",
+        kind: "file",
+        name: "LargeView.swift",
+        canonicalIdentity: "file:LargeView.swift",
+        language: "swift",
+        location: { path: "LargeView.swift" },
+      }],
+      relations: [],
+    };
+    const defaultResult = await addConservativeSourceDeclarations(graph, inventory, root);
+    const names = defaultResult.nodes.filter((n) => n.kind !== "file").map((n) => n.name).sort();
+    assert.deepEqual(names, ["LargeView", "renderLarge"]);
+
+    const cappedResult = await addConservativeSourceDeclarations(graph, inventory, root, 512 * 1024);
+    assert.equal(cappedResult.nodes.filter((n) => n.kind !== "file").length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

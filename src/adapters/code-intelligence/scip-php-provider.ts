@@ -189,10 +189,225 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     this.#now = options.now ?? (() => new Date().toISOString());
   }
 
+  async indexIncremental(
+    request: CodeIndexRequest,
+    baseline: CodeGraphSnapshot,
+    changes: readonly import("../../application/code-intelligence.js").CodeFileChange[],
+  ): Promise<CodeGraphSnapshot | null> {
+    const phpChanges = changes.filter((change) => inferCodeLanguageFromPath(change.path) === "php");
+    if (phpChanges.length === 0) return baseline;
+    const prevPhp = baseline.coverage?.languages.find((lang) => lang.language === "php");
+    if (!prevPhp || prevPhp.degraded || baseline.coverage?.degraded) return null;
+    if (prevPhp.semanticFileDiagnostics?.some((diag) => diag.reason === "scip_php_parse_failed")) return null;
+    if (!request.rootPath.trim()) throw new Error("SCIP PHP rootPath must not be empty");
+
+    const inventory = request.inventoryFiles
+      ?? await measureCodeMapIndexStage("file_inventory",
+        () => new FileSystemCodeFileInventory().listFiles(request.rootPath));
+    const phpFiles = inventory.filter((entry) =>
+      (!request.baselinePaths || request.baselinePaths.has(entry.path))
+      && inferCodeLanguageFromPath(entry.path) === "php");
+    if (phpFiles.length === 0) return null;
+
+    const configuredExecutable = this.#indexerExecutable;
+    const executable = configuredExecutable
+      ? (isAbsolute(configuredExecutable) ? configuredExecutable : resolve(request.rootPath, configuredExecutable))
+      : projectLocalExecutable(request.rootPath);
+    const invocation = scipPhpNativeInvocation(request.rootPath, executable);
+    // Only the QuestBoard native PHP bridge supports explicit indexOnly file selection.
+    if (!invocation.args.length) return null;
+
+    const allPhpSet = new Set(phpFiles.map((entry) => entry.path));
+    const deletedPaths = new Set(phpChanges.filter((c) => c.kind === "deleted").map((c) => c.path));
+    const modifiedPaths = new Set(phpChanges.filter((c) => c.kind === "modified").map((c) => c.path));
+    const addedPaths = new Set(phpChanges.filter((c) => c.kind === "added").map((c) => c.path));
+    const changedTargets = new Set([...deletedPaths, ...modifiedPaths]);
+
+    // 1-hop reverse caller / implementer / type-user expansion so cross-file edges stay exact.
+    const nodePath = new Map<string, string>();
+    for (const node of baseline.nodes) {
+      if (node.location?.path) nodePath.set(node.id, node.location.path);
+    }
+    const reparsePaths = new Set<string>(
+      [...addedPaths, ...modifiedPaths].filter((path) =>
+        allPhpSet.has(path) && !path.endsWith(".blade.php") && !isCodeMapPathExcluded(path, request.excludedPaths)),
+    );
+    for (const relation of baseline.relations) {
+      const toPath = nodePath.get(relation.to);
+      if (!toPath || !changedTargets.has(toPath)) continue;
+      const fromPath = nodePath.get(relation.from);
+      if (fromPath && allPhpSet.has(fromPath) && !fromPath.endsWith(".blade.php")
+        && !isCodeMapPathExcluded(fromPath, request.excludedPaths)) {
+        reparsePaths.add(fromPath);
+      }
+    }
+    if (reparsePaths.size > 50 || (phpFiles.length > 10 && reparsePaths.size * 2 >= phpFiles.length)) {
+      return null;
+    }
+
+    await assertReadable(join(request.rootPath, "composer.json"), "composer.json");
+    await assertReadable(join(request.rootPath, "composer.lock"), "composer.lock");
+    await assertReadable(join(request.rootPath, "vendor", "autoload.php"), "vendor/autoload.php");
+    await assertExecutable(executable);
+
+    let deltaGraph: CodeGraphSnapshot | undefined;
+    if (reparsePaths.size > 0) {
+      const generatedIndexPath = join(request.rootPath, "index.scip");
+      if (existsSync(generatedIndexPath)) {
+        throw new CodeMapSemanticIndexFailureError(
+          this.providerId,
+          new Error("SCIP PHP refuses to overwrite an existing project index.scip"),
+        );
+      }
+      const outputDirectory = indexDirectory(this.#storageRoot, request);
+      const indexPath = join(outputDirectory, "index.incremental.scip");
+      mkdirSync(dirname(indexPath), { recursive: true });
+      let selectionDirectory: string | undefined;
+      try {
+        selectionDirectory = mkdtempSync(join(outputDirectory, "selection-"));
+        const selectionPath = join(selectionDirectory, "files.json");
+        writeFileSync(selectionPath, JSON.stringify({
+          paths: phpFiles.map((entry) => entry.path).filter((path) => !isCodeMapPathExcluded(path, request.excludedPaths)),
+          indexOnly: [...reparsePaths].sort(),
+        }), { flag: "wx", mode: 0o600 });
+        invocation.args.push(selectionPath);
+        await measureCodeMapIndexStage("external_indexer", () => observeCodeMapIndexer({
+          providerId: this.providerId,
+          configuredExecutable: executable,
+          invokedExecutable: invocation.executable,
+          source: configuredExecutable ? "environment" : "project_local",
+          invocationMode: "explicit_project_files",
+        }, () => this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath })));
+        const artifact = await awaitPhpScipArtifact(generatedIndexPath);
+        if (artifact.visibility !== "immediate" && artifact.visibility !== "delayed") {
+          throw new Error(`SCIP PHP completed without a stable index.scip (artifact=${artifact.visibility}, waitedMs=${artifact.waitMs})`);
+        }
+        copyFileSync(generatedIndexPath, indexPath);
+      } catch (error) {
+        throw new CodeMapSemanticIndexFailureError(this.providerId, error);
+      } finally {
+        rmSync(generatedIndexPath, { force: true });
+        if (selectionDirectory) rmSync(selectionDirectory, { recursive: true, force: true });
+      }
+
+      try {
+        const indexedAt = this.#now();
+        const indexArtifactSha256 = scipArtifactSha256(indexPath);
+        const deltaDiscovered = [...reparsePaths].sort();
+        const declaredRoots = composerPhpSourceRoots(request.rootPath);
+        const deltaEligible = deltaDiscovered.filter((path) => !path.endsWith(".blade.php")
+          && (!declaredRoots || declaredRoots.some((root) =>
+            root === "" || path === root || path.startsWith(root + "/"))));
+        if (this.#graphLoader) {
+          deltaGraph = await this.#graphLoader.load({
+            indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
+            eligiblePhpPaths: deltaEligible, discoveredPhpPaths: deltaDiscovered,
+            phpNativeSelectionMode: "explicit_project_files",
+          });
+        } else {
+          const deltaIndex = normalizePhpScipDocumentPaths(
+            await this.#indexReader.read(indexPath), request.rootPath, deltaDiscovered);
+          deltaGraph = normalizeScipGraph({
+            projectId: request.projectId,
+            rootPath: request.rootPath,
+            indexedAt,
+            index: deltaIndex,
+            sourceTextByPath: readIndexedSourceText(request.rootPath, deltaIndex),
+            providerId: this.providerId,
+            indexArtifactSha256,
+            phpEligibleFilePaths: deltaEligible,
+            phpDiscoveredFilePaths: deltaDiscovered,
+            phpNativeSelectionMode: "explicit_project_files",
+            ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
+          });
+        }
+      } catch (error) {
+        throw new CodeMapSemanticIndexFailureError(this.providerId, error);
+      } finally {
+        rmSync(indexPath, { force: true });
+      }
+    }
+
+    const dropPaths = new Set([...deletedPaths, ...reparsePaths]);
+    const mergedNodes = new Map<string, CodeGraphSnapshot["nodes"][number]>();
+    for (const node of baseline.nodes) {
+      const path = node.location?.path;
+      if (path && dropPaths.has(path)) continue;
+      mergedNodes.set(node.id, node);
+    }
+    for (const node of deltaGraph?.nodes ?? []) {
+      mergedNodes.set(node.id, node);
+    }
+    const mergedRelations = new Map<string, CodeGraphSnapshot["relations"][number]>();
+    for (const relation of baseline.relations) {
+      const fromPath = nodePath.get(relation.from);
+      if (fromPath && dropPaths.has(fromPath)) continue;
+      if (!mergedNodes.has(relation.from) || !mergedNodes.has(relation.to)) continue;
+      mergedRelations.set(relation.id, relation);
+    }
+    for (const relation of deltaGraph?.relations ?? []) {
+      if (!mergedNodes.has(relation.from) || !mergedNodes.has(relation.to)) continue;
+      mergedRelations.set(relation.id, relation);
+    }
+
+    const discoveredPhpPaths = phpFiles.map((entry) => entry.path);
+    const declaredRoots = composerPhpSourceRoots(request.rootPath);
+    const eligiblePhpPaths = discoveredPhpPaths.filter((path) => !path.endsWith(".blade.php")
+      && (!declaredRoots || declaredRoots.some((root) =>
+        root === "" || path === root || path.startsWith(root + "/"))));
+    const deltaPhp = deltaGraph?.coverage?.languages.find((lang) => lang.language === "php");
+    const survivingDiags = (prevPhp.semanticFileDiagnostics ?? []).filter(
+      (diag) => !dropPaths.has(diag.path) && allPhpSet.has(diag.path),
+    );
+    const mergedDiags = [...survivingDiags, ...(deltaPhp?.semanticFileDiagnostics ?? [])];
+    const missingOrFailed = new Set(
+      mergedDiags
+        .filter((diag) => diag.reason === "scip_php_document_missing" || diag.reason === "scip_php_parse_failed")
+        .map((diag) => diag.path),
+    );
+    const indexedCount = eligiblePhpPaths.filter((path) => !missingOrFailed.has(path)).length;
+    const excludedCount = Math.max(0, discoveredPhpPaths.length - eligiblePhpPaths.length);
+    const degraded = mergedDiags.some((diag) => diag.reason === "scip_php_parse_failed");
+    return {
+      schemaVersion: baseline.schemaVersion,
+      projectId: request.projectId,
+      rootPath: request.rootPath,
+      indexedAt: this.#now(),
+      nodes: [...mergedNodes.values()],
+      relations: [...mergedRelations.values()],
+      ...(deltaGraph?.providerRuns?.length ? { providerRuns: deltaGraph.providerRuns }
+        : baseline.providerRuns?.length ? { providerRuns: baseline.providerRuns } : {}),
+      coverage: {
+        degraded,
+        providers: [{
+          providerId: this.providerId,
+          status: "fresh",
+          fidelity: "semantic-call",
+          languages: ["php"],
+          nodeCount: mergedNodes.size,
+          relationCount: mergedRelations.size,
+        }],
+        languages: [{
+          language: "php",
+          fileCount: discoveredPhpPaths.length,
+          semanticEligibleFileCount: eligiblePhpPaths.length,
+          semanticIndexedFileCount: indexedCount,
+          semanticExcludedFileCount: excludedCount,
+          ...(excludedCount ? { semanticExclusionReason: "provider_project_scope" as const } : {}),
+          semanticFileDiagnostics: mergedDiags,
+          fidelity: "semantic-call",
+          providerIds: [this.providerId],
+          degraded,
+        }],
+      },
+    };
+  }
+
   async indexProject(request: CodeIndexRequest): Promise<CodeGraphSnapshot> {
     if (!request.rootPath.trim()) throw new Error("SCIP PHP rootPath must not be empty");
-    const inventory = await measureCodeMapIndexStage("file_inventory",
-      () => new FileSystemCodeFileInventory().listFiles(request.rootPath));
+    const inventory = request.inventoryFiles
+      ?? await measureCodeMapIndexStage("file_inventory",
+        () => new FileSystemCodeFileInventory().listFiles(request.rootPath));
     const phpFiles = inventory.filter((entry) =>
       (!request.baselinePaths || request.baselinePaths.has(entry.path))
       && inferCodeLanguageFromPath(entry.path) === "php");

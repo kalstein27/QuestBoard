@@ -7,7 +7,7 @@ import type { CodeFileInventoryEntry } from "./code-map-hierarchy.js";
 import type { CodeGraphSnapshot, CodeNode, CodeRelation } from "./code-intelligence.js";
 import { inferCodeLanguageFromPath } from "./code-map-hierarchy.js";
 
-const MAX_SOURCE_BYTES = 512 * 1024;
+export const DEFAULT_LEXICAL_MAX_SOURCE_BYTES = 768 * 1024;
 const PROVENANCE = [{ providerId: "questboard:lexical-declarations", fidelity: "syntax" as const,
   freshness: "fresh" as const }];
 type Declaration = { name: string; kind: CodeNode["kind"]; line: number; column: number };
@@ -94,7 +94,10 @@ export function swiftSourceFunctionDeclarations(source: string): readonly { name
 }
 
 export async function addConservativeSourceDeclarations(
-  graph: CodeGraphSnapshot, inventory: readonly CodeFileInventoryEntry[], rootPath: string,
+  graph: CodeGraphSnapshot,
+  inventory: readonly CodeFileInventoryEntry[],
+  rootPath: string,
+  maxSourceBytes = DEFAULT_LEXICAL_MAX_SOURCE_BYTES,
 ): Promise<CodeGraphSnapshot> {
   const root = resolve(rootPath);
   const fileNodes = new Map(graph.nodes.filter((node) => node.kind === "file" && node.location?.path)
@@ -113,7 +116,7 @@ export async function addConservativeSourceDeclarations(
     let contents: string;
     try {
       const stat = await lstat(path);
-      if (!stat.isFile() || stat.size > MAX_SOURCE_BYTES) continue;
+      if (!stat.isFile() || stat.size > maxSourceBytes) continue;
       contents = await readFile(path, "utf8");
       if (contents.includes("\0")) continue;
     } catch { continue; } // A disappearing or unreadable source remains file-only.
