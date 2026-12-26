@@ -18,7 +18,7 @@ import { createCodeMapIndexObserver, type CodeMapIndexDiagnostics } from "../app
  */
 type Start = { type: "start"; request: CodeIndexRequest; publicationToken: string };
 type Finish =
-  | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
+  | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number; reusedExistingSnapshot?: boolean }
   | { type: "failed"; code: "index_failed"; message: string; resource?: unknown; diagnostics?: CodeMapIndexDiagnostics };
 
 let started = false;
@@ -68,6 +68,9 @@ process.once("message", (data: unknown) => {
     const result = await runtime.service.refresh({ ...request, excludedPaths });
     const snapshotId = runtime.service.snapshotIdentity(request.projectId)?.snapshotId;
     if (!snapshotId) throw new Error("Isolated Code Map snapshot was not persisted and pinned");
+    const diagnostics = observer.snapshot();
+    const reusedExistingSnapshot = result.mode === "cache-hit"
+      && !diagnostics.stages.some((stage) => stage.stage === "snapshot_save");
     const receipt: CodeMapIsolatedRefreshReceipt = {
       projectId: request.projectId,
       indexedAt: result.graph.indexedAt,
@@ -77,12 +80,13 @@ process.once("message", (data: unknown) => {
       relationCount: result.graph.relations.length,
       changedCodeNodeCount: result.changedCodeNodeIds.length,
       changedArchitectureNodeCount: result.changedArchitectureNodeIds.length,
-      diagnostics: observer.snapshot(),
+      diagnostics,
     };
     finish({
       type: "complete",
       receipt,
       childMaxRssMiB: +(process.resourceUsage().maxRSS / 1024).toFixed(1),
+      ...(reusedExistingSnapshot ? { reusedExistingSnapshot: true } : {}),
     });
   }).catch(error => {
     const resource = findCodeMapResourceError(error);

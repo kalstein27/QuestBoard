@@ -1116,6 +1116,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const gaps = new Map<string, number>();
     const unindexedFileReasons: Record<string, string> = {};
     const symbolFingerprints: Record<string, string> = {};
+    const fileFunctionCounts: Record<string, readonly [number, number, number]> = {};
     for (const lang of swift) {
       for (const item of lang?.semanticFunctionDiagnostics?.rejectedEvidenceReasons ?? [])
         reasons.set(item.reason, (reasons.get(item.reason) ?? 0) + item.rangeCount);
@@ -1125,6 +1126,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         gaps.set(item.reason, (gaps.get(item.reason) ?? 0) + item.fileCount);
       Object.assign(unindexedFileReasons, lang?.semanticUnindexedFileReasons ?? {});
       Object.assign(symbolFingerprints, lang?.semanticSymbolFingerprints ?? {});
+      Object.assign(fileFunctionCounts, lang?.semanticFileFunctionCounts ?? {});
     }
     const indexed = swift.reduce((sum, lang) => sum + (lang?.semanticIndexedFileCount ?? 0), 0);
     const degraded = indexed < files.length;
@@ -1160,6 +1162,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
           semanticUnindexedFileReasons: unindexedFileReasons,
           ...(Object.keys(symbolFingerprints).length ? { semanticSymbolFingerprints: symbolFingerprints } : {}),
+          ...(Object.keys(fileFunctionCounts).length ? { semanticFileFunctionCounts: fileFunctionCounts } : {}),
           fidelity: "semantic-call", providerIds: [PROVIDER_ID], degraded,
         }],
       },
@@ -1358,6 +1361,31 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     for (const [nodeId, hash] of Object.entries(deltaSwift?.semanticSymbolFingerprints ?? {})) {
       if (mergedNodes.has(nodeId)) mergedFingerprints[nodeId] = hash;
     }
+    const mergedFileFunctionCounts: Record<string, readonly [number, number, number]> = {};
+    for (const [path, counts] of Object.entries(prevSwift.semanticFileFunctionCounts ?? {})) {
+      if (!dropPaths.has(path) && allSwiftSet.has(path)) mergedFileFunctionCounts[path] = counts;
+    }
+    for (const [path, counts] of Object.entries(deltaSwift?.semanticFileFunctionCounts ?? {})) {
+      if (allSwiftSet.has(path)) mergedFileFunctionCounts[path] = counts;
+    }
+    const baseFunctionDiagnostics = deltaSwift?.semanticFunctionDiagnostics ?? prevSwift.semanticFunctionDiagnostics;
+    let mergedFunctionDiagnostics = baseFunctionDiagnostics;
+    if (baseFunctionDiagnostics && prevSwift.semanticFileFunctionCounts !== undefined) {
+      let attemptedCount = 0;
+      let preparedCount = 0;
+      let resolvedCount = 0;
+      for (const [a, p, r] of Object.values(mergedFileFunctionCounts)) {
+        attemptedCount += a;
+        preparedCount += p;
+        resolvedCount += r;
+      }
+      mergedFunctionDiagnostics = {
+        ...baseFunctionDiagnostics,
+        attemptedCount,
+        preparedCount,
+        resolvedCount,
+      };
+    }
     const gapCounts = new Map<string, number>();
     for (const reason of Object.values(mergedUnindexed)) {
       gapCounts.set(reason, (gapCounts.get(reason) ?? 0) + 1);
@@ -1382,15 +1410,13 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           fileCount: allSwiftFiles.length,
           semanticEligibleFileCount: allSwiftFiles.length,
           semanticIndexedFileCount: indexedFiles,
-          ...(deltaSwift?.semanticFunctionDiagnostics
-            ? { semanticFunctionDiagnostics: deltaSwift.semanticFunctionDiagnostics }
-            : prevSwift.semanticFunctionDiagnostics
-              ? { semanticFunctionDiagnostics: prevSwift.semanticFunctionDiagnostics } : {}),
+          ...(mergedFunctionDiagnostics ? { semanticFunctionDiagnostics: mergedFunctionDiagnostics } : {}),
           ...(gapCounts.size ? { semanticFileGapReasons: [...gapCounts]
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
           semanticUnindexedFileReasons: mergedUnindexed,
           ...(Object.keys(mergedFingerprints).length ? { semanticSymbolFingerprints: mergedFingerprints } : {}),
+          ...(Object.keys(mergedFileFunctionCounts).length ? { semanticFileFunctionCounts: mergedFileFunctionCounts } : {}),
           fidelity: "semantic-call",
           providerIds: [PROVIDER_ID],
           degraded,
@@ -1442,6 +1468,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const gapCounts = new Map<string, number>();
     const unindexedFileReasons: Record<string, string> = {};
     const symbolFingerprints: Record<string, string> = {};
+    const fileFunctionCounts: Record<string, readonly [number, number, number]> = {};
     const reuse = this.#options.intraFileReuse;
     const boundedReasons = new Set([
       "invalid_project_path", "file_size_or_content_limit", "file_read_unavailable",
@@ -1522,6 +1549,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           // tool/source file. A truncated probe remains an explicit file gap.
           const emptySymbolProbeCap = symbols?.length ? maxFunctions : 16;
           const count = Math.min(positions.length, maxFunctions - visitedFunctions, emptySymbolProbeCap);
+          let fileAttempted = 0;
           let filePrepared = 0;
           let fileResolved = 0;
           let rejectedEvidence = 0;
@@ -1532,6 +1560,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             const { name: queriedName, position } = method;
             if (isFirstPass) {
               visitedFunctions++;
+              fileAttempted++;
               if (reuse) reuse.lspStats.queried++;
             }
             let functionFailure: string | null = "prepare_empty";
@@ -1834,6 +1863,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
               nodes.set(reusedNode.id, reusedNode);
               symbolFingerprints[reusedNode.id] = match.bodyHash;
               visitedFunctions++;
+              fileAttempted++;
               preparedFunctions++;
               resolvedFunctions++;
               filePrepared++;
@@ -1899,6 +1929,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
           if (!reason) indexedFiles++;
           else if (fileResolved > 0) partiallyIndexedFiles++;
           rejectedEvidenceRanges += rejectedEvidence;
+          fileFunctionCounts[file.path] = [fileAttempted, filePrepared, fileResolved];
           observe({
             path: file.path, indexed: !reason, ...(reason ? { reason } : {}),
             discoveredFunctions: positions.length + missingPositions,
@@ -1979,6 +2010,7 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
             .map(([reason, fileCount]) => ({ reason, fileCount })) } : {}),
           semanticUnindexedFileReasons: unindexedFileReasons,
           ...(Object.keys(symbolFingerprints).length ? { semanticSymbolFingerprints: symbolFingerprints } : {}),
+          ...(Object.keys(fileFunctionCounts).length ? { semanticFileFunctionCounts: fileFunctionCounts } : {}),
           fidelity: "semantic-call", providerIds: [PROVIDER_ID],
           degraded: indexedFiles < swiftFiles.length,
         }],

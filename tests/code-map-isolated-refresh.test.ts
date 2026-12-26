@@ -8,8 +8,11 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createConfiguredCodeMapRuntime } from "../src/server/code-map-config.js";
 import { isolatedCodeMapEnv, isolatedWorkerExit } from "../src/server/code-map-isolated-env.js";
-import { resolveIsolatedRefreshTimeoutMs } from "../src/server/code-map-isolated-refresh.js";
-import { createIsolatedCodeMapRefreshExecutor } from "../src/server/code-map-isolated-refresh.js";
+import {
+  resolveIsolatedRefreshTimeoutMs,
+  resolveIsolatedRefreshConcurrency,
+  createIsolatedCodeMapRefreshExecutor,
+} from "../src/server/code-map-isolated-refresh.js";
 import type { CodeMapManualRelationReader } from "../src/application/code-map-augmentation.js";
 import type { QuestBoardRepository } from "../src/application/quest-board-repository.js";
 import type { CodeMapService } from "../src/application/code-map-service.js";
@@ -176,6 +179,7 @@ test("isolated Code Map refresh publishes a pinned file-only snapshot without gr
       service.snapshotIdentity(projectId)?.snapshotId, "persisted snapshot is reusable after process exit");
     assert.equal(restored.getCached(projectId)?.graph.nodes.length, snapshot.graph.nodes.length);
     const oldRevision = service.snapshotRevisionToken(projectId);
+    writeFileSync(join(root, "src", "Handler.php"), "<?php final class Handler { public int $v = 1; }\n");
     changeScopeAtPublication = true;
     service.startRefresh({ projectId, rootPath: canonicalRoot });
     const rejected = await terminal(service, projectId);
@@ -281,8 +285,96 @@ test("isolated Code Map executes a real TypeScript SCIP indexer in the child", {
     assert.ok(restored.graph.nodes.some((node) => node.name === "handler"));
     assert.ok(restored.graph.relations.some((edge) => edge.kind === "calls"));
     assert.ok(restored.graph.providerRuns?.some((run) => run.providerId === "scip-typescript"));
+
+    // Immediate no-op isolated refresh must short-circuit to 0-write cache-hit.
+    const revBeforeCacheHit = service.snapshotRevisionToken(projectId);
+    service.startRefresh({ projectId, rootPath: canonicalRoot });
+    const hit = await terminal(service, projectId);
+    assert.equal(hit?.state, "succeeded", JSON.stringify(hit?.error));
+    assert.equal(hit?.mode, "cache-hit");
+    assert.equal(hit?.changedCodeNodeCount, 0);
+    assert.equal(hit?.diagnostics?.stages.some(stage => stage.stage === "snapshot_save") ?? false, false,
+      "0-write cache-hit must skip snapshot_save");
+    assert.equal(service.snapshotRevisionToken(projectId), revBeforeCacheHit,
+      "0-write cache-hit must preserve exact on-disk snapshot inode and mtime");
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(storage, { recursive: true, force: true });
+  }
+});
+
+test("isolated refresh supports bounded cross-project concurrency and accurate queued-to-indexing phase", { timeout: TEST_TIMEOUT_MS }, async () => {
+  assert.equal(resolveIsolatedRefreshConcurrency({}), 2);
+  assert.equal(resolveIsolatedRefreshConcurrency({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_CONCURRENCY: "3" }), 3);
+  assert.equal(resolveIsolatedRefreshConcurrency({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_CONCURRENCY: "4" }, 1), 1);
+  assert.throws(() => resolveIsolatedRefreshConcurrency({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_CONCURRENCY: "0" }), RangeError);
+  assert.throws(() => resolveIsolatedRefreshConcurrency({ QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_CONCURRENCY: "5" }), RangeError);
+
+  const rootA = mkdtempSync(join(tmpdir(), "qb-iso-conc-a-"));
+  const rootB = mkdtempSync(join(tmpdir(), "qb-iso-conc-b-"));
+  const storage = mkdtempSync(join(tmpdir(), "qb-iso-conc-cache-"));
+  try {
+    writeFileSync(join(rootA, "a.ts"), "export const a = 1;\n");
+    writeFileSync(join(rootB, "b.ts"), "export const b = 2;\n");
+    const canonA = realpathSync.native(rootA);
+    const canonB = realpathSync.native(rootB);
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      QUESTBOARD_CODE_MAP: "1",
+      QUESTBOARD_CODE_MAP_PROVIDERS: "scip-php",
+      QUESTBOARD_CODE_MAP_STORAGE_ROOT: storage,
+    };
+    const projectReader = {
+      listCodeMapManualRelations: () => [],
+      getProject: (id: string) =>
+        id === "proj-a" ? { id, rootPath: canonA }
+          : id === "proj-b" ? { id, rootPath: canonB } : undefined,
+    } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
+    const service = createConfiguredCodeMapRuntime(env, projectReader).service!;
+
+    // Verify phase stays "queued" until the executor invokes onStart when a slot opens.
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    const starts: string[] = [];
+    const realExecutor = createIsolatedCodeMapRefreshExecutor(env, { timeoutMs: 20_000, maxConcurrent: 1 });
+    service.setIsolatedRefreshExecutor(async (request, assertCurrent, onStart) => {
+      if (request.projectId === "proj-a") {
+        starts.push("proj-a");
+        onStart?.();
+        await gateA;
+        return realExecutor(request, assertCurrent);
+      }
+      // Wait for proj-a to finish before invoking onStart, simulating a 1-slot queue.
+      await gateA;
+      starts.push("proj-b");
+      return realExecutor(request, assertCurrent, onStart);
+    });
+
+    service.startRefresh({ projectId: "proj-a", rootPath: canonA });
+    service.startRefresh({ projectId: "proj-b", rootPath: canonB });
+    await sleep(30);
+    assert.equal(service.refreshJob("proj-a")?.phase, "indexing", "active job must be in indexing phase");
+    assert.equal(service.refreshJob("proj-b")?.phase, "queued", "waiting job must stay in queued phase");
+    releaseA();
+    const [doneA, doneB] = await Promise.all([terminal(service, "proj-a"), terminal(service, "proj-b")]);
+    assert.equal(doneA?.state, "succeeded", JSON.stringify(doneA?.error));
+    assert.equal(doneB?.state, "succeeded", JSON.stringify(doneB?.error));
+    assert.deepEqual(starts, ["proj-a", "proj-b"]);
+
+    // Verify default 2-slot executor runs two distinct projects concurrently without errors.
+    const service2 = createConfiguredCodeMapRuntime(env, projectReader).service!;
+    service2.setIsolatedRefreshExecutor(createIsolatedCodeMapRefreshExecutor(env, { timeoutMs: 20_000, maxConcurrent: 2 }));
+    service2.startRefresh({ projectId: "proj-a", rootPath: canonA });
+    service2.startRefresh({ projectId: "proj-b", rootPath: canonB });
+    const [parA, parB] = await Promise.all([terminal(service2, "proj-a"), terminal(service2, "proj-b")]);
+    assert.equal(parA?.state, "succeeded", JSON.stringify(parA?.error));
+    assert.equal(parB?.state, "succeeded", JSON.stringify(parB?.error));
+    assert.equal(parA?.mode, "cache-hit");
+    assert.equal(parB?.mode, "cache-hit");
+  } finally {
+    rmSync(rootA, { recursive: true, force: true });
+    rmSync(rootB, { recursive: true, force: true });
     rmSync(storage, { recursive: true, force: true });
   }
 });

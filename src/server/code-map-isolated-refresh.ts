@@ -15,12 +15,13 @@ import type {
 } from "../application/code-map-service.js";
 
 type ChildReply =
-  | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number }
+  | { type: "complete"; receipt: CodeMapIsolatedRefreshReceipt; childMaxRssMiB: number; reusedExistingSnapshot?: boolean }
   | { type: "failed"; code: "index_failed"; message: string; resource?: unknown; diagnostics?: CodeMapIndexDiagnostics };
 
 export interface IsolatedCodeMapRefreshOptions {
   timeoutMs?: number;
   maxOldSpaceMiB?: number;
+  maxConcurrent?: number;
   /** Observer receives only non-sensitive process metrics, never the raw graph. */
   onProcessMetrics?: (metrics: {
     childMaxRssMiB: number;
@@ -32,6 +33,7 @@ export interface IsolatedCodeMapRefreshOptions {
 
 const MAX_IPC_BYTES = 4096;
 const DEFAULT_TIMEOUT_MS = 240_000;
+const DEFAULT_MAX_CONCURRENT = 2;
 const activeChildren = new Set<ChildProcess>();
 let exitHandlerInstalled = false;
 export function resolveIsolatedRefreshTimeoutMs(env: NodeJS.ProcessEnv, override?: number): number {
@@ -39,6 +41,14 @@ export function resolveIsolatedRefreshTimeoutMs(env: NodeJS.ProcessEnv, override
   const value = override ?? (raw ? Number(raw) : DEFAULT_TIMEOUT_MS);
   if (!Number.isSafeInteger(value) || value < 100 || value > 1_800_000 || (override === undefined && raw && !/^\d+$/.test(raw)))
     throw new RangeError("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_TIMEOUT_MS must be an integer from 100 to 1800000");
+  return value;
+}
+
+export function resolveIsolatedRefreshConcurrency(env: NodeJS.ProcessEnv, override?: number): number {
+  const raw = env.QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_CONCURRENCY?.trim();
+  const value = override ?? (raw ? Number(raw) : DEFAULT_MAX_CONCURRENT);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 4 || (override === undefined && raw && !/^\d+$/.test(raw)))
+    throw new RangeError("QUESTBOARD_CODE_MAP_ISOLATED_REFRESH_CONCURRENCY must be an integer from 1 to 4");
   return value;
 }
 
@@ -70,6 +80,7 @@ async function runOne(
   env: NodeJS.ProcessEnv,
   options: IsolatedCodeMapRefreshOptions,
   assertCurrent?: () => void,
+  onStart?: () => void,
 ): Promise<CodeMapIsolatedRefreshReceipt> {
   if (!isAbsolute(request.rootPath) || !request.projectId || request.changes?.length) {
     throw new Error("Isolated Code Map requires a canonical full-index project request");
@@ -81,6 +92,7 @@ async function runOne(
   if (!config) throw new Error("Isolated Code Map runtime is not configured");
   const publicationToken = randomUUID();
   assertCurrent?.();
+  onStart?.();
   // An isolated process may decode/normalize directly without a nested worker
   // copying the entire SCIP graph across another thread boundary.
   childEnv.QUESTBOARD_CODE_MAP_ISOLATED_CHILD = "1";
@@ -145,7 +157,8 @@ async function runOne(
       if (result.type === "complete"
         && (!isReceipt(result.receipt, request)
           || !Number.isFinite(result.childMaxRssMiB)
-          || (result.childMaxRssMiB as number) < 0)) {
+          || (result.childMaxRssMiB as number) < 0
+          || (result.reusedExistingSnapshot !== undefined && typeof result.reusedExistingSnapshot !== "boolean"))) {
         finish(new Error("Invalid isolated Code Map completion receipt"));
         killOwnedProcessGroup(child);
         return;
@@ -174,7 +187,9 @@ async function runOne(
       }
       try {
         assertCurrent?.();
-        publishStagedCodeMapSnapshot(config.storageRoot, request.projectId, publicationToken);
+        if (!reply.reusedExistingSnapshot) {
+          publishStagedCodeMapSnapshot(config.storageRoot, request.projectId, publicationToken);
+        }
       } catch (error) {
         await trace?.finish({ state: "failed" });
         finish(error instanceof Error ? error : new Error(String(error)));
@@ -205,15 +220,53 @@ async function runOne(
   });
 }
 
-/** One heavy Code Map indexing subprocess at a time for this daemon. */
+/** Bounded cross-project concurrency (default 2) with strict per-project serialization. */
 export function createIsolatedCodeMapRefreshExecutor(
   env: NodeJS.ProcessEnv,
   options: IsolatedCodeMapRefreshOptions = {},
 ): CodeMapIsolatedRefreshExecutor {
-  let tail: Promise<void> = Promise.resolve();
-  return (request, assertCurrent) => {
-    const task = tail.then(() => runOne(request, env, options, assertCurrent));
-    tail = task.then(() => undefined, () => undefined);
-    return task;
+  const maxConcurrent = resolveIsolatedRefreshConcurrency(env, options.maxConcurrent);
+  let active = 0;
+  const activeProjects = new Set<string>();
+  const pending: Array<{
+    request: CodeIndexRequest;
+    assertCurrent?: () => void;
+    onStart?: () => void;
+    resolve: (receipt: CodeMapIsolatedRefreshReceipt) => void;
+    reject: (error: unknown) => void;
+  }> = [];
+
+  const pump = (): void => {
+    while (active < maxConcurrent) {
+      const nextIndex = pending.findIndex((entry) => !activeProjects.has(entry.request.projectId));
+      if (nextIndex < 0) return;
+      const entry = pending.splice(nextIndex, 1)[0]!;
+      active++;
+      activeProjects.add(entry.request.projectId);
+      void (async () => {
+        try {
+          const receipt = await runOne(entry.request, env, options, entry.assertCurrent, entry.onStart);
+          entry.resolve(receipt);
+        } catch (error) {
+          entry.reject(error);
+        } finally {
+          active--;
+          activeProjects.delete(entry.request.projectId);
+          pump();
+        }
+      })();
+    }
   };
+
+  return (request, assertCurrent, onStart) =>
+    new Promise<CodeMapIsolatedRefreshReceipt>((resolve, reject) => {
+      pending.push({
+        request,
+        ...(assertCurrent ? { assertCurrent } : {}),
+        ...(onStart ? { onStart } : {}),
+        resolve,
+        reject,
+      });
+      pump();
+    });
 }

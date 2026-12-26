@@ -1006,3 +1006,133 @@ process.stdin.on("data", chunk => {
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+test("mixed-language repo without Swift buildServer.json degrades only sourcekit-lsp while Swift-only fails closed", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-mixed-swift-nobsp-")));
+  try {
+    const mixedRoot = join(temp, "mixed");
+    const swiftOnlyRoot = join(temp, "swift-only");
+    const storeDir = join(temp, "storage");
+    await mkdir(mixedRoot, { recursive: true });
+    await mkdir(swiftOnlyRoot, { recursive: true });
+    await writeFile(join(mixedRoot, "app.ts"), "export function greet() { return 1; }\n");
+    await writeFile(join(mixedRoot, "helper.swift"), "func helper() {}\n");
+    await writeFile(join(swiftOnlyRoot, "only.swift"), "func only() {}\n");
+
+    let tsRuns = 0;
+    const fakeTs: CodeIntelligenceProvider = {
+      providerId: "scip-typescript",
+      fidelity: "semantic-call",
+      languages: ["typescript", "javascript"],
+      capabilities: { incrementalIndexing: true, impactAnalysis: true, callTrace: true },
+      async indexProject(request) {
+        tsRuns++;
+        return {
+          schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+          projectId: request.projectId,
+          rootPath: request.rootPath,
+          indexedAt: new Date().toISOString(),
+          nodes: [{
+            id: "code:node:ts-greet",
+            kind: "function",
+            name: "greet",
+            canonicalIdentity: "scip-ts:greet",
+            language: "typescript",
+            location: { path: "app.ts", startLine: 1, startColumn: 1 },
+          }],
+          relations: [],
+        };
+      },
+    };
+    const inventory = new FileSystemCodeFileInventory();
+    const composite = new CompositeCodeIntelligenceProvider(
+      [fakeTs, new SourceKitLspProvider({ inventory })],
+      inventory,
+    );
+    const store = new FileSystemCodeMapPersistedSnapshotStore(storeDir);
+    const service = new CodeMapService(
+      composite,
+      undefined,
+      undefined,
+      undefined,
+      {
+        store,
+        sourceState: new FileSystemCodeMapSourceStateProvider(),
+        providerConfigFingerprint: "fp-mixed-nobsp",
+      },
+      inventory,
+    );
+
+    const r1 = await service.refresh({ projectId: "mixed", rootPath: mixedRoot });
+    assert.equal(r1.mode, "full");
+    assert.equal(tsRuns, 1);
+    assert.ok(r1.graph.nodes.some((n) => n.name === "greet"), "TS semantic node must be preserved");
+    assert.equal(r1.graph.coverage?.providers.find((p) => p.providerId === "scip-typescript")?.status, "fresh");
+    assert.equal(r1.graph.coverage?.providers.find((p) => p.providerId === "sourcekit-lsp")?.status, "failed");
+    assert.equal(r1.graph.coverage?.degraded, true);
+
+    const revBefore = store.revisionToken("mixed");
+    const r2 = await service.refresh({ projectId: "mixed", rootPath: mixedRoot });
+    assert.equal(r2.mode, "cache-hit");
+    assert.equal(tsRuns, 1, "TS provider must not re-run on unchanged mixed repo");
+    assert.equal(store.revisionToken("mixed"), revBefore, "0-write cache-hit must not rewrite snapshot");
+
+    await assert.rejects(
+      () => service.refresh({ projectId: "swift-only", rootPath: swiftOnlyRoot }),
+      /semantic indexing failed/i,
+      "Swift-only repo missing buildServer.json must still fail closed",
+    );
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Swift incremental refresh preserves project-wide semanticFunctionDiagnostics totals across untouched files", {
+  skip: process.platform === "win32", timeout: 25_000,
+}, async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-diag-totals-")));
+  try {
+    const root = join(temp, "project");
+    const logPath = join(temp, "lsp.log");
+    await mkdir(root, { recursive: true });
+    const executable = await createCountingSwiftLspFixture(root, logPath);
+    await writeFile(join(root, "A.swift"), "func a1() {}\nfunc a2() {}\n");
+    await writeFile(join(root, "B.swift"), "func b1() {}\nfunc b2() {}\nfunc b3() {}\n");
+    await writeFile(join(root, "C.swift"), "func c1() {}\n");
+
+    const provider = new SourceKitLspProvider({ executable });
+    const full = await provider.indexProject({ projectId: "swift-totals", rootPath: root });
+    const fullDiag = full.coverage?.languages.find((l) => l.language === "swift")?.semanticFunctionDiagnostics;
+    assert.equal(fullDiag?.attemptedCount, 6);
+    assert.equal(fullDiag?.preparedCount, 6);
+    assert.equal(fullDiag?.resolvedCount, 6);
+
+    // Modify only C.swift to add one function -> project total becomes 7, not 2.
+    await writeFile(join(root, "C.swift"), "func c1() {}\nfunc c2() {}\n");
+    const inc = await provider.indexIncremental(
+      { projectId: "swift-totals", rootPath: root },
+      full,
+      [{ path: "C.swift", kind: "modified" }],
+    );
+    assert.ok(inc, "incremental update must succeed");
+    const incDiag = inc.coverage?.languages.find((l) => l.language === "swift")?.semanticFunctionDiagnostics;
+    assert.equal(incDiag?.attemptedCount, 7, "attemptedCount must include untouched A.swift and B.swift");
+    assert.equal(incDiag?.preparedCount, 7, "preparedCount must include untouched A.swift and B.swift");
+    assert.equal(incDiag?.resolvedCount, 7, "resolvedCount must include untouched A.swift and B.swift");
+
+    // Delete A.swift (2 functions) -> project total drops cleanly from 7 to 5.
+    await rm(join(root, "A.swift"));
+    const afterDelete = await provider.indexIncremental(
+      { projectId: "swift-totals", rootPath: root },
+      inc,
+      [{ path: "A.swift", kind: "deleted" }],
+    );
+    assert.ok(afterDelete, "incremental delete must succeed");
+    const delDiag = afterDelete.coverage?.languages.find((l) => l.language === "swift")?.semanticFunctionDiagnostics;
+    assert.equal(delDiag?.attemptedCount, 5);
+    assert.equal(delDiag?.preparedCount, 5);
+    assert.equal(delDiag?.resolvedCount, 5);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});

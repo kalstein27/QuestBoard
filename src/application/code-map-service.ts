@@ -211,8 +211,11 @@ export interface CodeMapIsolatedRefreshReceipt {
   changedArchitectureNodeCount: number;
   diagnostics?: CodeMapIndexDiagnostics;
 }
-export type CodeMapIsolatedRefreshExecutor =
-  (request: CodeIndexRequest, assertCurrent?: () => void) => Promise<CodeMapIsolatedRefreshReceipt>;
+export type CodeMapIsolatedRefreshExecutor = (
+  request: CodeIndexRequest,
+  assertCurrent?: () => void,
+  onStart?: () => void,
+) => Promise<CodeMapIsolatedRefreshReceipt>;
 
 export interface CodeMapSnapshot {
   /** Canonical provider-neutral Code Map source of truth. */
@@ -1109,6 +1112,14 @@ export class CodeMapService {
       : undefined;
 
     const previousManifest = this.#sourceManifests.get(request.projectId);
+    const previousFingerprint = this.#sourceManifestFingerprints.get(request.projectId);
+    const hasPinnedIdentity = !this.#persistence || this.#snapshotIdentities.has(request.projectId);
+    const canZeroWriteCacheHit = Boolean(
+      sameScope && cached && !request.changes?.length && hasPinnedIdentity
+      && before && previousFingerprint && before === previousFingerprint
+      && !beforeTruncated && (!previousManifest || !previousManifest.truncated)
+      && this.#snapshotStates.get(request.projectId)?.staleReason !== "snapshot_save_failed",
+    );
     let incrementalBaseline: CodeIndexRequest["incrementalBaseline"];
     if (sameScope && cached && previousManifest && !previousManifest.truncated
       && beforeManifest && !beforeManifest.truncated) {
@@ -1122,7 +1133,16 @@ export class CodeMapService {
       ...(incrementalBaseline ? { incrementalBaseline } : {}),
       onIncrementalApplied: (mode) => { reportedMode = mode; },
     };
-    const providerGraph = scopedCodeMapGraph(await this.#provider.indexProject(providerRequest), request);
+    const rawProviderGraph = await this.#provider.indexProject(providerRequest);
+    if (canZeroWriteCacheHit && cached && reportedMode === "cache-hit" && rawProviderGraph === cached.graph) {
+      return {
+        ...cached,
+        mode: "cache-hit",
+        changedCodeNodeIds: [],
+        changedArchitectureNodeIds: [],
+      };
+    }
+    const providerGraph = scopedCodeMapGraph(rawProviderGraph, request);
     if (providerGraph.projectId !== request.projectId) {
       throw new Error(
         `Code intelligence provider returned project ${providerGraph.projectId} for ${request.projectId}`,
@@ -1170,20 +1190,28 @@ export class CodeMapService {
   ): Promise<void> {
     const current = this.#refreshJobs.get(request.projectId);
     if (!current || current.jobId !== jobId) return;
-    const indexing: CodeMapRefreshJobReceipt = {
-      ...current,
-      phase: "indexing",
-      updatedAt: this.#now(),
+    let active: CodeMapRefreshJobReceipt = current;
+    const markIndexing = () => {
+      if (active.phase === "indexing") return;
+      const next: CodeMapRefreshJobReceipt = {
+        ...active,
+        phase: "indexing",
+        updatedAt: this.#now(),
+      };
+      active = next;
+      this.#refreshJobs.set(request.projectId, next);
+      this.#persistRefreshJob(next);
     };
-    this.#refreshJobs.set(request.projectId, indexing);
-    this.#persistRefreshJob(indexing);
     const observer = createCodeMapIndexObserver();
 
     try {
       assertCurrent();
-      const isolated = this.#isolatedRefreshExecutor
-        ? await this.#isolatedRefreshExecutor(request, assertCurrent)
-        : undefined;
+      let isolated: CodeMapIsolatedRefreshReceipt | undefined;
+      if (this.#isolatedRefreshExecutor) {
+        isolated = await this.#isolatedRefreshExecutor(request, assertCurrent, markIndexing);
+      } else {
+        markIndexing();
+      }
       // Child has already written a fully pinned immutable snapshot. Do not
       // pass or deserialize the graph through IPC. Existing sync readers still
       // hydrate lazily on their next request (migration to child read API is P2).
@@ -1201,7 +1229,7 @@ export class CodeMapService {
       const diagnostics = isolated?.diagnostics ?? observer.snapshot();
       const finishedAt = this.#now();
       const completed: CodeMapRefreshJobReceipt = {
-        ...indexing,
+        ...active,
         state: "succeeded",
         phase: "complete",
         updatedAt: finishedAt,
@@ -1222,7 +1250,7 @@ export class CodeMapService {
       const finishedAt = this.#now();
       const diagnostics = indexDiagnosticsFromError(error) ?? observer.snapshot();
       const failed: CodeMapRefreshJobReceipt = {
-        ...indexing,
+        ...active,
         state: "failed",
         phase: "complete",
         updatedAt: finishedAt,

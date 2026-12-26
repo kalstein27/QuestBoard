@@ -127,6 +127,8 @@ export interface CodeLanguageCoverage {
   semanticUnindexedFileReasons?: Readonly<Record<string, string>>;
   /** Per-owner-node body fingerprints used for intra-file Swift incremental reuse. */
   semanticSymbolFingerprints?: Readonly<Record<string, string>>;
+  /** Per-file [attempted, prepared, resolved] function counts used for exact incremental totals. */
+  semanticFileFunctionCounts?: Readonly<Record<string, readonly [number, number, number]>>;
   fidelity: CodeFidelityLevel;
   providerIds: readonly string[];
   /** True only when a configured provider that could contribute to this language is stale/failed. */

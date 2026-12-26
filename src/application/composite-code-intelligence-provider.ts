@@ -326,6 +326,8 @@ function languageCoverage(
           ? { semanticUnindexedFileReasons: semanticScopes[0].semanticUnindexedFileReasons } : {}),
         ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticSymbolFingerprints
           ? { semanticSymbolFingerprints: semanticScopes[0].semanticSymbolFingerprints } : {}),
+        ...(semanticScopes.length === 1 && semanticScopes[0]?.semanticFileFunctionCounts
+          ? { semanticFileFunctionCounts: semanticScopes[0].semanticFileFunctionCounts } : {}),
         fidelity,
         providerIds,
         degraded: affectedByProviderFailure || semanticScopes.some(scope => scope.degraded),
@@ -354,6 +356,19 @@ function makeCoverage(
  * contribution that describes an exact logical node/relation keeps its stable id.
  * Later providers merge provenance/evidence into that fact instead of replacing it.
  */
+function hasMissingSwiftBuildServerCause(error: unknown): boolean {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor; depth++) {
+    if (cursor instanceof Error) {
+      if (cursor.message.includes("requires a project-local Xcode BSP buildServer.json")) return true;
+      cursor = cursor.cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
 function isProviderGlobalConfigChange(
   providerId: string,
   changes: readonly { path: string }[],
@@ -500,6 +515,7 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     let activeProviderCount = 0;
     let reusedProviderCount = 0;
     let incrementalProviderCount = 0;
+    let unchangedFailedProviderCount = 0;
 
     for (const [index, provider] of this.#providers.entries()) {
       const providerId = provider.providerId?.trim() || `provider-${index + 1}`;
@@ -551,12 +567,29 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
           relationCount: graph.relations.length,
         });
       } catch (error) {
-        // A failed PHP semantic pass must never turn into a successfully
+        // A failed semantic pass must never turn into a successfully
         // persisted file-only graph. The last durable snapshot remains intact.
-        // Other language providers retain their existing degraded fallback.
-        if (error instanceof CodeMapSemanticIndexFailureError) throw error;
-        if ((error as { code?: string } | null)?.code === "code_map_semantic_index_failed") throw error;
+        // Exception: in a mixed-language project where another configured
+        // provider covers repository languages and Swift never configured
+        // Xcode BSP (no buildServer.json and no prior Swift semantic graph),
+        // degrade only sourcekit-lsp so other semantic graphs still publish.
+        const isSemanticFailure = error instanceof CodeMapSemanticIndexFailureError
+          || (error as { code?: string } | null)?.code === "code_map_semantic_index_failed";
         const previous = this.#lastGood.get(providerId)?.get(request.projectId);
+        const hadBaselineSubgraph = Boolean(
+          baseline && extractFreshProviderSubgraph(baseline.graph, providerId, provider.languages),
+        );
+        const hasOtherConfiguredProviderLanguage = this.#providers.some(
+          (other) => other !== provider
+            && (!other.languages || other.languages.some((lang) => includedLanguages.has(lang))),
+        );
+        const isUnconfiguredMixedSwiftBsp = isSemanticFailure
+          && providerId === "sourcekit-lsp"
+          && hasOtherConfiguredProviderLanguage
+          && !previous
+          && !hadBaselineSubgraph
+          && hasMissingSwiftBuildServerCause(error);
+        if (isSemanticFailure && !isUnconfiguredMixedSwiftBsp) throw error;
         const stale = rootIdentity !== undefined && this.#resolveRoot(request.rootPath) === rootIdentity
           && previous?.scope === scope ? previous.graph : undefined;
         if (stale) {
@@ -570,6 +603,11 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
             relationCount: stale.relations.length,
           });
         } else {
+          const baselineProvider = baseline?.graph.coverage?.providers.find((entry) => entry.providerId === providerId);
+          if (baseline && !projectExclusionChanged && baseline.changes.length === 0
+            && baselineProvider?.status === "failed" && baselineProvider.nodeCount === 0) {
+            unchangedFailedProviderCount++;
+          }
           providerCoverage.push({
             providerId,
             status: "failed",
@@ -584,6 +622,11 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
 
     if (rootIdentity !== undefined && this.#resolveRoot(request.rootPath) !== rootIdentity) {
       throw new Error("Code Map project root changed during provider indexing");
+    }
+    if (baseline && !projectExclusionChanged && baseline.changes.length === 0
+      && reusedProviderCount + unchangedFailedProviderCount === activeProviderCount) {
+      request.onIncrementalApplied?.("cache-hit");
+      return baseline.graph;
     }
     const merged = measureCodeMapIndexStage("scip_normalization", () => mergeProviderGraphs(request, contributions));
     const withFiles = measureCodeMapIndexStage("scip_normalization", () => materializeCodeFileHierarchy(
