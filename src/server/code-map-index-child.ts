@@ -65,22 +65,13 @@ process.once("message", (data: unknown) => {
     } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
     const runtime = createConfiguredCodeMapRuntime(process.env, rootReader, publicationToken);
     if (!runtime.service) throw new Error("Isolated Code Map runtime is not configured");
-    const result = await runtime.service.refresh({ ...request, excludedPaths });
-    const snapshotId = runtime.service.snapshotIdentity(request.projectId)?.snapshotId;
-    if (!snapshotId) throw new Error("Isolated Code Map snapshot was not persisted and pinned");
+    const { receipt: baseReceipt, reusedExistingSnapshot: fastReused } =
+      await runtime.service.refreshForIsolatedReceipt({ ...request, excludedPaths });
     const diagnostics = observer.snapshot();
-    const reusedExistingSnapshot = result.mode === "cache-hit"
-      && !diagnostics.stages.some((stage) => stage.stage === "snapshot_save");
+    const reusedExistingSnapshot = fastReused
+      || (baseReceipt.mode === "cache-hit" && !diagnostics.stages.some((stage) => stage.stage === "snapshot_save"));
     const receipt: CodeMapIsolatedRefreshReceipt = {
-      projectId: request.projectId,
-      indexedAt: result.graph.indexedAt,
-      snapshotId,
-      mode: result.mode,
-      nodeCount: result.graph.nodes.length,
-      relationCount: result.graph.relations.length,
-      changedCodeNodeCount: result.changedCodeNodeIds.length,
-      changedArchitectureNodeCount: result.changedArchitectureNodeIds.length,
-      ...(result.midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
+      ...baseReceipt,
       diagnostics,
     };
     finish({

@@ -2692,3 +2692,101 @@ test("J2 (real PHP Parser 5): full vs 1-file and multi-file incremental parity f
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+test("Track 1 performance: zero-load metadata cache-hit skips snapshot.json parse and invalidates on revisionToken change", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-track1-meta-")));
+  try {
+    const root = join(temp, "project");
+    const storeDir = join(temp, "storage");
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src", "A.ts"), "export function alpha() { return 1; }\n");
+
+    const tsProvider: CodeIntelligenceProvider = {
+      providerId: "fixture-ts",
+      languages: ["typescript"],
+      fidelity: "semantic-call",
+      capabilities: { incrementalIndexing: false, impactAnalysis: false, callTrace: true },
+      async indexProject(request) {
+        return {
+          schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+          projectId: request.projectId,
+          rootPath: request.rootPath,
+          indexedAt: "2026-12-27T00:00:00.000Z",
+          nodes: [{
+            id: "code:node:alpha",
+            kind: "function",
+            name: "alpha",
+            canonicalIdentity: "scip:src/A.ts:alpha().",
+            language: "typescript",
+            location: { path: "src/A.ts", startLine: 1, startColumn: 17, endLine: 1, endColumn: 22 },
+          }],
+          relations: [],
+        };
+      },
+    };
+
+    const inventory = new FileSystemCodeFileInventory();
+    const realStore = new FileSystemCodeMapPersistedSnapshotStore(storeDir);
+    const makeService = (store: typeof realStore) => new CodeMapService(
+      new CompositeCodeIntelligenceProvider([tsProvider], inventory),
+      undefined,
+      undefined,
+      undefined,
+      {
+        store,
+        sourceState: new FileSystemCodeMapSourceStateProvider(),
+        providerConfigFingerprint: "fp-track1",
+        rootPathForProject: () => root,
+      },
+      inventory,
+    );
+
+    // 1. Initial full refresh creates both snapshot.json and snapshot-meta/<hash>.json.
+    const svc1 = makeService(realStore);
+    const first = await svc1.refreshForIsolatedReceipt({ projectId: "p-meta", rootPath: root });
+    assert.equal(first.receipt.mode, "full");
+    assert.equal(first.reusedExistingSnapshot, false);
+    const meta = realStore.loadMetadata("p-meta");
+    assert.ok(meta, "metadata sidecar must be persisted alongside snapshot.json");
+    assert.equal(meta.snapshotId, first.receipt.snapshotId);
+    assert.equal(meta.nodeCount, first.receipt.nodeCount);
+
+    // 2. Fresh service (like isolated child) with unchanged files must hit cache-hit with ZERO store.load() calls!
+    let loadCalls = 0;
+    const spyingStore = Object.assign(Object.create(Object.getPrototypeOf(realStore)), realStore, {
+      load(projectId: string) {
+        loadCalls++;
+        return realStore.load(projectId);
+      },
+      loadMetadata(projectId: string) {
+        return realStore.loadMetadata(projectId);
+      },
+      revisionToken(projectId: string) {
+        return realStore.revisionToken(projectId);
+      },
+      save(projectId: string, snapshot: Parameters<typeof realStore.save>[1]) {
+        return realStore.save(projectId, snapshot);
+      },
+    }) as FileSystemCodeMapPersistedSnapshotStore;
+
+    const svc2 = makeService(spyingStore);
+    const hit = await svc2.refreshForIsolatedReceipt({ projectId: "p-meta", rootPath: root });
+    assert.equal(hit.receipt.mode, "cache-hit");
+    assert.equal(hit.reusedExistingSnapshot, true);
+    assert.equal(hit.receipt.snapshotId, first.receipt.snapshotId);
+    assert.equal(loadCalls, 0, "zero-load cache-hit must never deserialize snapshot.json");
+
+    // 3. Out-of-band modification of snapshot.json changes its revisionToken -> loadMetadata fails closed!
+    const snapPath = join(storeDir, "snapshots",
+      (await import("node:crypto")).createHash("sha256").update("p-meta").digest("hex"), "snapshot.json");
+    const future = new Date(Date.now() + 60_000);
+    await utimes(snapPath, future, future);
+    assert.equal(realStore.loadMetadata("p-meta"), undefined, "metadata must invalidate when snapshot.json revisionToken changes");
+    const svc3 = makeService(spyingStore);
+    const fallbackHit = await svc3.refreshForIsolatedReceipt({ projectId: "p-meta", rootPath: root });
+    assert.equal(fallbackHit.receipt.mode, "cache-hit");
+    assert.equal(loadCalls, 1, "when metadata is stale, must fall back cleanly to loading snapshot.json");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});

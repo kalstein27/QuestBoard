@@ -108,22 +108,48 @@ function providerProvenance(
   };
 }
 
+function hasExactSortedProvenance(
+  existing: readonly CodeFactProvenance[] | undefined,
+  addition: CodeFactProvenance,
+): boolean {
+  if (!existing || existing.length === 0) return false;
+  let found = false;
+  for (let i = 0; i < existing.length; i++) {
+    const entry = existing[i]!;
+    if (i > 0 && existing[i - 1]!.providerId.localeCompare(entry.providerId) >= 0) return false;
+    if (entry.providerId === addition.providerId) {
+      if (entry.fidelity !== addition.fidelity || entry.freshness !== addition.freshness) return false;
+      found = true;
+    }
+  }
+  return found;
+}
+
 function annotateContribution(contribution: ProviderContribution): CodeGraphSnapshot {
   const provenance = providerProvenance(
     contribution.provider,
     contribution.providerId,
     contribution.status,
   );
+  // Preserve untouched node and relation object references whenever provenance
+  // already matches so downstream incremental diffs skip unchanged facts in O(1).
+  let nodesChanged = false;
+  const nodes = contribution.graph.nodes.map((node) => {
+    if (hasExactSortedProvenance(node.provenance, provenance)) return node;
+    nodesChanged = true;
+    return { ...node, provenance: mergeProvenance(node.provenance, [provenance]) };
+  });
+  let relationsChanged = false;
+  const relations = contribution.graph.relations.map((relation) => {
+    if (hasExactSortedProvenance(relation.provenance, provenance)) return relation;
+    relationsChanged = true;
+    return { ...relation, provenance: mergeProvenance(relation.provenance, [provenance]) };
+  });
+  if (!nodesChanged && !relationsChanged) return contribution.graph;
   return {
     ...contribution.graph,
-    nodes: contribution.graph.nodes.map((node) => ({
-      ...node,
-      provenance: mergeProvenance(node.provenance, [provenance]),
-    })),
-    relations: contribution.graph.relations.map((relation) => ({
-      ...relation,
-      provenance: mergeProvenance(relation.provenance, [provenance]),
-    })),
+    nodes: nodesChanged ? nodes : contribution.graph.nodes,
+    relations: relationsChanged ? relations : contribution.graph.relations,
   };
 }
 
@@ -143,6 +169,59 @@ function mergeProviderGraphs(
   request: CodeIndexRequest,
   contributions: readonly ProviderContribution[],
 ): CodeGraphSnapshot {
+  const annotatedContributions = contributions.map((contribution) => ({
+    providerId: contribution.providerId,
+    graph: annotateContribution(contribution),
+  }));
+  // Single-provider fast-path: when node merge keys and relation merge keys are
+  // already unique (the common SCIP PHP/TS/Swift case), avoid re-allocating and
+  // re-hashing hundreds of thousands of nodes and relations while keeping exact
+  // object references intact for O(1) incremental diffing.
+  if (annotatedContributions.length === 1) {
+    const only = annotatedContributions[0]!.graph;
+    const seenNodeKeys = new Set<string>();
+    const seenNodeIds = new Set<string>();
+    let hasDuplicate = false;
+    for (const node of only.nodes) {
+      const key = nodeMergeKey(node);
+      if (seenNodeKeys.has(key) || seenNodeIds.has(node.id)) {
+        hasDuplicate = true;
+        break;
+      }
+      seenNodeKeys.add(key);
+      seenNodeIds.add(node.id);
+    }
+    if (!hasDuplicate) {
+      const seenRelKeys = new Set<string>();
+      const seenRelIds = new Set<string>();
+      for (const relation of only.relations) {
+        const key = relationMergeKey(relation);
+        if (seenRelKeys.has(key) || seenRelIds.has(relation.id)) {
+          hasDuplicate = true;
+          break;
+        }
+        seenRelKeys.add(key);
+        seenRelIds.add(relation.id);
+      }
+    }
+    if (!hasDuplicate) {
+      return {
+        schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+        projectId: request.projectId,
+        rootPath: request.rootPath,
+        indexedAt: only.indexedAt,
+        nodes: only.nodes,
+        relations: only.relations,
+        ...(only.unresolvedPhpMethodCalls !== undefined ? {
+          unresolvedPhpMethodCalls: [...only.unresolvedPhpMethodCalls]
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        } : {}),
+        ...(only.providerRuns?.length ? {
+          providerRuns: [...only.providerRuns].sort((a, b) => a.providerId.localeCompare(b.providerId)),
+        } : {}),
+      };
+    }
+  }
   const nodes: CodeNode[] = [];
   const relations: CodeRelation[] = [];
   const nodeByMergeKey = new Map<string, CodeNode>();
@@ -153,10 +232,6 @@ function mergeProviderGraphs(
   const relationByMergeKey = new Map<string, CodeRelation>();
   const relationIndexById = new Map<string, number>();
   const usedRelationIds = new Set<string>();
-  const annotatedContributions = contributions.map((contribution) => ({
-    providerId: contribution.providerId,
-    graph: annotateContribution(contribution),
-  }));
 
   for (const { providerId, graph } of annotatedContributions) {
     const idMap = new Map<string, string>();
@@ -686,7 +761,7 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     );
     const coverage = makeCoverage(withStructure, providerCoverage, contributions, excludedLanguages);
     const snapshot: CodeGraphSnapshot = { ...withStructure, coverage };
-    assertValidCodeGraphSnapshot(snapshot);
+    if (withStructure !== withFiles) assertValidCodeGraphSnapshot(snapshot);
     if (baseline && !projectExclusionChanged) {
       if (activeProviderCount === 0 && baseline.changes.length === 0) {
         request.onIncrementalApplied?.("cache-hit");

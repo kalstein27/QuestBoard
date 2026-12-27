@@ -49,8 +49,35 @@ export interface PersistedCodeMapSnapshotEnvelope {
   graph: CodeGraphSnapshot;
 }
 
+export interface PersistedCodeMapSnapshotMetadata {
+  formatVersion: typeof CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION;
+  graphSchemaVersion: CodeGraphSnapshot["schemaVersion"];
+  projectId: string;
+  rootIdentity: string;
+  providerConfigFingerprint: string;
+  sourceManifestFingerprint?: string;
+  sourceManifest?: CodeMapSourceManifest;
+  indexedExcludedPaths?: readonly string[];
+  graphDigest?: string;
+  snapshotId?: string;
+  providerRunFingerprint?: string;
+  persistedAt: string;
+  indexedAt: string;
+  nodeCount: number;
+  relationCount: number;
+  /** Exact live revision token of snapshot.json when this metadata was committed. */
+  snapshotRevisionToken: string;
+  providerSummary?: readonly {
+    providerId: string;
+    status: "fresh" | "stale" | "failed";
+    nodeCount: number;
+  }[];
+}
+
 export interface CodeMapPersistedSnapshotStore {
   load(projectId: string): unknown | undefined;
+  /** Lightweight metadata sidecar pinned to live snapshot.json revisionToken; never parses graph. */
+  loadMetadata?(projectId: string): PersistedCodeMapSnapshotMetadata | undefined;
   /** Cheap transaction-time revision pin; never deserialize a raw graph. */
   revisionToken?(projectId: string): string | undefined;
   snapshotSize?(projectId: string): CodeMapSnapshotSize | undefined;

@@ -398,14 +398,33 @@ export function projectCodeArchitecture(graph: CodeGraphSnapshot): CodeArchitect
       sourceRelationIds: [...relation.sourceRelationIds].sort(),
     }));
 
-  return {
+  const quality = projectionQuality(nodes, relations, graph);
+  const candidateCount = quality.diagnostics?.sourceSymbolCount ?? 0;
+  const projection: CodeArchitectureProjection = {
     projectId: graph.projectId,
     sourceIndexedAt: graph.indexedAt,
-    quality: projectionQuality(nodes, relations, graph),
+    quality,
     nodes,
     relations,
-    ...(graph.nodes.filter(isProjectArchitectureCandidate).length >= 200
-      ? { subsystems: projectSourceSubsystems(graph) }
-      : {}),
   };
+  if (candidateCount >= 200) {
+    let computed = false;
+    let cachedSubsystems: CodeArchitectureSubsystemLens | undefined;
+    Object.defineProperty(projection, "subsystems", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!computed) {
+          cachedSubsystems = projectSourceSubsystems(graph);
+          computed = true;
+        }
+        return cachedSubsystems;
+      },
+      set(value: CodeArchitectureSubsystemLens | undefined) {
+        cachedSubsystems = value;
+        computed = true;
+      },
+    });
+  }
+  return projection;
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createCodeMapIndexObserver, indexDiagnosticsFromError, measureCodeMapIndexStage,
-  type CodeMapIndexDiagnostics } from "./code-map-index-observability.js";
+  recordCodeMapIncrementalDecision, type CodeMapIndexDiagnostics } from "./code-map-index-observability.js";
 import { findCodeMapResourceError } from "./code-map-resource-error.js";
 import type { CodeMapSnapshotSize } from "./code-map-persistence.js";
 import { computeCodeMapSnapshotIdentity, type CodeMapSnapshotIdentity } from "./code-map-snapshot-identity.js";
@@ -269,23 +269,157 @@ function stripMidIndexMutatedFingerprints(
   return { ...graph, coverage: { ...graph.coverage, languages } };
 }
 
-function codeRelationFingerprint(relation: CodeGraphSnapshot["relations"][number]): string {
-  return JSON.stringify({
-    from: relation.from,
-    to: relation.to,
-    kind: relation.kind,
-    confidence: relation.confidence,
-    evidence: [...(relation.evidence ?? [])]
-      .map((entry) => ({ location: entry.location, label: entry.label, receiverClass: entry.receiverClass }))
-      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
-    provenance: [...(relation.provenance ?? [])]
-      .map((entry) => ({
-        providerId: entry.providerId,
-        fidelity: entry.fidelity,
-        freshness: entry.freshness,
-      }))
-      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
-  });
+function sameCodeLocation(
+  left: CodeGraphSnapshot["nodes"][number]["location"],
+  right: CodeGraphSnapshot["nodes"][number]["location"],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.path === right.path
+    && left.startLine === right.startLine
+    && left.startColumn === right.startColumn
+    && left.endLine === right.endLine
+    && left.endColumn === right.endColumn;
+}
+
+function sameCodeProvenance(
+  left: CodeGraphSnapshot["nodes"][number]["provenance"],
+  right: CodeGraphSnapshot["nodes"][number]["provenance"],
+): boolean {
+  if (left === right) return true;
+  const aLen = left?.length ?? 0;
+  const bLen = right?.length ?? 0;
+  if (aLen !== bLen) return false;
+  if (aLen === 0) return true;
+  if (aLen === 1) {
+    const a = left![0]!;
+    const b = right![0]!;
+    return a.providerId === b.providerId && a.fidelity === b.fidelity && a.freshness === b.freshness;
+  }
+  const norm = (items: NonNullable<typeof left>) =>
+    items.map((entry) => `${entry.providerId}\0${entry.fidelity ?? ""}\0${entry.freshness}`).sort();
+  const aKeys = norm(left!);
+  const bKeys = norm(right!);
+  for (let i = 0; i < aLen; i++) {
+    if (aKeys[i] !== bKeys[i]) return false;
+  }
+  return true;
+}
+
+function sameCodeEvidence(
+  left: CodeGraphSnapshot["relations"][number]["evidence"],
+  right: CodeGraphSnapshot["relations"][number]["evidence"],
+): boolean {
+  if (left === right) return true;
+  const aLen = left?.length ?? 0;
+  const bLen = right?.length ?? 0;
+  if (aLen !== bLen) return false;
+  if (aLen === 0) return true;
+  if (aLen === 1) {
+    const a = left![0]!;
+    const b = right![0]!;
+    return a.label === b.label
+      && a.receiverClass === b.receiverClass
+      && sameCodeLocation(a.location, b.location);
+  }
+  const norm = (items: NonNullable<typeof left>) =>
+    items.map((entry) => JSON.stringify({
+      location: entry.location,
+      label: entry.label,
+      receiverClass: entry.receiverClass,
+    })).sort();
+  const aKeys = norm(left!);
+  const bKeys = norm(right!);
+  for (let i = 0; i < aLen; i++) {
+    if (aKeys[i] !== bKeys[i]) return false;
+  }
+  return true;
+}
+
+function sameCodeNodeFields(
+  left: CodeGraphSnapshot["nodes"][number],
+  right: CodeGraphSnapshot["nodes"][number],
+): boolean {
+  if (left === right) return true;
+  return left.kind === right.kind
+    && left.name === right.name
+    && left.canonicalIdentity === right.canonicalIdentity
+    && left.language === right.language
+    && left.signature === right.signature
+    && left.exported === right.exported
+    && sameCodeLocation(left.location, right.location)
+    && sameCodeProvenance(left.provenance, right.provenance);
+}
+
+function sameCodeRelationFields(
+  left: CodeGraphSnapshot["relations"][number],
+  right: CodeGraphSnapshot["relations"][number],
+): boolean {
+  if (left === right) return true;
+  return left.from === right.from
+    && left.to === right.to
+    && left.kind === right.kind
+    && left.confidence === right.confidence
+    && sameCodeEvidence(left.evidence, right.evidence)
+    && sameCodeProvenance(left.provenance, right.provenance);
+}
+
+function changedCodeNodeIds(
+  previous: CodeGraphSnapshot | undefined,
+  next: CodeGraphSnapshot,
+): string[] {
+  if (!previous) return next.nodes.map((node) => node.id).sort();
+  if (previous === next) return [];
+
+  const previousById = new Map<string, CodeGraphSnapshot["nodes"][number]>();
+  for (const node of previous.nodes) previousById.set(node.id, node);
+  const nextById = new Map<string, CodeGraphSnapshot["nodes"][number]>();
+  for (const node of next.nodes) nextById.set(node.id, node);
+
+  const changed = new Set<string>();
+  for (const [id, before] of previousById) {
+    const after = nextById.get(id);
+    if (!after || !sameCodeNodeFields(before, after)) {
+      changed.add(id);
+    }
+  }
+  for (const id of nextById.keys()) {
+    if (!previousById.has(id)) changed.add(id);
+  }
+
+  // Relation IDs are unique within each valid snapshot, so a node's attached
+  // relation fingerprint list changes iff an incident relation was added,
+  // removed, or modified. Skipping reference-equal untouched relations avoids
+  // serializing hundreds of thousands of unchanged edges during incremental refresh.
+  const prevRelById = new Map<string, CodeGraphSnapshot["relations"][number]>();
+  for (const relation of previous.relations) prevRelById.set(relation.id, relation);
+  const seenPrevIds = new Set<string>();
+  for (const relation of next.relations) {
+    const before = prevRelById.get(relation.id);
+    if (before === relation) {
+      seenPrevIds.add(relation.id);
+      continue;
+    }
+    if (!before) {
+      if (previousById.has(relation.from) || nextById.has(relation.from)) changed.add(relation.from);
+      if (previousById.has(relation.to) || nextById.has(relation.to)) changed.add(relation.to);
+      continue;
+    }
+    seenPrevIds.add(relation.id);
+    if (!sameCodeRelationFields(before, relation)) {
+      for (const endpoint of [before.from, before.to, relation.from, relation.to]) {
+        if (previousById.has(endpoint) || nextById.has(endpoint)) changed.add(endpoint);
+      }
+    }
+  }
+  if (seenPrevIds.size < previous.relations.length) {
+    for (const before of previous.relations) {
+      if (seenPrevIds.has(before.id)) continue;
+      if (previousById.has(before.from) || nextById.has(before.from)) changed.add(before.from);
+      if (previousById.has(before.to) || nextById.has(before.to)) changed.add(before.to);
+    }
+  }
+  return [...changed].sort();
 }
 
 function pushAttachedRelation(
@@ -298,68 +432,15 @@ function pushAttachedRelation(
   else index.set(nodeId, [fingerprint]);
 }
 
-function codeRelationFingerprintsByNode(graph: CodeGraphSnapshot): Map<string, readonly string[]> {
-  const index = new Map<string, string[]>();
-  for (const relation of graph.relations) {
-    const fingerprint = `${relation.id}:${codeRelationFingerprint(relation)}`;
-    pushAttachedRelation(index, relation.from, fingerprint);
-    if (relation.to !== relation.from) pushAttachedRelation(index, relation.to, fingerprint);
-  }
-  for (const fingerprints of index.values()) fingerprints.sort();
-  return index;
-}
-
-function codeNodeFingerprint(
-  node: CodeGraphSnapshot["nodes"][number],
-  attachedRelations: readonly string[],
-): string {
-  return JSON.stringify({
-    kind: node.kind,
-    name: node.name,
-    canonicalIdentity: node.canonicalIdentity,
-    language: node.language,
-    location: node.location,
-    signature: node.signature,
-    exported: node.exported,
-    provenance: [...(node.provenance ?? [])]
-      .map((entry) => ({
-        providerId: entry.providerId,
-        fidelity: entry.fidelity,
-        freshness: entry.freshness,
-      }))
-      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
-    relations: attachedRelations,
-  });
-}
-
-function changedCodeNodeIds(
-  previous: CodeGraphSnapshot | undefined,
-  next: CodeGraphSnapshot,
-): string[] {
-  if (!previous) return next.nodes.map((node) => node.id).sort();
-
-  const previousById = new Map(previous.nodes.map((node) => [node.id, node] as const));
-  const nextById = new Map(next.nodes.map((node) => [node.id, node] as const));
-  const previousRelationsByNode = codeRelationFingerprintsByNode(previous);
-  const nextRelationsByNode = codeRelationFingerprintsByNode(next);
-  const allIds = new Set([...previousById.keys(), ...nextById.keys()]);
-  const changed: string[] = [];
-
-  for (const id of allIds) {
-    const before = previousById.get(id);
-    const after = nextById.get(id);
-    if (!before || !after) {
-      changed.push(id);
-      continue;
-    }
-    if (
-      codeNodeFingerprint(before, previousRelationsByNode.get(id) ?? [])
-      !== codeNodeFingerprint(after, nextRelationsByNode.get(id) ?? [])
-    ) {
-      changed.push(id);
-    }
-  }
-  return changed.sort();
+function createLazyCodeMapSnapshot(graph: CodeGraphSnapshot): CodeMapSnapshot {
+  let projection: CodeArchitectureProjection | undefined;
+  return {
+    graph,
+    get projection(): CodeArchitectureProjection {
+      projection ??= projectCodeArchitecture(graph);
+      return projection;
+    },
+  };
 }
 
 function architectureRelationFingerprintsByNode(
@@ -1117,7 +1198,112 @@ export class CodeMapService {
     return this.#provider.indexIncremental(normalized, baseline, changes);
   }
 
+  /**
+   * Isolated refresh fast-path: checks live source manifest against the pinned
+   * snapshot-meta.json sidecar before ever loading or parsing snapshot.json.
+   * Falls back seamlessly to a full refresh (reusing the computed manifest) when
+   * any file changed or metadata is absent/stale.
+   */
+  async refreshForIsolatedReceipt(request: CodeIndexRequest): Promise<{
+    receipt: CodeMapIsolatedRefreshReceipt;
+    reusedExistingSnapshot: boolean;
+  }> {
+    request = this.#normalizedRefreshRequest(request);
+    this.#persistence?.validateStorageRootForProject?.(request.rootPath);
+    this.#refreshFence(request);
+
+    const persistence = this.#persistence;
+    const sourceState = persistence?.sourceState;
+    let beforeManifest: CodeMapSourceManifest | undefined;
+    let before: string | undefined;
+    let beforeTruncated = false;
+    try {
+      beforeManifest = measureCodeMapIndexStage("file_inventory",
+        () => sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths));
+      before = beforeManifest?.fingerprint ?? measureCodeMapIndexStage("file_inventory",
+        () => sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths));
+      beforeTruncated = beforeManifest?.truncated ?? false;
+    } catch { /* No verified baseline: fall through to standard refresh. */ }
+
+    if (persistence && !request.changes?.length && before && !beforeTruncated) {
+      const meta = persistence.store.loadMetadata?.(request.projectId);
+      const currentRoot = this.#currentRootIdentity(request.rootPath);
+      const providersReusable = Boolean(
+        meta?.providerSummary
+        && meta.providerSummary.every((entry) =>
+          entry.status === "fresh" || (entry.status === "failed" && entry.nodeCount === 0)),
+      );
+      if (meta
+        && meta.formatVersion === CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION
+        && meta.graphSchemaVersion === CODE_GRAPH_SCHEMA_VERSION
+        && meta.projectId === request.projectId
+        && currentRoot !== undefined && meta.rootIdentity === currentRoot
+        && meta.providerConfigFingerprint === persistence.providerConfigFingerprint
+        && JSON.stringify(normalizeCodeMapExcludedPaths(meta.indexedExcludedPaths ?? []))
+          === JSON.stringify(request.excludedPaths ?? [])
+        && meta.snapshotId && meta.graphDigest
+        && meta.sourceManifestFingerprint === before
+        && meta.sourceManifest && !meta.sourceManifest.truncated
+        && providersReusable) {
+        recordCodeMapIncrementalDecision({
+          attempted: true,
+          applied: true,
+          reason: "cache_hit",
+          changedFileCount: 0,
+        });
+        return {
+          receipt: {
+            projectId: request.projectId,
+            indexedAt: meta.indexedAt,
+            snapshotId: meta.snapshotId,
+            mode: "cache-hit",
+            nodeCount: meta.nodeCount,
+            relationCount: meta.relationCount,
+            changedCodeNodeCount: 0,
+            changedArchitectureNodeCount: 0,
+          },
+          reusedExistingSnapshot: true,
+        };
+      }
+    }
+
+    const result = await this.#refreshInternal(request, {
+      manifest: beforeManifest,
+      fingerprint: before,
+      truncated: beforeTruncated,
+      computed: true,
+    });
+    const snapshotId = this.snapshotIdentity(request.projectId)?.snapshotId;
+    if (!snapshotId) throw new Error("Isolated Code Map snapshot was not persisted and pinned");
+    return {
+      receipt: {
+        projectId: request.projectId,
+        indexedAt: result.graph.indexedAt,
+        snapshotId,
+        mode: result.mode,
+        nodeCount: result.graph.nodes.length,
+        relationCount: result.graph.relations.length,
+        changedCodeNodeCount: result.changedCodeNodeIds.length,
+        changedArchitectureNodeCount: result.changedArchitectureNodeIds.length,
+        ...(result.midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
+      },
+      reusedExistingSnapshot: result.mode === "cache-hit",
+    };
+  }
+
   async refresh(request: CodeIndexRequest): Promise<CodeMapRefreshResult> {
+    return await this.#refreshInternal(request);
+  }
+
+  async #refreshInternal(
+    request: CodeIndexRequest,
+    precomputedBefore?: {
+      manifest: CodeMapSourceManifest | undefined;
+      fingerprint: string | undefined;
+      truncated: boolean;
+      computed: boolean;
+    },
+  ): Promise<CodeMapRefreshResult> {
     request = this.#normalizedRefreshRequest(request);
     this.#persistence?.validateStorageRootForProject?.(request.rootPath);
     const assertCurrent = this.#refreshFence(request);
@@ -1130,7 +1316,8 @@ export class CodeMapService {
     if (incremental && cached && request.changes?.length === 0
       && (!this.#persistence || this.#refreshFreshness(request.projectId, request.rootPath).freshness === "current")) {
       return {
-        ...cached,
+        graph: cached.graph,
+        get projection() { return cached.projection; },
         mode: "cache-hit",
         changedCodeNodeIds: [],
         changedArchitectureNodeIds: [],
@@ -1143,16 +1330,18 @@ export class CodeMapService {
       request = full;
     }
     const sourceState = this.#persistence?.sourceState;
-    let beforeManifest: CodeMapSourceManifest | undefined;
-    let before: string | undefined;
-    let beforeTruncated = false;
-    try {
-      beforeManifest = measureCodeMapIndexStage("file_inventory",
-        () => sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths));
-      before = beforeManifest?.fingerprint ?? measureCodeMapIndexStage("file_inventory",
-        () => sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths));
-      beforeTruncated = beforeManifest?.truncated ?? false;
-    } catch { /* No verified baseline: persist unknown, not current. */ }
+    let beforeManifest: CodeMapSourceManifest | undefined = precomputedBefore?.manifest;
+    let before: string | undefined = precomputedBefore?.fingerprint;
+    let beforeTruncated = precomputedBefore?.truncated ?? false;
+    if (!precomputedBefore?.computed) {
+      try {
+        beforeManifest = measureCodeMapIndexStage("file_inventory",
+          () => sourceState?.sourceManifest?.(request.rootPath, request.excludedPaths));
+        before = beforeManifest?.fingerprint ?? measureCodeMapIndexStage("file_inventory",
+          () => sourceState?.sourceManifestFingerprint(request.rootPath, request.excludedPaths));
+        beforeTruncated = beforeManifest?.truncated ?? false;
+      } catch { /* No verified baseline: persist unknown, not current. */ }
+    }
 
     // Freeze the file universe to files present when indexing begins so files
     // added mid-refresh are ignored cleanly and picked up by the next refresh.
@@ -1188,7 +1377,8 @@ export class CodeMapService {
     const rawProviderGraph = await this.#provider.indexProject(providerRequest);
     if (canZeroWriteCacheHit && cached && reportedMode === "cache-hit" && rawProviderGraph === cached.graph) {
       return {
-        ...cached,
+        graph: cached.graph,
+        get projection() { return cached.projection; },
         mode: "cache-hit",
         changedCodeNodeIds: [],
         changedArchitectureNodeIds: [],
@@ -1215,24 +1405,36 @@ export class CodeMapService {
         })
       : providerGraph;
 
-    const projection = measureCodeMapIndexStage("scip_normalization", () => projectCodeArchitecture(graph));
     const changedRawNodeIds = measureCodeMapIndexStage("scip_normalization", () => changedCodeNodeIds(cached?.graph, graph));
-    const changedMacroNodeIds = measureCodeMapIndexStage("scip_normalization", () => changedArchitectureNodeIds(cached?.projection, projection));
-    const snapshot: CodeMapSnapshot = { graph, projection };
+    let eagerProjection: CodeArchitectureProjection | undefined;
+    let changedMacroNodeIds: string[];
+    if (cached && changedRawNodeIds.length === 0) {
+      // Purely identical node/relation content cannot change the deterministic
+      // architecture projection; avoid projecting both giant graphs unnecessarily.
+      changedMacroNodeIds = [];
+    } else {
+      eagerProjection = measureCodeMapIndexStage("scip_normalization", () => projectCodeArchitecture(graph));
+      changedMacroNodeIds = measureCodeMapIndexStage("scip_normalization",
+        () => changedArchitectureNodeIds(cached?.projection, eagerProjection!));
+    }
     // Publish only after a durable write succeeds. Otherwise a restart
     // exposes the previous snapshot while the daemon claims "current".
     assertCurrent();
     const persisted = await measureCodeMapIndexStage("snapshot_save", () => this.#recordFreshIndex(
       request.projectId, request.rootPath, graph, request.excludedPaths ?? [],
       beforeManifest, before, beforeTruncated, assertCurrent));
-    const savedSnapshot: CodeMapSnapshot = persisted.graph === graph ? snapshot : { graph: persisted.graph, projection };
+    const savedSnapshot: CodeMapSnapshot = eagerProjection
+      ? { graph: persisted.graph, projection: eagerProjection }
+      : createLazyCodeMapSnapshot(persisted.graph);
     this.#cache.set(request.projectId, savedSnapshot);
     this.#hydrationAttempted.add(request.projectId);
     this.#hydrationDiagnostics.delete(request.projectId);
 
+    const mode = reportedMode ?? (request.changes?.length ? "incremental" : "full");
     return {
-      ...savedSnapshot,
-      mode: reportedMode ?? (request.changes?.length ? "incremental" : "full"),
+      graph: savedSnapshot.graph,
+      get projection() { return savedSnapshot.projection; },
+      mode,
       changedCodeNodeIds: changedRawNodeIds,
       changedArchitectureNodeIds: changedMacroNodeIds,
       ...(persisted.midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
@@ -1680,10 +1882,7 @@ export class CodeMapService {
         return;
       }
     }
-    const snapshot: CodeMapSnapshot = {
-      graph,
-      projection: projectCodeArchitecture(graph),
-    };
+    const snapshot: CodeMapSnapshot = createLazyCodeMapSnapshot(graph);
     this.#cache.set(projectId, snapshot);
     this.#indexedRootIdentities.set(projectId, rootIdentity);
     this.#sourceManifestFingerprints.set(projectId, envelope.sourceManifestFingerprint);
@@ -1697,7 +1896,6 @@ export class CodeMapService {
     }
     this.#snapshotStates.set(projectId, { snapshotSource: "persisted", freshness: "unknown" });
     this.#hydrationDiagnostics.delete(projectId);
-    this.#refreshFreshness(projectId, rootPath);
   }
 }
 

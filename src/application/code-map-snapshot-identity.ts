@@ -2,26 +2,93 @@ import { createHash } from "node:crypto";
 import type { CodeGraphSnapshot } from "./code-intelligence.js";
 import { CodeMapQueryError } from "./code-map-query.js";
 
-/** Stable serialization independent of object property insertion order. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.entries(value).filter(([, entry]) => entry !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, entry]) => `${JSON.stringify(key)}:${canonical(entry)}`).join(",")}}`;
+interface CachedKeyOrder {
+  readonly keys: readonly string[];
+  readonly prefixes: readonly string[];
+}
+
+const EMPTY_KEY_ORDER: CachedKeyOrder = { keys: [], prefixes: [] };
+const MAX_CACHED_KEY_SHAPES = 512;
+const keyOrderCache = new Map<string, CachedKeyOrder>();
+
+function sortedKeysFor(obj: Record<string, unknown>): CachedKeyOrder {
+  const rawKeys = Object.keys(obj);
+  const length = rawKeys.length;
+  if (length === 0) return EMPTY_KEY_ORDER;
+  if (length === 1) {
+    const key = rawKeys[0]!;
+    const hit = keyOrderCache.get(key);
+    if (hit) return hit;
+    const entry: CachedKeyOrder = { keys: [key], prefixes: [`${JSON.stringify(key)}:`] };
+    if (keyOrderCache.size < MAX_CACHED_KEY_SHAPES) keyOrderCache.set(key, entry);
+    return entry;
   }
-  return JSON.stringify(value);
+  const shapeKey = rawKeys.join("\0");
+  const hit = keyOrderCache.get(shapeKey);
+  if (hit) return hit;
+  const sorted = rawKeys.slice().sort((a, b) => a.localeCompare(b));
+  const entry: CachedKeyOrder = {
+    keys: sorted,
+    prefixes: sorted.map((key) => `${JSON.stringify(key)}:`),
+  };
+  if (keyOrderCache.size < MAX_CACHED_KEY_SHAPES) keyOrderCache.set(shapeKey, entry);
+  return entry;
+}
+
+/** Streams exact localeCompare-ordered canonical JSON without intermediate allocations. */
+function writeCanonical(value: unknown, append: (text: string) => void): void {
+  if (value === null) {
+    append("null");
+    return;
+  }
+  const type = typeof value;
+  if (type === "string") {
+    append(JSON.stringify(value));
+    return;
+  }
+  if (type === "number") {
+    append(Number.isFinite(value as number) ? String(value) : "null");
+    return;
+  }
+  if (type === "boolean") {
+    append((value as boolean) ? "true" : "false");
+    return;
+  }
+  if (Array.isArray(value)) {
+    append("[");
+    for (let i = 0; i < value.length; i++) {
+      if (i) append(",");
+      const element = value[i];
+      if (element !== undefined) writeCanonical(element, append);
+    }
+    append("]");
+    return;
+  }
+  if (type === "object") {
+    const obj = value as Record<string, unknown>;
+    const order = sortedKeysFor(obj);
+    append("{");
+    let first = true;
+    for (let i = 0; i < order.keys.length; i++) {
+      const entry = obj[order.keys[i]!];
+      if (entry === undefined) continue;
+      if (!first) append(",");
+      first = false;
+      append(order.prefixes[i]!);
+      writeCanonical(entry, append);
+    }
+    append("}");
+    return;
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized !== undefined) append(serialized);
 }
 
 function sha256(value: unknown): string {
   const hash = createHash("sha256");
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return hash.update(canonical(value)).digest("hex");
-  }
-  // The graph's node/relation arrays dominate its canonical representation.
-  // Feed the exact existing serialization in bounded batches instead of
-  // materializing the entire graph as one string. Keep nested canonical
-  // ordering and the persisted digest contract unchanged.
+  // Feed the exact canonical representation in bounded batches instead of
+  // materializing the entire graph as one string or re-sorting identical
+  // object shapes with ICU localeCompare millions of times.
   let chunk = "";
   const append = (text: string) => {
     chunk += text;
@@ -30,26 +97,9 @@ function sha256(value: unknown): string {
       chunk = "";
     }
   };
-  append("{");
-  let first = true;
-  for (const [key, entry] of Object.entries(value)
-    .filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b))) {
-    if (!first) append(",");
-    first = false;
-    append(JSON.stringify(key) + ":");
-    if (Array.isArray(entry)) {
-      append("[");
-      for (let i = 0; i < entry.length; i++) {
-        if (i) append(",");
-        append(canonical(entry[i]) ?? "");
-      }
-      append("]");
-    } else {
-      append(String(canonical(entry)));
-    }
-  }
-  append("}");
-  return hash.update(chunk).digest("hex");
+  writeCanonical(value, append);
+  if (chunk) hash.update(chunk);
+  return hash.digest("hex");
 }
 
 export interface CodeMapSnapshotIdentity {

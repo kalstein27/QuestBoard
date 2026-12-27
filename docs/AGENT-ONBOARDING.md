@@ -57,9 +57,27 @@ Calling `questboard_refresh_code_map` (or `POST /projects/:id/code-map/refresh`)
   - **Swift (`sourcekit-lsp`, macOS Xcode)**: re-indexes only changed Swift files plus 1-hop callers with intra-file function-body hash reuse.
 - **Inspecting incremental readiness & decline reasons**:
   - `questboard_get_code_map_status` reports `incrementalIndexing: { ready, reason }` for the current project/environment.
-  - `questboard_get_code_map_refresh_status` and `code_map_refresh` daemon logs report `incremental: { providerId, attempted, applied, reason, changedFileCount, reparseFileCount, maxReparseFiles }` whenever incremental indexing was attempted or declined (e.g. `external_executable_without_selection`, `reparse_limit_exceeded`, `global_config_changed`, `baseline_degraded`, `incremental_indexer_failed`).
+  - `questboard_get_code_map_refresh_status` and `code_map_refresh` daemon logs report `incremental: { providerId, attempted, applied, reason, changedFileCount, reparseFileCount, maxReparseFiles }` whenever incremental indexing was attempted or declined (e.g. `external_executable_without_selection`, `reparse_limit_exceeded`, `global_config_changed`, `baseline_degraded`, `declaration_cache_missing`, `incremental_indexer_failed`).
 - **Do not misread `capabilities.incrementalIndexing: false`**: individual providers still report `capabilities.incrementalIndexing: false` to prevent callers from passing untrusted manual `changes[]` hints; QuestBoard's internal manifest-based incremental path is active when `incrementalIndexing.ready` is `true`.
 - **Editing while indexing is safe**: when exact manifests are available, modifying, adding, or deleting source files during a refresh does not discard completed work. QuestBoard persists the baseline snapshot honestly as `stale` and automatically runs up to 2 bounded incremental catch-up passes inside the same refresh job.
+
+### PHP semantic indexing and fast incremental setup
+
+1. **Project & daemon prerequisites**:
+   - The target PHP project must have `composer.json`, `composer.lock`, and `vendor/autoload.php`.
+   - Set `QUESTBOARD_PHP_EXECUTABLE` in the daemon environment if `php` is not on the default `PATH` (for QuestBoard's read-only PHP Parser 5 lexical AST extraction). Enabling CLI OPcache (`opcache.enable_cli=1` with `opcache.file_cache`) on that PHP binary reduces PHP startup overhead.
+   - For the project-local `vendor/bin/scip-php` (`.bat` on Windows), QuestBoard's native bridge (`scripts/questboard-php-scip-native.php`) enables incremental `indexOnly` selection automatically.
+   - For a custom external wrapper (`QUESTBOARD_SCIP_PHP_EXECUTABLE`), set `QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION=1` in the daemon launch environment so QuestBoard passes `<files.json>` (`{ "paths": [...], "indexOnly": [...] }`) on incremental refreshes while keeping full refreshes argument-less. Tune `QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES` (1–2000, default `50`) and `QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB` (16–2048, default `128`) as needed for large repositories.
+2. **QuestBoard-side incremental caches (automatic)**:
+   - On full refresh, QuestBoard atomically persists a per-file PHP declaration summary cache (`php-declarations.json`) alongside the SCIP index and a lightweight `snapshot-meta/<hash>.json` sidecar pinned to `snapshot.json`'s live revision token.
+   - Unchanged refreshes short-circuit to zero-load `cache-hit` without parsing `snapshot.json`. If `php-declarations.json` is missing (for example, right after upgrading from an older version), the next incremental refresh fails closed before spawning the external indexer (`reason: "declaration_cache_missing"`) and runs one clean full refresh to populate the cache; subsequent refreshes run incrementally with full cross-file return-type and symbol parity.
+3. **External `scip-php` wrapper performance guidelines** (recommended for multi-thousand-file PHP repos):
+   - **Cache `ScipPhp\Types\Types` per file**: in `scip-php`, `DocIndexer` only runs on `indexOnly` files (tens of milliseconds), while `Types::collect(...$projectFiles)` reparses the entire repository on every run unless cached. Store each file's collected `$defs` and `$uppers` entries keyed by `(relativePath, mtime, size)` (invalidating the whole cache when `composer.lock`, exclusions, or the `scip-php` version changes), merge untouched cached entries in sorted path order to preserve duplicate-symbol semantics, and run `Types::collect()` only on added/modified files.
+   - **Avoid per-refresh container cold start and bind-mount I/O**: when `scip-php` can run on the host's native PHP CLI (`php` / `php.exe`), running natively eliminates container startup/teardown, host-to-container file visibility waits, and bind-mount filesystem overhead. If Docker is required, prefer reusing a long-lived container (`docker exec`) over launching `docker run --rm` on every refresh.
+   - **Skip multi-shard orchestration on `indexOnly`**: when `<files.json>` requests an incremental subset, run a single worker without diagnostic sub-shells or a separate merge process and write `index.scip` atomically via temp-file rename.
+4. **Verification**:
+   - Confirm `incrementalIndexing.ready === true` via `questboard_get_code_map_status`.
+   - Run one full refresh and one single-file incremental refresh, then inspect `questboard_get_code_map_refresh_status` (`mode`, `nodeCount`, `relationCount`, `diagnostics.stages`, and `incremental`) to verify exact node/relation count parity and stage latency.
 
 ### Swift semantic indexing: activate, then verify
 

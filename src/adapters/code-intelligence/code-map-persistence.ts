@@ -21,6 +21,7 @@ import type {
   CodeMapSourceStateProvider,
   CodeMapSourceManifest,
   PersistedCodeMapSnapshotEnvelope,
+  PersistedCodeMapSnapshotMetadata,
 } from "../../application/code-map-persistence.js";
 import {
   DEFAULT_CODE_MAP_IGNORED_DIRECTORIES,
@@ -52,6 +53,65 @@ function projectSnapshotPath(storageRoot: string, projectId: string): string {
   return join(storageRoot, "snapshots", sha256(projectId), "snapshot.json");
 }
 
+function projectSnapshotMetaPath(storageRoot: string, projectId: string): string {
+  return join(storageRoot, "snapshot-meta", `${sha256(projectId)}.json`);
+}
+
+function fileRevisionToken(path: string): string | undefined {
+  try {
+    const stat = statSync(path, { bigint: true });
+    if (!stat.isFile()) return undefined;
+    // Snapshot writers always create a new inode and atomically rename.
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function buildSnapshotMetadata(
+  snapshot: PersistedCodeMapSnapshotEnvelope,
+  snapshotRevisionToken: string,
+): PersistedCodeMapSnapshotMetadata {
+  return {
+    formatVersion: snapshot.formatVersion,
+    graphSchemaVersion: snapshot.graphSchemaVersion,
+    projectId: snapshot.projectId,
+    rootIdentity: snapshot.rootIdentity,
+    providerConfigFingerprint: snapshot.providerConfigFingerprint,
+    ...(snapshot.sourceManifestFingerprint !== undefined ? { sourceManifestFingerprint: snapshot.sourceManifestFingerprint } : {}),
+    ...(snapshot.sourceManifest !== undefined ? { sourceManifest: snapshot.sourceManifest } : {}),
+    ...(snapshot.indexedExcludedPaths !== undefined ? { indexedExcludedPaths: snapshot.indexedExcludedPaths } : {}),
+    ...(snapshot.graphDigest !== undefined ? { graphDigest: snapshot.graphDigest } : {}),
+    ...(snapshot.snapshotId !== undefined ? { snapshotId: snapshot.snapshotId } : {}),
+    ...(snapshot.providerRunFingerprint !== undefined ? { providerRunFingerprint: snapshot.providerRunFingerprint } : {}),
+    persistedAt: snapshot.persistedAt,
+    indexedAt: snapshot.graph.indexedAt,
+    nodeCount: snapshot.graph.nodes.length,
+    relationCount: snapshot.graph.relations.length,
+    snapshotRevisionToken,
+    ...(snapshot.graph.coverage?.providers ? {
+      providerSummary: snapshot.graph.coverage.providers.map((provider) => ({
+        providerId: provider.providerId,
+        status: provider.status,
+        nodeCount: provider.nodeCount,
+      })),
+    } : {}),
+  };
+}
+
+function writeSnapshotMetadataFile(path: string, metadata: PersistedCodeMapSnapshotMetadata): void {
+  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(tempPath, `${JSON.stringify(metadata)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(tempPath, path);
+  } catch {
+    rmSync(tempPath, { force: true });
+    // Metadata sidecar is a best-effort read accelerator; snapshot.json remains authoritative.
+  }
+}
+
 function stagedSnapshotPath(storageRoot: string, projectId: string, token: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(token)) {
     throw new TypeError("Invalid isolated snapshot publication token");
@@ -59,26 +119,57 @@ function stagedSnapshotPath(storageRoot: string, projectId: string, token: strin
   return projectSnapshotPath(storageRoot, projectId) + "." + token + ".staged";
 }
 
+function stagedSnapshotMetaPath(storageRoot: string, projectId: string, token: string): string {
+  return join(storageRoot, "snapshot-meta", `${sha256(projectId)}.${token}.staged.json`);
+}
+
 /** Child prepares the same durable envelope without replacing the last-good snapshot. */
 export function stageCodeMapSnapshot(storageRoot: string, projectId: string, token: string,
   snapshot: Parameters<CodeMapPersistedSnapshotStore["save"]>[1]): void {
   const path = stagedSnapshotPath(storageRoot, projectId, token);
   writeSnapshot(path, snapshot, path + ".tmp");
+  const stagedToken = fileRevisionToken(path);
+  if (stagedToken) {
+    writeSnapshotMetadataFile(
+      stagedSnapshotMetaPath(storageRoot, projectId, token),
+      buildSnapshotMetadata(snapshot, stagedToken),
+    );
+  }
 }
 
 /** Called synchronously by the parent only after the trusted root/scope fence. */
 export function publishStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
-  renameSync(stagedSnapshotPath(storageRoot, projectId, token), projectSnapshotPath(storageRoot, projectId));
+  const stagedPath = stagedSnapshotPath(storageRoot, projectId, token);
+  const livePath = projectSnapshotPath(storageRoot, projectId);
+  const stagedMetaPath = stagedSnapshotMetaPath(storageRoot, projectId, token);
+  const liveMetaPath = projectSnapshotMetaPath(storageRoot, projectId);
+  renameSync(stagedPath, livePath);
+  const liveToken = fileRevisionToken(livePath);
+  if (liveToken && existsSync(stagedMetaPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(stagedMetaPath, "utf8")) as PersistedCodeMapSnapshotMetadata;
+      writeSnapshotMetadataFile(liveMetaPath, { ...parsed, snapshotRevisionToken: liveToken });
+    } catch {
+      rmSync(liveMetaPath, { force: true });
+    } finally {
+      rmSync(stagedMetaPath, { force: true });
+    }
+  } else {
+    rmSync(stagedMetaPath, { force: true });
+    rmSync(liveMetaPath, { force: true });
+  }
 }
 
 export function discardStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
   const path = stagedSnapshotPath(storageRoot, projectId, token);
+  const metaPath = stagedSnapshotMetaPath(storageRoot, projectId, token);
   // The isolated parent retries discard on child close, including after a
   // timeout. Both names belong exclusively to this publication token.
   try {
     rmSync(path, { force: true });
   } finally {
     rmSync(path + ".tmp", { force: true });
+    rmSync(metaPath, { force: true });
   }
 }
 
@@ -87,14 +178,18 @@ function streamSnapshot(snapshot: Parameters<CodeMapPersistedSnapshotStore["save
     // Persist the same JSON envelope, but serialize the large graph arrays
     // incrementally. Graph/envelope values are plain JSON data. Preserve
     // property order, optional fields, UTF-8 bytes and the trailing newline.
-    let chunk = "";
+    let parts: string[] = [];
+    let partChars = 0;
     const flush = () => {
-      if (chunk) consume(chunk);
-      chunk = "";
+      if (parts.length === 0) return;
+      consume(parts.length === 1 ? parts[0]! : parts.join(""));
+      parts = [];
+      partChars = 0;
     };
     const append = (text: string) => {
-      chunk += text;
-      if (chunk.length >= 64 * 1024) flush();
+      parts.push(text);
+      partChars += text.length;
+      if (partChars >= 256 * 1024) flush();
     };
     const writeObject = (object: object, graph: boolean) => {
       append("{");
@@ -193,15 +288,24 @@ export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersisted
   }
 
   revisionToken(projectId: string): string | undefined {
-    const path = projectSnapshotPath(this.#storageRoot, projectId);
+    return fileRevisionToken(projectSnapshotPath(this.#storageRoot, projectId));
+  }
+
+  loadMetadata(projectId: string): PersistedCodeMapSnapshotMetadata | undefined {
+    const liveToken = this.revisionToken(projectId);
+    if (!liveToken) return undefined;
+    const metaPath = projectSnapshotMetaPath(this.#storageRoot, projectId);
     try {
-      const stat = statSync(path, { bigint: true });
-      if (!stat.isFile()) return undefined;
-      // Snapshot writers always create a new inode and atomically rename.
-      return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
+      if (!existsSync(metaPath)) return undefined;
+      const stat = statSync(metaPath);
+      if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return undefined;
+      const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<PersistedCodeMapSnapshotMetadata> | null;
+      if (!parsed || typeof parsed !== "object" || parsed.snapshotRevisionToken !== liveToken) {
+        return undefined;
+      }
+      return parsed as PersistedCodeMapSnapshotMetadata;
+    } catch {
+      return undefined;
     }
   }
 
@@ -267,6 +371,13 @@ export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersisted
   save(projectId: string, snapshot: PersistedCodeMapSnapshotEnvelope): void {
     const path = projectSnapshotPath(this.#storageRoot, projectId);
     writeSnapshot(path, snapshot);
+    const liveToken = fileRevisionToken(path);
+    if (liveToken) {
+      writeSnapshotMetadataFile(
+        projectSnapshotMetaPath(this.#storageRoot, projectId),
+        buildSnapshotMetadata(snapshot, liveToken),
+      );
+    }
   }
 }
 

@@ -154,6 +154,18 @@ export function materializeCodeFileHierarchy(
     if (node.kind !== "file" || !node.location?.path) continue;
     const path = normalizedPath(node.location.path);
     if (!actualInventoryPaths.has(path)) continue;
+    const alreadyAnnotated = Boolean(
+      node.provenance?.some((entry) =>
+        entry.providerId === FILE_INVENTORY_PROVENANCE.providerId
+        && entry.fidelity === FILE_INVENTORY_PROVENANCE.fidelity
+        && entry.freshness === FILE_INVENTORY_PROVENANCE.freshness)
+      && node.provenance.every((entry, idx, arr) =>
+        idx === 0 || arr[idx - 1]!.providerId.localeCompare(entry.providerId) < 0),
+    );
+    if (alreadyAnnotated) {
+      fileNodeByPath.set(path, node);
+      continue;
+    }
     const annotated: CodeNode = {
       ...node,
       provenance: mergeProvenance(node.provenance, FILE_INVENTORY_PROVENANCE),
