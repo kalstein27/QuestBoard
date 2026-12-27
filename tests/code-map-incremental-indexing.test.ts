@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   CODE_GRAPH_SCHEMA_VERSION,
+  CodeMapSemanticIndexFailureError,
   type CodeGraphSnapshot,
   type CodeIntelligenceProvider,
 } from "../src/application/code-intelligence.js";
@@ -195,15 +196,165 @@ test("mid-index added files and non-source edits publish honestly against pre-in
     assert.equal(service.snapshotLifecycleState("p1")?.freshness, "current");
     assert.equal(indexCalls, 2);
 
-    // Modifying an existing indexed source file mid-index must still fail closed!
+    // Modifying an existing indexed source file mid-index preserves the
+    // completed work honestly against beforeManifest (stale, midIndexSourceChanged),
+    // and the follow-up refresh converges cleanly to current.
     await writeFile(join(root, "A.ts"), "export function alphaV2() { return 1; }\n");
     injectDuringIndex = async () => {
       await writeFile(join(root, "A.ts"), "export function alphaChangedMidIndex() { return 2; }\n");
     };
-    await assert.rejects(
-      service.refresh({ projectId: "p1", rootPath: root }),
-      /Source changed during indexing/,
+    const midEdit = await service.refresh({ projectId: "p1", rootPath: root });
+    assert.equal(midEdit.midIndexSourceChanged, true);
+    const staleAfterEdit = service.snapshotLifecycleState("p1");
+    assert.equal(staleAfterEdit?.freshness, "stale");
+    assert.ok(staleAfterEdit?.changedPaths?.some(c => c.path === "A.ts" && c.change === "modified"));
+
+    const caughtUp = await service.refresh({ projectId: "p1", rootPath: root });
+    assert.equal(caughtUp.midIndexSourceChanged, undefined);
+    assert.equal(service.snapshotLifecycleState("p1")?.freshness, "current");
+    assert.equal(indexCalls, 4);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("startRefresh preserves mid-index edits, strips mutated fingerprints, and runs bounded automatic catch-up", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-mid-index-catchup-")));
+  try {
+    const root = join(temp, "project");
+    const storeDir = join(temp, "storage");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "Keep.swift"), "func keep() {}\n");
+    await writeFile(join(root, "Edit.swift"), "func editV1() {}\n");
+
+    let runs = 0;
+    let hook: ((runIndex: number) => Promise<void>) | undefined;
+    const provider: CodeIntelligenceProvider = {
+      providerId: "sourcekit-lsp",
+      languages: ["swift"],
+      fidelity: "semantic-call",
+      capabilities: { incrementalIndexing: true, impactAnalysis: true, callTrace: true },
+      async indexProject(request) {
+        runs++;
+        if (hook) await hook(runs);
+        const editText = await readFile(join(root, "Edit.swift"), "utf8");
+        const editName = /func\s+(\w+)/.exec(editText)?.[1] ?? "editUnknown";
+        return {
+          schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+          projectId: request.projectId,
+          rootPath: request.rootPath,
+          indexedAt: new Date().toISOString(),
+          nodes: [
+            {
+              id: "code:node:keep",
+              kind: "function",
+              name: "keep",
+              canonicalIdentity: "swift:Keep.swift:keep",
+              language: "swift",
+              location: { path: "Keep.swift", startLine: 1, startColumn: 6 },
+            },
+            {
+              id: "code:node:edit",
+              kind: "function",
+              name: editName,
+              canonicalIdentity: "swift:Edit.swift:" + editName,
+              language: "swift",
+              location: { path: "Edit.swift", startLine: 1, startColumn: 6 },
+            },
+          ],
+          relations: [],
+          coverage: {
+            degraded: false,
+            providers: [{
+              providerId: "sourcekit-lsp", status: "fresh", fidelity: "semantic-call",
+              languages: ["swift"], nodeCount: 2, relationCount: 0,
+            }],
+            languages: [{
+              language: "swift", fileCount: 2,
+              semanticEligibleFileCount: 2, semanticIndexedFileCount: 2,
+              semanticSymbolFingerprints: {
+                "code:node:keep": "fp-keep",
+                "code:node:edit": "fp-edit-torn",
+              },
+              fidelity: "semantic-call", providerIds: ["sourcekit-lsp"], degraded: false,
+            }],
+          },
+        };
+      },
+    };
+    const inventory = new FileSystemCodeFileInventory();
+    const service = new CodeMapService(
+      new CompositeCodeIntelligenceProvider([provider], inventory),
+      undefined,
+      undefined,
+      undefined,
+      {
+        store: new FileSystemCodeMapPersistedSnapshotStore(storeDir),
+        sourceState: new FileSystemCodeMapSourceStateProvider(),
+        providerConfigFingerprint: "fp-catchup",
+        rootPathForProject: () => root,
+      },
+      inventory,
     );
+
+    // 1. Direct refresh strips semanticSymbolFingerprints for the mid-index mutated file only.
+    hook = async (run) => {
+      if (run === 1) await writeFile(join(root, "Edit.swift"), "func editV2() {}\n");
+    };
+    const direct = await service.refresh({ projectId: "p-catchup", rootPath: root });
+    assert.equal(direct.midIndexSourceChanged, true);
+    const swiftCov = direct.graph.coverage?.languages.find((l) => l.language === "swift");
+    assert.equal(swiftCov?.semanticSymbolFingerprints?.["code:node:keep"], "fp-keep");
+    assert.equal(swiftCov?.semanticSymbolFingerprints?.["code:node:edit"], undefined,
+      "mutated file body fingerprint must be stripped so catch-up re-queries cleanly");
+
+    // 2. startRefresh automatically runs catch-up pass and converges to current.
+    const waitJob = async () => {
+      for (let i = 0; i < 200; i++) {
+        const job = service.refreshJob("p-catchup");
+        if (job && job.state !== "running") return job;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Refresh job did not finish");
+    };
+    runs = 0;
+    hook = async (run) => {
+      if (run === 1) await writeFile(join(root, "Edit.swift"), "func editV3() {}\n");
+    };
+    service.startRefresh({ projectId: "p-catchup", rootPath: root });
+    const job1 = await waitJob();
+    assert.equal(job1.state, "succeeded", JSON.stringify(job1.error));
+    assert.equal(runs, 2, "must run initial pass + 1 automatic catch-up pass");
+    assert.equal(service.snapshotLifecycleState("p-catchup")?.freshness, "current");
+    assert.ok(service.getCached("p-catchup")?.graph.nodes.some((n) => n.name === "editV3"));
+
+    // 3. Continuous mid-index edits are bounded (1 initial + 2 catch-ups max) and terminate cleanly.
+    runs = 0;
+    let editSeq = 10;
+    hook = async () => {
+      await writeFile(join(root, "Edit.swift"), `func editSeq${++editSeq}() {}\n`);
+    };
+    await writeFile(join(root, "Edit.swift"), "func editStartContinuous() {}\n");
+    service.startRefresh({ projectId: "p-catchup", rootPath: root });
+    const job2 = await waitJob();
+    assert.equal(job2.state, "succeeded", JSON.stringify(job2.error));
+    assert.equal(runs, 3, "must cap at 1 initial + 2 catch-up passes");
+    assert.equal(service.snapshotLifecycleState("p-catchup")?.freshness, "stale");
+
+    // 4. Catch-up failure never discards the already-persisted baseline pass.
+    runs = 0;
+    hook = async (run) => {
+      if (run === 1) await writeFile(join(root, "Edit.swift"), "func editBrokenSyntax( {}\n");
+      if (run === 2) {
+        throw new CodeMapSemanticIndexFailureError("sourcekit-lsp", new Error("Simulated syntax error during catch-up"));
+      }
+    };
+    await writeFile(join(root, "Edit.swift"), "func editGoodBaseline() {}\n");
+    service.startRefresh({ projectId: "p-catchup", rootPath: root });
+    const job3 = await waitJob();
+    assert.equal(job3.state, "succeeded", "baseline pass must remain succeeded even if catch-up fails");
+    assert.equal(runs, 2);
+    assert.equal(service.snapshotLifecycleState("p-catchup")?.freshness, "stale");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

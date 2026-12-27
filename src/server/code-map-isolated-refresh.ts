@@ -60,7 +60,8 @@ function isReceipt(value: unknown, request: CodeIndexRequest): value is CodeMapI
     && typeof receipt.snapshotId === "string" && receipt.snapshotId.length > 0
     && (receipt.mode === "full" || receipt.mode === "incremental" || receipt.mode === "cache-hit")
     && [receipt.nodeCount, receipt.relationCount, receipt.changedCodeNodeCount, receipt.changedArchitectureNodeCount]
-      .every((value) => Number.isSafeInteger(value) && (value as number) >= 0);
+      .every((value) => Number.isSafeInteger(value) && (value as number) >= 0)
+    && (receipt.midIndexSourceChanged === undefined || typeof receipt.midIndexSourceChanged === "boolean");
 }
 
 function killOwnedProcessGroup(child: ChildProcess): void {

@@ -209,6 +209,7 @@ export interface CodeMapIsolatedRefreshReceipt {
   relationCount: number;
   changedCodeNodeCount: number;
   changedArchitectureNodeCount: number;
+  midIndexSourceChanged?: boolean;
   diagnostics?: CodeMapIndexDiagnostics;
 }
 export type CodeMapIsolatedRefreshExecutor = (
@@ -229,6 +230,43 @@ export interface CodeMapRefreshResult extends CodeMapSnapshot {
   changedCodeNodeIds: readonly string[];
   /** Compatibility signal for consumers that still use the architecture lens. */
   changedArchitectureNodeIds: readonly string[];
+  /** True when indexed source/config files changed mid-pass and a catch-up pass can converge to current. */
+  midIndexSourceChanged?: boolean;
+}
+
+const MAX_MID_INDEX_CATCH_UP_PASSES = 2;
+
+function stripMidIndexMutatedFingerprints(
+  graph: CodeGraphSnapshot,
+  mutatedPaths: ReadonlySet<string>,
+): CodeGraphSnapshot {
+  if (mutatedPaths.size === 0 || !graph.coverage?.languages.length) return graph;
+  const affectedNodeIds = new Set<string>();
+  for (const node of graph.nodes) {
+    if (node.location?.path && mutatedPaths.has(node.location.path)) affectedNodeIds.add(node.id);
+  }
+  if (affectedNodeIds.size === 0) return graph;
+  let changed = false;
+  const languages = graph.coverage.languages.map((lang) => {
+    if (!lang.semanticSymbolFingerprints) return lang;
+    const nextFingerprints: Record<string, string> = {};
+    let langChanged = false;
+    for (const [nodeId, hash] of Object.entries(lang.semanticSymbolFingerprints)) {
+      if (affectedNodeIds.has(nodeId)) {
+        langChanged = true;
+      } else {
+        nextFingerprints[nodeId] = hash;
+      }
+    }
+    if (!langChanged) return lang;
+    changed = true;
+    const { semanticSymbolFingerprints: _removed, ...rest } = lang;
+    return Object.keys(nextFingerprints).length > 0
+      ? { ...rest, semanticSymbolFingerprints: nextFingerprints }
+      : rest;
+  });
+  if (!changed) return graph;
+  return { ...graph, coverage: { ...graph.coverage, languages } };
 }
 
 function codeRelationFingerprint(relation: CodeGraphSnapshot["relations"][number]): string {
@@ -1170,18 +1208,20 @@ export class CodeMapService {
     // Publish only after a durable write succeeds. Otherwise a restart
     // exposes the previous snapshot while the daemon claims "current".
     assertCurrent();
-    await measureCodeMapIndexStage("snapshot_save", () => this.#recordFreshIndex(
+    const persisted = await measureCodeMapIndexStage("snapshot_save", () => this.#recordFreshIndex(
       request.projectId, request.rootPath, graph, request.excludedPaths ?? [],
       beforeManifest, before, beforeTruncated, assertCurrent));
-    this.#cache.set(request.projectId, snapshot);
+    const savedSnapshot: CodeMapSnapshot = persisted.graph === graph ? snapshot : { graph: persisted.graph, projection };
+    this.#cache.set(request.projectId, savedSnapshot);
     this.#hydrationAttempted.add(request.projectId);
     this.#hydrationDiagnostics.delete(request.projectId);
 
     return {
-      ...snapshot,
+      ...savedSnapshot,
       mode: reportedMode ?? (request.changes?.length ? "incremental" : "full"),
       changedCodeNodeIds: changedRawNodeIds,
       changedArchitectureNodeIds: changedMacroNodeIds,
+      ...(persisted.midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
     };
   }
 
@@ -1206,40 +1246,61 @@ export class CodeMapService {
 
     try {
       assertCurrent();
-      let isolated: CodeMapIsolatedRefreshReceipt | undefined;
-      if (this.#isolatedRefreshExecutor) {
-        isolated = await this.#isolatedRefreshExecutor(request, assertCurrent, markIndexing);
-      } else {
-        markIndexing();
-      }
-      // Child has already written a fully pinned immutable snapshot. Do not
-      // pass or deserialize the graph through IPC. Existing sync readers still
-      // hydrate lazily on their next request (migration to child read API is P2).
-      if (isolated) {
-        assertCurrent();
-        if (isolated.projectId !== request.projectId || !isolated.snapshotId
-          || !isolated.indexedAt || !Number.isSafeInteger(isolated.nodeCount)
-          || isolated.nodeCount < 0 || !Number.isSafeInteger(isolated.relationCount)
-          || isolated.relationCount < 0) {
-          throw new Error("Isolated Code Map receipt is invalid");
+      let lastIsolated: CodeMapIsolatedRefreshReceipt | undefined;
+      let lastRefreshed: CodeMapRefreshResult | undefined;
+      let initialMode: CodeMapRefreshMode | undefined;
+      for (let pass = 0; pass <= MAX_MID_INDEX_CATCH_UP_PASSES; pass++) {
+        try {
+          assertCurrent();
+          let isolated: CodeMapIsolatedRefreshReceipt | undefined;
+          if (this.#isolatedRefreshExecutor) {
+            isolated = await this.#isolatedRefreshExecutor(request, assertCurrent, markIndexing);
+          } else {
+            markIndexing();
+          }
+          // Child has already written a fully pinned immutable snapshot. Do not
+          // pass or deserialize the graph through IPC. Existing sync readers still
+          // hydrate lazily on their next request (migration to child read API is P2).
+          if (isolated) {
+            assertCurrent();
+            if (isolated.projectId !== request.projectId || !isolated.snapshotId
+              || !isolated.indexedAt || !Number.isSafeInteger(isolated.nodeCount)
+              || isolated.nodeCount < 0 || !Number.isSafeInteger(isolated.relationCount)
+              || isolated.relationCount < 0) {
+              throw new Error("Isolated Code Map receipt is invalid");
+            }
+            this.invalidate(request.projectId);
+            lastIsolated = isolated;
+            initialMode ??= isolated.mode;
+            if (!isolated.midIndexSourceChanged) break;
+          } else {
+            const refreshed = await observer.run(() => this.refresh(request));
+            lastRefreshed = refreshed;
+            initialMode ??= refreshed.mode;
+            if (!refreshed.midIndexSourceChanged) break;
+          }
+        } catch (error) {
+          // A catch-up pass failing (e.g. half-typed mid-edit syntax error) must
+          // never retroactively fail a job whose baseline pass already persisted.
+          if (pass > 0 && (lastIsolated || lastRefreshed)) break;
+          throw error;
         }
-        this.invalidate(request.projectId);
       }
-      const refreshed = isolated ? undefined : await observer.run(() => this.refresh(request));
-      const diagnostics = isolated?.diagnostics ?? observer.snapshot();
+      const diagnostics = lastIsolated?.diagnostics ?? observer.snapshot();
       const finishedAt = this.#now();
+      const latestMode = lastIsolated?.mode ?? lastRefreshed!.mode;
       const completed: CodeMapRefreshJobReceipt = {
         ...active,
         state: "succeeded",
         phase: "complete",
         updatedAt: finishedAt,
         finishedAt,
-        indexedAt: isolated?.indexedAt ?? refreshed!.graph.indexedAt,
-        mode: isolated?.mode ?? refreshed!.mode,
-        nodeCount: isolated?.nodeCount ?? refreshed!.graph.nodes.length,
-        relationCount: isolated?.relationCount ?? refreshed!.graph.relations.length,
-        changedCodeNodeCount: isolated?.changedCodeNodeCount ?? refreshed!.changedCodeNodeIds.length,
-        changedArchitectureNodeCount: isolated?.changedArchitectureNodeCount ?? refreshed!.changedArchitectureNodeIds.length,
+        indexedAt: lastIsolated?.indexedAt ?? lastRefreshed!.graph.indexedAt,
+        mode: initialMode === "full" ? "full" : latestMode,
+        nodeCount: lastIsolated?.nodeCount ?? lastRefreshed!.graph.nodes.length,
+        relationCount: lastIsolated?.relationCount ?? lastRefreshed!.graph.relations.length,
+        changedCodeNodeCount: lastIsolated?.changedCodeNodeCount ?? lastRefreshed!.changedCodeNodeIds.length,
+        changedArchitectureNodeCount: lastIsolated?.changedArchitectureNodeCount ?? lastRefreshed!.changedArchitectureNodeIds.length,
         ...(diagnostics.stages.length || diagnostics.indexers.length ? { diagnostics } : {}),
       };
       this.#refreshJobs.set(request.projectId, completed);
@@ -1342,18 +1403,22 @@ export class CodeMapService {
   }
 
   #recordFreshIndex(projectId: string, rootPath: string, graph: CodeGraphSnapshot, excludedPaths: readonly string[],
-    beforeManifest: CodeMapSourceManifest | undefined, before: string | undefined, beforeTruncated: boolean, assertCurrent: () => void): void {
+    beforeManifest: CodeMapSourceManifest | undefined, before: string | undefined, beforeTruncated: boolean, assertCurrent: () => void): {
+      graph: CodeGraphSnapshot;
+      midIndexSourceChanged: boolean;
+    } {
     const persistence = this.#persistence;
     if (!persistence) {
       this.#indexedExcludedPaths.set(projectId, normalizeCodeMapExcludedPaths(excludedPaths));
       this.#snapshotStates.set(projectId, { snapshotSource: "fresh-index", freshness: "unknown" });
-      return;
+      return { graph, midIndexSourceChanged: false };
     }
 
     let sourceManifestFingerprint: string | undefined;
     let sourceManifest: CodeMapSourceManifest | undefined;
     const indexedExcludedPaths = normalizeCodeMapExcludedPaths(excludedPaths);
     let state: CodeMapSnapshotLifecycleState;
+    let midIndexSourceChanged = false;
     try {
       sourceManifest = persistence.sourceState.sourceManifest?.(rootPath, indexedExcludedPaths);
       sourceManifestFingerprint = sourceManifest?.fingerprint
@@ -1367,21 +1432,20 @@ export class CodeMapService {
       };
     }
     if (before !== undefined && sourceManifestFingerprint !== undefined && before !== sourceManifestFingerprint) {
-      const canPublishBaseline = Boolean(
-        beforeManifest && !beforeManifest.truncated
-        && sourceManifest && !sourceManifest.truncated
-        && (() => {
-          const midDelta = diffCodeMapManifestEntries(beforeManifest, sourceManifest);
-          // Files added during indexing were excluded via baselinePaths.
-          // Non-source modifications (e.g. docs/notes) also cannot invalidate the indexed code graph.
-          const affectedIndexedSource = [...midDelta.modified, ...midDelta.deleted]
-            .some(isIndexedSourceOrConfigPath);
-          return !affectedIndexedSource;
-        })(),
-      );
-      if (canPublishBaseline && beforeManifest) {
-        // Publish honestly against the exact pre-index baseline; subsequent reads
-        // and incremental refreshes will see the mid-index additions as stale/changed.
+      if (beforeManifest && !beforeManifest.truncated && sourceManifest && !sourceManifest.truncated) {
+        const midDelta = diffCodeMapManifestEntries(beforeManifest, sourceManifest);
+        const midMutatedSources = [...midDelta.modified, ...midDelta.deleted]
+          .filter(isIndexedSourceOrConfigPath);
+        midIndexSourceChanged = midMutatedSources.length > 0
+          || midDelta.added.some(isIndexedSourceOrConfigPath);
+        if (midMutatedSources.length > 0) {
+          // Strip symbol body fingerprints for files mutated mid-index so the
+          // catch-up incremental pass always re-queries them cleanly via LSP.
+          graph = stripMidIndexMutatedFingerprints(graph, new Set(midMutatedSources));
+        }
+        // Preserve the completed indexing work honestly against the exact
+        // pre-index baseline (marked stale); a bounded catch-up pass or the
+        // next incremental refresh updates only the files touched mid-index.
         sourceManifest = beforeManifest;
         sourceManifestFingerprint = beforeManifest.fingerprint;
         state = { snapshotSource: "fresh-index", freshness: "stale", staleReason: "source_changed" };
@@ -1428,6 +1492,7 @@ export class CodeMapService {
         snapshotId: envelope.snapshotId!,
         ...(envelope.providerRunFingerprint ? { providerRunFingerprint: envelope.providerRunFingerprint } : {}),
       });
+      return { graph, midIndexSourceChanged };
     } catch (error) {
       // Durable-write failure cannot be reported as a successful refresh.
       const reason = (error instanceof Error ? error.message : String(error)).slice(0, 500);

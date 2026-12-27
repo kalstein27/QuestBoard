@@ -80,6 +80,7 @@ process.once("message", (data: unknown) => {
       relationCount: result.graph.relations.length,
       changedCodeNodeCount: result.changedCodeNodeIds.length,
       changedArchitectureNodeCount: result.changedArchitectureNodeIds.length,
+      ...(result.midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
       diagnostics,
     };
     finish({
