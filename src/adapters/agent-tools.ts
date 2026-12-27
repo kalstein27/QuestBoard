@@ -1176,7 +1176,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_refresh_code_map",
-    description: "Start or reuse one background full Code Map refresh for the canonical Project rootPath when status recommends refresh. Returns a bounded receipt immediately with lastGoodSnapshotAvailable and recommendedNextAction, normally questboard_get_code_map_refresh_status. Never installs providers and never accepts a caller-supplied rootPath override.",
+    description: "Start or reuse one background Code Map refresh for the canonical Project rootPath when status recommends refresh. Automatically selects zero-write cache-hit, manifest-based incremental indexing (TypeScript/JavaScript, PHP, and Swift on macOS), or full refresh across macOS, Windows, and Linux, and preserves mid-index work with bounded automatic catch-up. Returns a bounded receipt immediately with lastGoodSnapshotAvailable and recommendedNextAction, normally questboard_get_code_map_refresh_status. Never installs providers and never accepts a caller-supplied rootPath override.",
     inputSchema: {
       type: "object",
       additionalProperties: false,

@@ -445,7 +445,7 @@ test("mixed-language refresh reuses unchanged providers when only docs or anothe
 });
 
 test("Swift file-level incremental indexing expands 1-hop callers, matches full equivalence, and runs inside isolated worker", {
-  skip: process.platform === "win32", timeout: 25_000,
+  skip: process.platform === "win32" ? "SourceKit-LSP Xcode fixture requires POSIX" : false, timeout: 25_000,
 }, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-inc-")));
   try {
@@ -535,7 +535,7 @@ test("Swift file-level incremental indexing expands 1-hop callers, matches full 
 });
 
 test("Swift incremental indexing synchronizes index and uses anchor probe to distinguish unbuilt edits from broken index", {
-  skip: process.platform === "win32", timeout: 25_000,
+  skip: process.platform === "win32" ? "SourceKit-LSP Xcode fixture requires POSIX" : false, timeout: 25_000,
 }, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-anchor-")));
   try {
@@ -662,7 +662,7 @@ process.stdin.on("data", chunk => {
 });
 
 test("Swift intra-file body-hash reuse skips unchanged shifted functions, matches full index, and recovers SwiftUI var body calls", {
-  skip: process.platform === "win32", timeout: 25_000,
+  skip: process.platform === "win32" ? "SourceKit-LSP Xcode fixture requires POSIX" : false, timeout: 25_000,
 }, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-intra-")));
   try {
@@ -915,9 +915,7 @@ test("SCIP TypeScript incremental short-circuits normalization when artifact SHA
   }
 });
 
-test("SCIP PHP incremental selects only changed files and 1-hop callers via native bridge indexOnly", {
-  skip: process.platform === "win32",
-}, async () => {
+test("SCIP PHP incremental selects only changed files and 1-hop callers via native bridge indexOnly", async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-scip-php-inc-")));
   try {
     const root = join(temp, "project");
@@ -929,7 +927,9 @@ test("SCIP PHP incremental selects only changed files and 1-hop callers via nati
     await writeFile(join(root, "composer.json"), JSON.stringify({ autoload: { "psr-4": { "App\\": "src/" } } }));
     await writeFile(join(root, "composer.lock"), "{}");
     await writeFile(join(root, "vendor", "autoload.php"), "<?php\n");
-    await writeFile(join(root, "vendor", "bin", "scip-php"), "#!/bin/sh\n", { mode: 0o755 });
+    const localBinName = process.platform === "win32" ? "scip-php.bat" : "scip-php";
+    await writeFile(join(root, "vendor", "bin", localBinName),
+      process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", { mode: 0o755 });
     await writeFile(join(root, "vendor", "davidrjenni", "scip-php", "bin", "scip-php"), "#!/bin/sh\n", { mode: 0o755 });
     await writeFile(join(root, "vendor", "davidrjenni", "scip-php", "src", "Composer", "Composer.php"), "<?php\n");
     await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() {}\n");
@@ -1023,7 +1023,7 @@ test("SCIP PHP incremental selects only changed files and 1-hop callers via nati
 });
 
 test("Swift classifies not_in_build_index vs compiler_index_stale and merges multi-log supplemental compile commands", {
-  skip: process.platform === "win32", timeout: 25_000,
+  skip: process.platform === "win32" ? "SourceKit-LSP Xcode fixture requires POSIX" : false, timeout: 25_000,
 }, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-p3-")));
   try {
@@ -1239,7 +1239,7 @@ test("mixed-language repo without Swift buildServer.json degrades only sourcekit
 });
 
 test("Swift incremental refresh preserves project-wide semanticFunctionDiagnostics totals across untouched files", {
-  skip: process.platform === "win32", timeout: 25_000,
+  skip: process.platform === "win32" ? "SourceKit-LSP Xcode fixture requires POSIX" : false, timeout: 25_000,
 }, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-swift-diag-totals-")));
   try {

@@ -1,9 +1,9 @@
 # QuestBoard Code Map 무개입 자동 갱신 · 구현 직행 상세 설계 v1
 
 - 날짜: 2026-12-09
-- 상태: **구현 가능 설계 / 코드 미수정**
+- 상태: **구현 완료 (역사적 설계 문서 — 최신 동작은 `docs/AGENT-ONBOARDING.md` 참고; Windows/macOS/Linux 공통 manifest 기반 증분·PHP `indexOnly`·TS SHA-256 단축·Swift 증분·0-write cache-hit·mid-index catch-up 반영됨)**
 - 상위 계획: `docs/CODE-MAP-AUTO-INCREMENTAL-INDEXING-PLAN-20261209.ko.md`
-- QuestBoard 상위 Task: `cab73a5a-978d-4d77-8081-c2d89ea8db95`
+- QuestBoard 상위 Task: `<TASK_ID>`
 - 기준: 현재 개발 working tree(HEAD `4c415e4`, 기존 dirty 변경 보존), `AGENTS.md`, `PERFORMANCE.md`, `docs/architecture/FOUNDATION.md`
 
 ## 0. 완료 정의와 확정된 결정

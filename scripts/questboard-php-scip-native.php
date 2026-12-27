@@ -14,6 +14,10 @@ ini_set('memory_limit', '1G');
 $input = file_get_contents($argv[1], false, null, 0, 16 * 1024 * 1024 + 1);
 if ($input === false || strlen($input) > 16 * 1024 * 1024) throw new RuntimeException('Native PHP file selection exceeds input bound');
 $decoded = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
+$key = static function (string $path): string {
+    $path = str_replace('\\', '/', $path);
+    return PHP_OS_FAMILY === 'Windows' ? strtolower($path) : $path;
+};
 $indexOnlyFilter = null;
 if (is_array($decoded) && !array_is_list($decoded) && isset($decoded['paths']) && is_array($decoded['paths']) && array_is_list($decoded['paths'])) {
     $paths = $decoded['paths'];
@@ -23,7 +27,7 @@ if (is_array($decoded) && !array_is_list($decoded) && isset($decoded['paths']) &
         }
         $indexOnlyFilter = [];
         foreach ($decoded['indexOnly'] as $rel) {
-            if (is_string($rel) && $rel !== '') $indexOnlyFilter[$rel] = true;
+            if (is_string($rel) && $rel !== '') $indexOnlyFilter[$key($rel)] = true;
         }
     }
 } else {
@@ -31,10 +35,6 @@ if (is_array($decoded) && !array_is_list($decoded) && isset($decoded['paths']) &
 }
 if (!is_array($paths) || !array_is_list($paths) || count($paths) > 50000) throw new RuntimeException('Invalid native PHP file selection');
 $manifest = json_decode(file_get_contents($root . '/composer.json'), true, 64, JSON_THROW_ON_ERROR);
-$key = static function (string $path): string {
-    $path = str_replace('\\', '/', $path);
-    return PHP_OS_FAMILY === 'Windows' ? strtolower($path) : $path;
-};
 $rootKey = rtrim($key($root), '/') . '/';
 $within = static fn(string $path, string $prefix): bool => $path === $prefix || str_starts_with($path, rtrim($prefix, '/') . '/');
 $roots = []; $exclusions = [];
@@ -126,7 +126,7 @@ $nativeParser = new ScipPhp\Parser\Parser();
 $documents = []; $external = [];
 foreach ($files as $file) {
     $relativePath = substr(str_replace('\\', '/', $file), strlen($rootKey));
-    if ($indexOnlyFilter !== null && !isset($indexOnlyFilter[$relativePath])) continue;
+    if ($indexOnlyFilter !== null && !isset($indexOnlyFilter[$key($relativePath)])) continue;
     $indexer = new ScipPhp\DocIndexer($composer, $namer, $types);
     $nativeParser->traverse($file, $indexer, $indexer->index(...));
     $documents[] = new Scip\Document([

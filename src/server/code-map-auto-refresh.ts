@@ -50,8 +50,8 @@ interface WatchedProject {
  * a disposable manifest worker. No graph load, git command or file traversal
  * is performed in a filesystem event callback or the Node daemon loop.
  *
- * Stage 01 always requests the EXISTING full refresh. Delta scheduling and
- * provider-owned partial graphs belong to subsequent implementation stages.
+ * Triggers `startRefresh`, which automatically selects zero-write cache-hit,
+ * manifest-based incremental indexing, or full refresh on macOS, Windows, and Linux.
  */
 export class CodeMapAutoRefreshCoordinator {
   readonly #options: CodeMapAutoRefreshOptions;

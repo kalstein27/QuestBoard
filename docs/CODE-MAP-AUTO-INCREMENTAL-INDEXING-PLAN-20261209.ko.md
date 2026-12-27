@@ -1,8 +1,8 @@
 # QuestBoard Code Map 자동 감지·증분 갱신 계획
 
 - 작성: 2026-12-09
-- 상태: **계획 확정 / 구현 전**
-- QuestBoard 프로젝트: `e8177421-e1d9-4552-9569-4819a0ac981d`
+- 상태: **구현 완료 (역사적 계획 문서 — 최신 동작은 `docs/AGENT-ONBOARDING.md` 참고; Windows/macOS/Linux 공통 manifest 기반 증분·0-write cache-hit·mid-index catch-up 반영됨)**
+- QuestBoard 프로젝트: `<PROJECT_ID>`
 - 적용 범위: Code Map 인덱싱 생명주기, 파일 변경 감지, 언어별 provider, 격리 worker, 스냅샷 영속화
 - 비목표: Git diff/버전 관리 대체, 소스 파일 수정, 사용자가 편집한 Flow 카드의 자동 재배치·덮어쓰기, 별도 범용 작업 큐 구축
 
