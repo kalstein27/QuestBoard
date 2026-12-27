@@ -20,7 +20,7 @@ import {
 } from "../../application/code-map-index-observability.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
-import { normalizeScipGraph } from "./scip-normalizer.js";
+import { buildScipBaselineContext, normalizeScipGraph } from "./scip-normalizer.js";
 import {
   BundledScipIndexReader,
   WorkerScipGraphLoader,
@@ -339,6 +339,11 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     await assertReadable(join(request.rootPath, "vendor", "autoload.php"), "vendor/autoload.php");
     await assertExecutable(executable);
 
+    const dropPaths = new Set([...deletedPaths, ...reparsePaths]);
+    const baselineContext = reparsePaths.size > 0
+      ? buildScipBaselineContext(baseline, dropPaths)
+      : undefined;
+
     let deltaGraph: CodeGraphSnapshot | undefined;
     if (reparsePaths.size > 0) {
       const generatedIndexPath = join(request.rootPath, "index.scip");
@@ -413,6 +418,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
             indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
             eligiblePhpPaths: deltaEligible, discoveredPhpPaths: deltaDiscovered,
             phpNativeSelectionMode: selectionMode,
+            ...(baselineContext ? { baselineContext } : {}),
           });
         } else {
           const deltaIndex = normalizePhpScipDocumentPaths(
@@ -428,6 +434,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
             phpEligibleFilePaths: deltaEligible,
             phpDiscoveredFilePaths: deltaDiscovered,
             phpNativeSelectionMode: selectionMode,
+            ...(baselineContext ? { baselineContext } : {}),
             ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
           });
         }
@@ -438,7 +445,6 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       }
     }
 
-    const dropPaths = new Set([...deletedPaths, ...reparsePaths]);
     const mergedNodes = new Map<string, CodeGraphSnapshot["nodes"][number]>();
     for (const node of baseline.nodes) {
       const path = node.location?.path;
@@ -446,6 +452,8 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       mergedNodes.set(node.id, node);
     }
     for (const node of deltaGraph?.nodes ?? []) {
+      const path = node.location?.path;
+      if (path && !dropPaths.has(path) && mergedNodes.has(node.id)) continue;
       mergedNodes.set(node.id, node);
     }
     const mergedRelations = new Map<string, CodeGraphSnapshot["relations"][number]>();

@@ -17,7 +17,13 @@ import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js"
 import { measureCodeMapIndexStage, observeCodeMapIndexer, recordCodeMapIndexArtifact } from "../../application/code-map-index-observability.js";
 import { extractPhpLexicalScopes, phpFileStaticReturnContext, type PhpParseFailure } from "./php-lexical-scopes.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
-import { normalizeScipGraph, parseScipJsonIndex, type ScipJsonIndex } from "./scip-normalizer.js";
+import {
+  normalizeScipGraph,
+  parseScipJsonIndex,
+  phpBaselineClassIndex,
+  type ScipBaselineContext,
+  type ScipJsonIndex,
+} from "./scip-normalizer.js";
 
 export interface ScipProcessRunOptions {
   cwd: string;
@@ -112,6 +118,8 @@ export interface ScipGraphLoadInput {
   discoveredPhpPaths?: readonly string[];
   /** How the native PHP executable was actually invoked. */
   phpNativeSelectionMode?: PhpNativeSelectionMode;
+  /** Optional untouched baseline context for incremental SCIP normalization. */
+  baselineContext?: ScipBaselineContext;
 }
 
 export interface ScipGraphLoader {
@@ -236,6 +244,46 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
         () => extractPhpLexicalScopes(input.request.rootPath, nativePaths, lexicalOptions))
     : undefined;
   const nativeSet = new Set(nativePaths);
+  let phpBaselineAncestorScopes: Awaited<ReturnType<typeof extractPhpLexicalScopes>> | undefined;
+  if (input.providerId === "scip-php" && input.baselineContext && phpLexicalScopes) {
+    const { classPathByKey, ancestorsByClassKey, virtualDocClassKeys } = phpBaselineClassIndex(input.baselineContext);
+    const visitedClasses = new Set<string>();
+    const ancestorPaths = new Set<string>();
+    let frontier: string[] = [];
+    for (const scopes of phpLexicalScopes.values()) {
+      for (const scope of scopes) {
+        for (const ancestor of scope.ancestors ?? []) {
+          frontier.push(ancestor.className.toLowerCase());
+        }
+        if (virtualDocClassKeys.size > 0) {
+          for (const call of scope.calls ?? []) {
+            const key = call.className.replace(/^\\+/, "").toLowerCase();
+            if (virtualDocClassKeys.has(key)) frontier.push(key);
+          }
+        }
+      }
+    }
+    for (let depth = 0; depth < 24 && frontier.length && ancestorPaths.size < 64; depth++) {
+      const next: string[] = [];
+      for (const classKey of frontier) {
+        if (visitedClasses.has(classKey)) continue;
+        visitedClasses.add(classKey);
+        const path = classPathByKey.get(classKey);
+        if (path && !nativeSet.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths)) {
+          ancestorPaths.add(path);
+          if (ancestorPaths.size >= 64) break;
+        }
+        for (const parentKey of ancestorsByClassKey.get(classKey) ?? []) {
+          if (!visitedClasses.has(parentKey)) next.push(parentKey);
+        }
+      }
+      frontier = next;
+    }
+    if (ancestorPaths.size > 0) {
+      phpBaselineAncestorScopes = await measureCodeMapIndexStage("php_lexical_ast",
+        () => extractPhpLexicalScopes(input.request.rootPath, [...ancestorPaths].sort(), { strict: false }));
+    }
+  }
   const syntaxOnlyPaths = input.providerId === "scip-php"
     ? (input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? []).filter((path) =>
         path.toLowerCase().endsWith(".php") && !path.toLowerCase().endsWith(".blade.php")
@@ -277,8 +325,10 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     ...(input.discoveredPhpPaths ? { phpDiscoveredFilePaths: input.discoveredPhpPaths } : {}),
     ...(input.phpNativeSelectionMode ? { phpNativeSelectionMode: input.phpNativeSelectionMode } : {}),
     ...(phpLexicalScopes ? { phpLexicalScopes } : {}),
+    ...(phpBaselineAncestorScopes ? { phpBaselineAncestorScopes } : {}),
     ...(phpSyntaxOnlyScopes ? { phpSyntaxOnlyScopes } : {}),
     ...(failures.length ? { phpParseFailures: failures } : {}),
+    ...(input.baselineContext ? { baselineContext: input.baselineContext } : {}),
     providerId: input.providerId,
     indexArtifactSha256: input.indexArtifactSha256,
   }));

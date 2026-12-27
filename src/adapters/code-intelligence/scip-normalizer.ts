@@ -142,6 +142,13 @@ export interface ScipJsonIndex {
   positionEncoding?: number | string;
 }
 
+export interface ScipBaselineContext {
+  /** Untouched project-defined nodes from the prior snapshot (never files being reparsed or deleted). */
+  readonly nodes: readonly CodeNode[];
+  /** Untouched class-hierarchy & containment relations needed for PHP cross-file resolution. */
+  readonly relations: readonly Pick<CodeRelation, "from" | "to" | "kind" | "provenance">[];
+}
+
 export interface NormalizeScipGraphInput {
   projectId: string;
   rootPath: string;
@@ -157,9 +164,13 @@ export interface NormalizeScipGraphInput {
   phpNativeSelectionMode?: PhpNativeSelectionMode;
   /** Verified PHP AST extents; SCIP PHP currently emits no enclosingRange. */
   phpLexicalScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
+  /** Optional PHP AST scopes for untouched ancestor files referenced by incremental delta classes. */
+  phpBaselineAncestorScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
   /** AST scopes for omitted scripts; only exact native-target file calls can be recovered. */
   phpSyntaxOnlyScopes?: ReadonlyMap<string, readonly ScipPhpLexicalScope[]>;
   phpParseFailures?: readonly { path: string; line: number; message: string }[];
+  /** Optional untouched project baseline context for incremental SCIP normalization. */
+  baselineContext?: ScipBaselineContext;
   providerId?: string;
   fidelity?: CodeFidelityLevel;
   /** SHA-256 of the actual index.scip bytes; do not substitute a source hash. */
@@ -709,13 +720,149 @@ function scopedSymbolKey(document: ScipDocument, symbol: string): string {
   return symbol.startsWith("local ") ? `${document.relativePath}\0${symbol}` : symbol;
 }
 
+export function versionlessPhpScipSymbol(symbol: string): string | undefined {
+  const match = symbol.match(/^(scip-php\s+composer\s+\S+)\s+\S+\s+(.+)$/);
+  return match ? `${match[1]} ${match[2]}` : undefined;
+}
+
+function baselineSymbolFromCanonicalIdentity(node: CodeNode): {
+  exactSymbol?: string;
+  versionlessPhpSymbol?: string;
+} {
+  const path = node.location?.path;
+  if (!path) return {};
+  const phpPrefix = `scip:php-project:${path}:`;
+  if (node.canonicalIdentity.startsWith(phpPrefix)) {
+    return { versionlessPhpSymbol: node.canonicalIdentity.slice(phpPrefix.length) };
+  }
+  if (node.canonicalIdentity.startsWith("scip:") && !node.canonicalIdentity.startsWith(`scip:${path}:local `)) {
+    const sym = node.canonicalIdentity.slice("scip:".length);
+    const versionless = versionlessPhpScipSymbol(sym);
+    return { exactSymbol: sym, ...(versionless ? { versionlessPhpSymbol: versionless } : {}) };
+  }
+  return {};
+}
+
+function parsePhpBaselineDescriptor(symbol: string):
+  | { kind: "class"; className: string }
+  | { kind: "method"; className: string; memberName: string }
+  | { kind: "property"; className: string; memberName: string }
+  | { kind: "constant"; className: string; memberName: string }
+  | undefined {
+  if (!symbol.startsWith("scip-php ")) return undefined;
+  const rawDescriptor = symbol.split(" ").at(-1);
+  if (!rawDescriptor) return undefined;
+  const phpPathIdx = rawDescriptor.toLowerCase().lastIndexOf(".php/");
+  const stripped = (phpPathIdx >= 0 ? rawDescriptor.slice(phpPathIdx + 5) : rawDescriptor).replaceAll("`", "");
+  const hashIdx = stripped.indexOf("#");
+  if (hashIdx <= 0 || stripped.indexOf("#", hashIdx + 1) >= 0) return undefined;
+  const className = stripped.slice(0, hashIdx).replaceAll("/", "\\").replace(/^\\+/, "");
+  if (!className) return undefined;
+  const member = stripped.slice(hashIdx + 1);
+  if (member === "") return { kind: "class", className };
+  if (member.endsWith("().")) {
+    const memberName = member.slice(0, -3);
+    return memberName ? { kind: "method", className, memberName } : undefined;
+  }
+  if (member.startsWith("$") && member.endsWith(".")) {
+    const memberName = member.slice(1, -1);
+    return memberName ? { kind: "property", className, memberName } : undefined;
+  }
+  if (member.endsWith(".") && !member.includes("(") && !member.includes(")")) {
+    const memberName = member.slice(0, -1);
+    return memberName ? { kind: "constant", className, memberName } : undefined;
+  }
+  return undefined;
+}
+
+/** Extracts compact, structured-cloneable baseline symbol & PHP class-hierarchy context for untouched files. */
+export function buildScipBaselineContext(
+  baseline: CodeGraphSnapshot,
+  dropPaths: ReadonlySet<string>,
+): ScipBaselineContext {
+  const nodes: CodeNode[] = [];
+  const untouchedClassIds = new Set<string>();
+  const untouchedNodeIds = new Set<string>();
+  for (const node of baseline.nodes) {
+    const path = node.location?.path;
+    if (!path || dropPaths.has(path)) continue;
+    const sym = baselineSymbolFromCanonicalIdentity(node);
+    if (!sym.exactSymbol && !sym.versionlessPhpSymbol) continue;
+    nodes.push(node);
+    untouchedNodeIds.add(node.id);
+    const parsed = parsePhpBaselineDescriptor(sym.versionlessPhpSymbol ?? sym.exactSymbol ?? "");
+    if (parsed?.kind === "class") untouchedClassIds.add(node.id);
+  }
+  const relations: Pick<CodeRelation, "from" | "to" | "kind" | "provenance">[] = [];
+  for (const relation of baseline.relations) {
+    if (!untouchedClassIds.has(relation.from) || !untouchedNodeIds.has(relation.to)) continue;
+    if (relation.kind === "extends" || relation.kind === "implements" || relation.kind === "contains"
+      || (relation.kind === "depends_on"
+        && relation.provenance?.some((entry) => entry.providerId === "questboard-php-ast"))) {
+      relations.push({
+        from: relation.from,
+        to: relation.to,
+        kind: relation.kind,
+        ...(relation.provenance ? { provenance: relation.provenance } : {}),
+      });
+    }
+  }
+  return { nodes, relations };
+}
+
+/** Lightweight class -> path & ancestor index over ScipBaselineContext for bounded ancestor AST extraction. */
+export function phpBaselineClassIndex(context: ScipBaselineContext): {
+  classPathByKey: Map<string, string>;
+  ancestorsByClassKey: Map<string, string[]>;
+  virtualDocClassKeys: Set<string>;
+} {
+  const classPathByKey = new Map<string, string>();
+  const classKeyByNodeId = new Map<string, string>();
+  const virtualDocClassKeys = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const node of context.nodes) {
+    const path = node.location?.path;
+    if (!path) continue;
+    const sym = baselineSymbolFromCanonicalIdentity(node);
+    const parsed = parsePhpBaselineDescriptor(sym.versionlessPhpSymbol ?? sym.exactSymbol ?? "");
+    if (!parsed) continue;
+    if (parsed.kind === "method" && (node.signature?.includes("[PHPDoc @method virtual declaration]")
+      || node.signature?.startsWith("PHPDoc @method virtual declaration"))) {
+      virtualDocClassKeys.add(parsed.className.toLowerCase());
+      continue;
+    }
+    if (parsed.kind !== "class") continue;
+    const classKey = parsed.className.toLowerCase();
+    classKeyByNodeId.set(node.id, classKey);
+    if (ambiguous.has(classKey)) continue;
+    const existing = classPathByKey.get(classKey);
+    if (existing !== undefined && existing !== path) {
+      classPathByKey.delete(classKey);
+      ambiguous.add(classKey);
+    } else {
+      classPathByKey.set(classKey, path);
+    }
+  }
+  const ancestorsByClassKey = new Map<string, string[]>();
+  for (const relation of context.relations) {
+    if (relation.kind !== "extends" && relation.kind !== "implements" && relation.kind !== "depends_on") continue;
+    const fromKey = classKeyByNodeId.get(relation.from);
+    const toKey = classKeyByNodeId.get(relation.to);
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+    const list = ancestorsByClassKey.get(fromKey) ?? [];
+    list.push(toKey);
+    ancestorsByClassKey.set(fromKey, list);
+  }
+  return { classPathByKey, ancestorsByClassKey, virtualDocClassKeys };
+}
+
 function canonicalScipIdentity(document: ScipDocument, symbol: string): string {
   if (symbol.startsWith("local ")) return `scip:${document.relativePath}:${symbol}`;
   // Composer root reference changes after install; omit it for project-local
   // PHP definition identities while preserving exact SCIP symbols for lookup.
   if (normalizeCodeLanguage(document.language) === "php") {
-    const match = symbol.match(/^(scip-php\s+composer\s+\S+)\s+\S+\s+(.+)$/);
-    if (match) return `scip:php-project:${document.relativePath}:${match[1]} ${match[2]}`;
+    const versionless = versionlessPhpScipSymbol(symbol);
+    if (versionless) return `scip:php-project:${document.relativePath}:${versionless}`;
   }
   return `scip:${symbol}`;
 }
@@ -956,12 +1103,37 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     }
   }
 
+  const baselineNodeByExactSymbol = new Map<string, CodeNode>();
+  const baselineNodeByVersionlessPhpSymbol = new Map<string, CodeNode>();
+  const baselineNodeById = new Map<string, CodeNode>();
+  if (input.baselineContext) {
+    for (const node of input.baselineContext.nodes) {
+      baselineNodeById.set(node.id, node);
+      const sym = baselineSymbolFromCanonicalIdentity(node);
+      if (sym.exactSymbol && !baselineNodeByExactSymbol.has(sym.exactSymbol)) {
+        baselineNodeByExactSymbol.set(sym.exactSymbol, node);
+      }
+      if (sym.versionlessPhpSymbol && !baselineNodeByVersionlessPhpSymbol.has(sym.versionlessPhpSymbol)) {
+        baselineNodeByVersionlessPhpSymbol.set(sym.versionlessPhpSymbol, node);
+      }
+    }
+  }
+  const resolveDefinedNode = (document: ScipDocument, symbol: string): CodeNode | undefined => {
+    const fresh = nodeBySymbol.get(scopedSymbolKey(document, symbol));
+    if (fresh) return fresh;
+    if (symbol.startsWith("local ")) return undefined;
+    const exact = baselineNodeByExactSymbol.get(symbol);
+    if (exact) return exact;
+    const versionless = versionlessPhpScipSymbol(symbol);
+    return versionless ? baselineNodeByVersionlessPhpSymbol.get(versionless) : undefined;
+  };
+
   const externalInfoBySymbol = new Map(input.index.externalSymbols.map((info) => [info.symbol, info]));
   const externalNodeBySymbol = new Map<string, CodeNode>();
   for (const document of input.index.documents) {
     for (const occurrence of document.occurrences) {
       if ((occurrence.symbolRoles & SCIP_ROLE_DEFINITION) !== 0) continue;
-      if (nodeBySymbol.has(scopedSymbolKey(document, occurrence.symbol))) continue;
+      if (resolveDefinedNode(document, occurrence.symbol)) continue;
       if (externalNodeBySymbol.has(occurrence.symbol)) continue;
       if (occurrence.symbol.startsWith("local ")) continue;
       const info = externalInfoBySymbol.get(occurrence.symbol);
@@ -1287,6 +1459,175 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     }
   }
 
+  const reparsedPhpClassKeys = new Set<string>(phpClassNodes.keys());
+  const reparsedPhpDispatchClassKeys = new Set<string>(phpDispatchClasses.keys());
+  const reparsedPhpDocVirtualMethodIds = new Set<string>(phpDocVirtualMethods.keys());
+  if (input.baselineContext && input.phpLexicalScopes) {
+    if (input.phpBaselineAncestorScopes?.size) {
+      const baselineNodesByPath = new Map<string, CodeNode[]>();
+      for (const node of input.baselineContext.nodes) {
+        const path = node.location?.path;
+        if (!path || !input.phpBaselineAncestorScopes.has(path)) continue;
+        const bucket = baselineNodesByPath.get(path) ?? [];
+        bucket.push(node);
+        baselineNodesByPath.set(path, bucket);
+      }
+      for (const [path, scopes] of input.phpBaselineAncestorScopes) {
+        const pathNodes = baselineNodesByPath.get(path);
+        if (!pathNodes?.length) continue;
+        for (const scope of scopes) {
+          if (scope.type === "class" && scope.className && scope.nameRange) {
+            const classKey = scope.className.toLowerCase();
+            if (reparsedPhpClassKeys.has(classKey)) continue;
+            const token = tupleRange(scope.nameRange);
+            const matches = pathNodes.filter((node) => {
+              const loc = node.location;
+              const sym = baselineSymbolFromCanonicalIdentity(node);
+              const parsed = parsePhpBaselineDescriptor(sym.versionlessPhpSymbol ?? sym.exactSymbol ?? "");
+              return loc && parsed?.kind === "class"
+                && parsed.className.toLowerCase() === classKey
+                && loc.startLine === token.startLine + 1 && loc.startColumn === token.startCharacter + 1
+                && loc.endLine === token.endLine + 1 && loc.endColumn === token.endCharacter + 1;
+            });
+            const classId = matches.length === 1 ? matches[0]!.id : undefined;
+            if (!phpClassNodes.has(classKey)) phpClassNodes.set(classKey, classId ?? null);
+            if (!phpClassAncestors.has(classKey)) phpClassAncestors.set(classKey, scope.ancestors ?? []);
+            const nativeKind = matches.length === 1 ? matches[0]!.kind : undefined;
+            if (!phpDispatchClasses.has(classKey)) {
+              phpDispatchClasses.set(classKey, classId ? {
+                scope, location: nativeLocation(path, token),
+                kind: scope.classKind ?? (nativeKind === "class" || nativeKind === "interface" ? nativeKind : undefined),
+              } : null);
+            }
+            if (classId) {
+              for (const constant of scope.constantDefinitions ?? []) {
+                const loc = tupleRange(constant.nameRange);
+                const matched = pathNodes.filter((node) =>
+                  node.name.toLowerCase() === constant.name.toLowerCase()
+                  && node.location?.startLine === loc.startLine + 1
+                  && node.location?.startColumn === loc.startCharacter + 1);
+                if (matched.length === 1) phpConstantNodeIds.add(matched[0]!.id);
+              }
+              for (const declaration of scope.docMethods ?? []) {
+                if (scope.docMethods?.filter((entry) =>
+                  entry.name.toLowerCase() === declaration.name.toLowerCase()).length !== 1) continue;
+                const pos = tupleRange(declaration.nameRange);
+                const virtual = pathNodes.filter((node) =>
+                  node.kind === "method" && node.name.toLowerCase() === declaration.name.toLowerCase()
+                  && node.location?.startLine === pos.startLine + 1
+                  && node.location?.startColumn === pos.startCharacter + 1);
+                if (virtual.length !== 1) continue;
+                const nodeId = virtual[0]!.id;
+                if (!phpDocVirtualMethods.has(nodeId)) {
+                  phpDocVirtualMethods.set(nodeId, {
+                    className: scope.className, methodName: declaration.name, classId, isStatic: declaration.isStatic,
+                  });
+                }
+                const key = qualifiedMethodKey(scope.className, declaration.name);
+                const previous = phpVirtualByQualifiedName.get(key);
+                phpVirtualByQualifiedName.set(key, previous === undefined || previous === nodeId ? nodeId : null);
+              }
+            }
+          } else if (scope.type === "method" && scope.className && scope.name && scope.nameRange) {
+            const classKey = scope.className.replace(/^\\+/, "").toLowerCase();
+            if (reparsedPhpDispatchClassKeys.has(classKey)) continue;
+            const nameRange = tupleRange(scope.nameRange);
+            const candidates = pathNodes.filter((node) =>
+              (node.kind === "method" || node.kind === "function" || node.kind === "constructor")
+              && node.location?.startLine === nameRange.startLine + 1
+              && node.location?.startColumn === nameRange.startCharacter + 1
+              && node.name.toLowerCase() === scope.name!.toLowerCase());
+            const ownerId = candidates.length === 1 ? candidates[0]!.id : undefined;
+            const methodKey = scope.name.toLowerCase();
+            let methods = phpDispatchMethods.get(classKey);
+            if (!methods) phpDispatchMethods.set(classKey, methods = new Map());
+            methods.set(methodKey, methods.has(methodKey) ? null : { id: ownerId, scope });
+            if (ownerId && scope.isStatic !== undefined && scope.isConcretePublic !== undefined) {
+              phpConcreteMethodFlags.set(ownerId, {
+                isStatic: scope.isStatic, isConcretePublic: scope.isConcretePublic,
+              });
+            }
+            if (ownerId) {
+              const key = qualifiedMethodKey(scope.className, scope.name);
+              const previous = phpMethodsByQualifiedName.get(key);
+              phpMethodsByQualifiedName.set(key, previous === undefined ? ownerId : previous === ownerId ? ownerId : null);
+            }
+          }
+        }
+      }
+    }
+
+    // Populate remaining untouched PHP class, method, property, constant, and hierarchy maps
+    // from baseline nodes & relations so cross-file AST/SCIP resolution matches full indexing.
+    const baselineClassById = new Map<string, string>();
+    const baselineContainedInClass = new Set<string>();
+    for (const rel of input.baselineContext.relations) {
+      if (rel.kind === "contains") baselineContainedInClass.add(rel.to);
+    }
+    const baselineClasses = new Map<string, string | null>();
+    const baselineMethods = new Map<string, string | null>();
+    const baselineProperties = new Map<string, string | null>();
+    const recordUnique = (map: Map<string, string | null>, key: string, id: string) => {
+      const prev = map.get(key);
+      map.set(key, prev === undefined ? id : prev === id ? id : null);
+    };
+    for (const node of input.baselineContext.nodes) {
+      const sym = baselineSymbolFromCanonicalIdentity(node);
+      const parsed = parsePhpBaselineDescriptor(sym.versionlessPhpSymbol ?? sym.exactSymbol ?? "");
+      if (!parsed) continue;
+      if (parsed.kind === "class") {
+        const classKey = parsed.className.toLowerCase();
+        baselineClassById.set(node.id, parsed.className);
+        if (!phpClassNodes.has(classKey)) recordUnique(baselineClasses, classKey, node.id);
+      } else if (parsed.kind === "method") {
+        if (node.kind === "method" || node.kind === "constructor") {
+          const key = qualifiedMethodKey(parsed.className, parsed.memberName);
+          const isVirtualDoc = Boolean(
+            node.signature?.includes("[PHPDoc @method virtual declaration]")
+            || node.signature?.startsWith("PHPDoc @method virtual declaration"),
+          );
+          if (isVirtualDoc) {
+            if (!phpVirtualByQualifiedName.has(key)) {
+              const prev = phpVirtualByQualifiedName.get(key);
+              phpVirtualByQualifiedName.set(key, prev === undefined || prev === node.id ? node.id : null);
+            }
+          } else if (!phpMethodsByQualifiedName.has(key)) {
+            recordUnique(baselineMethods, key, node.id);
+          }
+        }
+      } else if (parsed.kind === "property") {
+        if (node.kind === "property" || node.kind === "variable" || node.kind === "unknown") {
+          const key = qualifiedMethodKey(parsed.className, parsed.memberName);
+          if (!phpPropertiesByQualifiedName.has(key)) recordUnique(baselineProperties, key, node.id);
+        }
+      } else if (parsed.kind === "constant") {
+        if ((node.kind === "variable" || node.kind === "property") && baselineContainedInClass.has(node.id)) {
+          phpConstantNodeIds.add(node.id);
+        }
+      }
+    }
+    for (const [k, v] of baselineClasses) phpClassNodes.set(k, v);
+    for (const [k, v] of baselineMethods) phpMethodsByQualifiedName.set(k, v);
+    for (const [k, v] of baselineProperties) phpPropertiesByQualifiedName.set(k, v);
+
+    const baselineAncestorsByClass = new Map<string, Array<{ className: string; relation: "extends" | "implements" | "trait" }>>();
+    for (const rel of input.baselineContext.relations) {
+      if (rel.kind !== "extends" && rel.kind !== "implements" && rel.kind !== "depends_on") continue;
+      const fromClass = baselineClassById.get(rel.from);
+      const toClass = baselineClassById.get(rel.to);
+      if (!fromClass || !toClass) continue;
+      const fromKey = fromClass.toLowerCase();
+      if (phpClassAncestors.has(fromKey)) continue;
+      const list = baselineAncestorsByClass.get(fromKey) ?? [];
+      list.push({
+        className: toClass,
+        relation: rel.kind === "implements" ? "implements" : rel.kind === "extends" ? "extends" : "trait",
+      });
+      baselineAncestorsByClass.set(fromKey, list);
+    }
+    for (const [k, v] of baselineAncestorsByClass) phpClassAncestors.set(k, v);
+  }
+
   const relations = new Map<string, PendingRelation>();
   for (const anonymous of phpAnonymousScopes) {
     const parent = immediateLexicalContainer(phpClosureContainersByDocument.get(anonymous.document) ?? [], anonymous.range);
@@ -1305,6 +1646,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       undefined, [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
   }
   for (const [className, ancestors] of phpClassAncestors) {
+    if (input.baselineContext && !reparsedPhpClassKeys.has(className)) continue;
     const child = phpClassNodes.get(className);
     if (!child) continue;
     for (const ancestor of ancestors) {
@@ -1344,6 +1686,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   }
   const hierarchyProvenance = [{ providerId: "questboard-php-ast", fidelity: "syntax" as const, freshness: "fresh" as const }];
   for (const [className, declaration] of phpDispatchClasses) {
+    if (input.baselineContext && !reparsedPhpDispatchClassKeys.has(className)) continue;
     if (!declaration || (declaration.kind !== "class" && declaration.kind !== "enum")) continue;
     const ancestors = declaration.scope.ancestors ?? [];
     const parents = declaration.kind === "class" ? ancestors.filter(entry => entry.relation === "extends") : [];
@@ -1429,8 +1772,10 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     if (implementation && implementation !== virtualId && flags?.isConcretePublic
       && flags.isStatic === declaration.isStatic) {
       phpDocImplementationById.set(virtualId, implementation);
-      addRelation(relations, virtualId, implementation, "depends_on", 1,
-        undefined, [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
+      if (!input.baselineContext || reparsedPhpDocVirtualMethodIds.has(virtualId)) {
+        addRelation(relations, virtualId, implementation, "depends_on", 1,
+          undefined, [{ providerId: "questboard-php-ast", fidelity: "syntax", freshness: "fresh" }]);
+      }
     }
   }
   function verifiedPhpCallTarget(call: ScipPhpTypedMethodCall): string | undefined {
@@ -1471,7 +1816,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
   for (const document of input.index.documents) {
     for (const occurrence of document.occurrences) {
       if ((occurrence.symbolRoles & SCIP_ROLE_DEFINITION) !== 0) continue;
-      const targetNode = nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))
+      const targetNode = resolveDefinedNode(document, occurrence.symbol)
         ?? externalNodeBySymbol.get(occurrence.symbol);
       if (targetNode) nativeReferenceCounts.set(targetNode.canonicalIdentity,
         (nativeReferenceCounts.get(targetNode.canonicalIdentity) ?? 0) + 1);
@@ -1488,7 +1833,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       if (!info.enclosingSymbol) continue;
       const child = nodeBySymbol.get(scopedSymbolKey(document, info.symbol))?.id;
       if (child && phpDocVirtualMethods.has(child)) continue;
-      const parent = nodeBySymbol.get(scopedSymbolKey(document, info.enclosingSymbol))?.id;
+      const parent = resolveDefinedNode(document, info.enclosingSymbol)?.id;
       if (!child || !parent) continue;
       addRelation(relations, parent, child, "contains");
       directlyContained.add(child);
@@ -1555,7 +1900,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       const from = nodeBySymbol.get(scopedSymbolKey(document, info.symbol))?.id;
       if (!from) continue;
       for (const relationship of info.relationships) {
-        const to = nodeBySymbol.get(scopedSymbolKey(document, relationship.symbol))?.id;
+        const to = resolveDefinedNode(document, relationship.symbol)?.id;
         if (!to) continue;
         if (relationship.isImplementation) addRelation(relations, from, to, "implements");
         if (relationship.isTypeDefinition) addRelation(relations, from, to, "references_type");
@@ -1575,14 +1920,14 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       if ((occurrence.symbolRoles & (SCIP_ROLE_DEFINITION | SCIP_ROLE_IMPORT | SCIP_ROLE_WRITE)) !== 0 || !occurrence.range) continue;
       const key = tokenKey(occurrence.range);
       if (!fileNativeSites.has(key)) continue;
-      const target = nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))
+      const target = resolveDefinedNode(document, occurrence.symbol)
         ?? externalNodeBySymbol.get(occurrence.symbol);
       const id = target && ["method", "function"].includes(target.kind) ? target.id : null;
       uniqueFileTargets.set(key, uniqueFileTargets.has(key) && uniqueFileTargets.get(key) !== id ? null : id);
     }
     for (const occurrence of document.occurrences) {
       if ((occurrence.symbolRoles & SCIP_ROLE_DEFINITION) !== 0 || !occurrence.range) continue;
-      const targetNode = nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))
+      const targetNode = resolveDefinedNode(document, occurrence.symbol)
         ?? externalNodeBySymbol.get(occurrence.symbol);
       const target = targetNode?.id;
       if (!target) continue;
@@ -1739,7 +2084,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       && occurrence.range.startLine === location.startLine
       && occurrence.range.startCharacter === location.startCharacter
       && (() => {
-        const native = nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))?.id
+        const native = resolveDefinedNode(document, occurrence.symbol)?.id
           ?? externalNodeBySymbol.get(occurrence.symbol)?.id;
         const resolvedNative = native ? phpDocImplementationById.get(native) ?? native : undefined;
         return resolvedNative !== target && !(resolvedNative && unionTargets?.has(resolvedNative));
@@ -1802,7 +2147,7 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
       (occurrence.symbolRoles & SCIP_ROLE_DEFINITION) === 0 && occurrence.range
       && occurrence.range.startLine === location.startLine
       && occurrence.range.startCharacter === location.startCharacter
-      && (nodeBySymbol.get(scopedSymbolKey(document, occurrence.symbol))?.id
+      && (resolveDefinedNode(document, occurrence.symbol)?.id
         ?? externalNodeBySymbol.get(occurrence.symbol)?.id) !== target);
     if (competingNative) continue;
     const fileNode = phpFileNode(document);
@@ -1933,13 +2278,31 @@ export function normalizeScipGraph(input: NormalizeScipGraphInput): CodeGraphSna
     unresolvedCounts.set(name, (unresolvedCounts.get(name) ?? 0) + 1);
   }
   const finalizedRelations = finalizeRelations(relations);
+  const localNodes: CodeNode[] = [
+    ...nodeBySymbol.values(), ...registrationNodes, ...externalNodeBySymbol.values(),
+    ...phpSyntheticFileNodes.values(), ...phpAnonymousNodes.values(), ...phpSyntaxOnlyFiles, ...phpSyntaxOnlyNodes,
+  ];
+  const referencedBaselineNodes: CodeNode[] = [];
+  if (baselineNodeById.size > 0) {
+    const localNodeIds = new Set(localNodes.map((node) => node.id));
+    const addedBaselineIds = new Set<string>();
+    for (const relation of finalizedRelations) {
+      for (const endpoint of [relation.from, relation.to]) {
+        if (localNodeIds.has(endpoint) || addedBaselineIds.has(endpoint)) continue;
+        const baselineNode = baselineNodeById.get(endpoint);
+        if (baselineNode) {
+          addedBaselineIds.add(endpoint);
+          referencedBaselineNodes.push(baselineNode);
+        }
+      }
+    }
+  }
   const snapshot: CodeGraphSnapshot = {
     schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
     projectId: input.projectId,
     rootPath: input.rootPath,
     indexedAt: input.indexedAt,
-    nodes: [...nodeBySymbol.values(), ...registrationNodes, ...externalNodeBySymbol.values(),
-      ...phpSyntheticFileNodes.values(), ...phpAnonymousNodes.values(), ...phpSyntaxOnlyFiles, ...phpSyntaxOnlyNodes],
+    nodes: [...localNodes, ...referencedBaselineNodes],
     relations: finalizedRelations,
     ...(providerId === "scip-php" ? {
       unresolvedPhpMethodCalls: [...unresolvedCounts].sort(([a], [b]) => a.localeCompare(b))

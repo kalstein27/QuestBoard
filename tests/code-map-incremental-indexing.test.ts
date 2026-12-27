@@ -20,6 +20,12 @@ import { SourceKitLspProvider } from "../src/adapters/code-intelligence/sourceki
 import { ScipTypeScriptCodeIntelligenceProvider } from "../src/adapters/code-intelligence/scip-provider.js";
 import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
 import {
+  buildScipBaselineContext,
+  normalizeScipGraph,
+  type ScipJsonIndex,
+  type ScipPhpLexicalScope,
+} from "../src/adapters/code-intelligence/scip-normalizer.js";
+import {
   createConfiguredCodeMapRuntime,
   resolveScipPhpExternalAcceptsSelection,
   resolveScipPhpIncrementalMaxFiles,
@@ -1526,5 +1532,256 @@ test("SCIP PHP external selection wrapper (I1), untouched parse failure (I2), de
     assert.equal(calls.at(-1)?.args.length, 0, "then fell back to full index with no arguments");
   } finally {
     await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("J1: PHP incremental resolves untouched project symbols without externalizing them (external wrapper, native bridge, and PHP AST parity)", async () => {
+  const pkg = "scip-php composer acme/app deadbeef ";
+  const symContract = pkg + "App/Contract#";
+  const symContractRun = pkg + "App/Contract#run().";
+  const symBase = pkg + "App/BaseService#";
+  const symBaseRun = pkg + "App/BaseService#run().";
+  const symClassB = pkg + "App/ServiceB#";
+  const symHelperB = pkg + "App/ServiceB#helper().";
+  const symConstB = pkg + "App/ServiceB#STATUS.";
+  const symClassA = pkg + "App/ServiceA#";
+  const symRunA = pkg + "App/ServiceA#run().";
+  const symVendorExt = "scip-php composer vendor/pkg 1.2.3 Vendor/Lib#extCall().";
+
+  const srcContract = "<?php\nnamespace App;\ninterface Contract {\n  public function run(): void;\n}\n";
+  const srcBase = "<?php\nnamespace App;\nclass BaseService {\n  public function run(): void {}\n}\n";
+  const srcB = "<?php\nnamespace App;\nclass ServiceB {\n  public const STATUS = 'ok';\n  public function helper(): void {}\n}\n";
+  const srcA = "<?php\nnamespace App;\nclass ServiceA extends BaseService implements Contract {\n  public function run(): void {\n    $b = new ServiceB();\n    $b->helper();\n    $s = ServiceB::STATUS;\n    \\Vendor\\Lib::extCall();\n  }\n}\n";
+
+  const docContract = {
+    relativePath: "src/Contract.php",
+    language: "php",
+    symbols: [
+      { symbol: symContract, kind: "Interface", displayName: "Contract", documentation: [], relationships: [] },
+      { symbol: symContractRun, kind: "Method", displayName: "run", enclosingSymbol: symContract, documentation: [], relationships: [] },
+    ],
+    occurrences: [
+      { symbol: symContract, symbolRoles: 1, range: { startLine: 2, startCharacter: 10, endLine: 2, endCharacter: 18 } },
+      { symbol: symContractRun, symbolRoles: 1, range: { startLine: 3, startCharacter: 18, endLine: 3, endCharacter: 21 } },
+    ],
+  };
+  const docBase = {
+    relativePath: "src/BaseService.php",
+    language: "php",
+    symbols: [
+      { symbol: symBase, kind: "Class", displayName: "BaseService", documentation: [], relationships: [] },
+      { symbol: symBaseRun, kind: "Method", displayName: "run", enclosingSymbol: symBase, documentation: [], relationships: [] },
+    ],
+    occurrences: [
+      { symbol: symBase, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 17 } },
+      { symbol: symBaseRun, symbolRoles: 1, range: { startLine: 3, startCharacter: 18, endLine: 3, endCharacter: 21 } },
+    ],
+  };
+  const docB = {
+    relativePath: "src/ServiceB.php",
+    language: "php",
+    symbols: [
+      { symbol: symClassB, kind: "Class", displayName: "ServiceB", documentation: [], relationships: [] },
+      { symbol: symConstB, kind: "Constant", displayName: "STATUS", enclosingSymbol: symClassB, documentation: [], relationships: [] },
+      { symbol: symHelperB, kind: "Method", displayName: "helper", enclosingSymbol: symClassB, documentation: [], relationships: [] },
+    ],
+    occurrences: [
+      { symbol: symClassB, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 14 } },
+      { symbol: symConstB, symbolRoles: 1, range: { startLine: 3, startCharacter: 15, endLine: 3, endCharacter: 21 } },
+      { symbol: symHelperB, symbolRoles: 1, range: { startLine: 4, startCharacter: 18, endLine: 4, endCharacter: 24 } },
+    ],
+  };
+  const docA = {
+    relativePath: "src/ServiceA.php",
+    language: "php",
+    symbols: [
+      {
+        symbol: symClassA, kind: "Class", displayName: "ServiceA", documentation: [],
+        relationships: [{ symbol: symContract, isReference: true, isImplementation: true, isTypeDefinition: false, isDefinition: false }],
+      },
+      {
+        symbol: symRunA, kind: "Method", displayName: "run", enclosingSymbol: symClassA, documentation: [],
+        relationships: [{ symbol: symContractRun, isReference: true, isImplementation: true, isTypeDefinition: false, isDefinition: false }],
+      },
+    ],
+    occurrences: [
+      { symbol: symClassA, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 14 } },
+      { symbol: symBase, symbolRoles: 0, range: { startLine: 2, startCharacter: 23, endLine: 2, endCharacter: 34 } },
+      { symbol: symContract, symbolRoles: 0, range: { startLine: 2, startCharacter: 46, endLine: 2, endCharacter: 54 } },
+      {
+        symbol: symRunA, symbolRoles: 1,
+        range: { startLine: 3, startCharacter: 18, endLine: 3, endCharacter: 21 },
+        enclosingRange: { startLine: 3, startCharacter: 2, endLine: 8, endCharacter: 3 },
+      },
+      { symbol: symClassB, symbolRoles: 0, range: { startLine: 4, startCharacter: 13, endLine: 4, endCharacter: 21 } },
+      { symbol: symHelperB, symbolRoles: 0, range: { startLine: 5, startCharacter: 8, endLine: 5, endCharacter: 14 } },
+      { symbol: symConstB, symbolRoles: 0, range: { startLine: 6, startCharacter: 19, endLine: 6, endCharacter: 25 } },
+      { symbol: symVendorExt, symbolRoles: 0, range: { startLine: 7, startCharacter: 17, endLine: 7, endCharacter: 24 } },
+    ],
+  };
+
+  // Part 1: Direct normalizeScipGraph parity with PHP AST scopes (extends, implements, overrides, constant reads, calls, external).
+  const scopesByFile = new Map<string, readonly ScipPhpLexicalScope[]>([
+    ["src/Contract.php", [
+      { type: "class", className: "App\\Contract", classKind: "interface", range: [2, 0, 4, 1], nameRange: [2, 10, 2, 18] },
+      { type: "method", className: "App\\Contract", name: "run", visibility: "public", isStatic: false, isConcretePublic: false, range: [3, 2, 3, 30], nameRange: [3, 18, 3, 21] },
+    ]],
+    ["src/BaseService.php", [
+      { type: "class", className: "App\\BaseService", classKind: "class", range: [2, 0, 4, 1], nameRange: [2, 6, 2, 17] },
+      { type: "method", className: "App\\BaseService", name: "run", visibility: "public", isStatic: false, isConcretePublic: true, range: [3, 2, 3, 32], nameRange: [3, 18, 3, 21] },
+    ]],
+    ["src/ServiceB.php", [
+      {
+        type: "class", className: "App\\ServiceB", classKind: "class", range: [2, 0, 5, 1], nameRange: [2, 6, 2, 14],
+        constantDefinitions: [{ name: "STATUS", nameRange: [3, 15, 3, 21], kind: "constant" }],
+      },
+      { type: "method", className: "App\\ServiceB", name: "helper", visibility: "public", isStatic: false, isConcretePublic: true, range: [4, 2, 4, 35], nameRange: [4, 18, 4, 24] },
+    ]],
+    ["src/ServiceA.php", [
+      {
+        type: "class", className: "App\\ServiceA", classKind: "class", range: [2, 0, 9, 1], nameRange: [2, 6, 2, 14],
+        ancestors: [
+          { className: "App\\BaseService", relation: "extends" },
+          { className: "App\\Contract", relation: "implements" },
+        ],
+      },
+      {
+        type: "method", className: "App\\ServiceA", name: "run", visibility: "public", isStatic: false, isConcretePublic: true,
+        range: [3, 2, 8, 3], nameRange: [3, 18, 3, 21],
+        calls: [{ className: "App\\ServiceB", name: "helper", nameRange: [5, 8, 5, 14], callStyle: "object", evidenceSource: "native" }],
+      },
+    ]],
+  ]);
+  const fullSources = new Map([
+    ["src/Contract.php", srcContract], ["src/BaseService.php", srcBase],
+    ["src/ServiceB.php", srcB], ["src/ServiceA.php", srcA],
+  ]);
+  const fullNormalized = normalizeScipGraph({
+    projectId: "p-j1", rootPath: "/repo", indexedAt: "2026-12-27T00:00:00.000Z",
+    index: { documents: [docContract, docBase, docB, docA], externalSymbols: [] },
+    sourceTextByPath: fullSources,
+    phpLexicalScopes: scopesByFile,
+    providerId: "scip-php",
+  });
+  const dropA = new Set(["src/ServiceA.php"]);
+  const baselineCtx = buildScipBaselineContext(fullNormalized, dropA);
+  const deltaNormalized = normalizeScipGraph({
+    projectId: "p-j1", rootPath: "/repo", indexedAt: "2026-12-27T00:00:00.000Z",
+    index: { documents: [docA], externalSymbols: [] },
+    sourceTextByPath: new Map([["src/ServiceA.php", srcA]]),
+    phpLexicalScopes: new Map([["src/ServiceA.php", scopesByFile.get("src/ServiceA.php")!]]),
+    phpBaselineAncestorScopes: new Map([
+      ["src/BaseService.php", scopesByFile.get("src/BaseService.php")!],
+      ["src/Contract.php", scopesByFile.get("src/Contract.php")!],
+    ]),
+    baselineContext: baselineCtx,
+    providerId: "scip-php",
+  });
+  const mergedNodeMap = new Map(fullNormalized.nodes.filter((n) => n.location?.path !== "src/ServiceA.php").map((n) => [n.id, n]));
+  for (const n of deltaNormalized.nodes) {
+    if (n.location?.path && n.location.path !== "src/ServiceA.php" && mergedNodeMap.has(n.id)) continue;
+    mergedNodeMap.set(n.id, n);
+  }
+  const fullNodePath = new Map(fullNormalized.nodes.filter((n) => n.location?.path).map((n) => [n.id, n.location!.path]));
+  const mergedRelMap = new Map(fullNormalized.relations.filter((r) => fullNodePath.get(r.from) !== "src/ServiceA.php").map((r) => [r.id, r]));
+  for (const r of deltaNormalized.relations) mergedRelMap.set(r.id, r);
+
+  assert.deepEqual([...mergedNodeMap.keys()].sort(), fullNormalized.nodes.map((n) => n.id).sort(),
+    "AST+SCIP incremental node IDs must match full index identically");
+  assert.deepEqual([...mergedRelMap.keys()].sort(), fullNormalized.relations.map((r) => r.id).sort(),
+    "AST+SCIP incremental relation IDs must match full index identically");
+  assert.ok(!deltaNormalized.nodes.some((n) => n.canonicalIdentity.startsWith("scip-external:") && n.canonicalIdentity.includes("ServiceB")),
+    "project-defined ServiceB must never become scip-external");
+  assert.ok(deltaNormalized.nodes.some((n) => n.canonicalIdentity === `scip-external:${symVendorExt}`),
+    "truly external vendor symbol must stay scip-external");
+  const helperBNode = fullNormalized.nodes.find((n) => n.name === "helper" && n.location?.path === "src/ServiceB.php")!;
+  const runANode = fullNormalized.nodes.find((n) => n.name === "run" && n.location?.path === "src/ServiceA.php")!;
+  const constBNode = fullNormalized.nodes.find((n) => n.name === "STATUS" && n.location?.path === "src/ServiceB.php")!;
+  const baseRunNode = fullNormalized.nodes.find((n) => n.name === "run" && n.location?.path === "src/BaseService.php")!;
+  assert.ok([...mergedRelMap.values()].some((r) => r.from === runANode.id && r.to === helperBNode.id && r.kind === "calls"));
+  assert.ok([...mergedRelMap.values()].some((r) => r.from === runANode.id && r.to === constBNode.id && r.kind === "reads"));
+  assert.ok([...mergedRelMap.values()].some((r) => r.from === runANode.id && r.to === baseRunNode.id && r.kind === "overrides"));
+
+  // Part 2: End-to-end ScipPhpProvider parity on BOTH external wrapper and project-local native bridge paths!
+  for (const mode of ["external", "native"] as const) {
+    const temp = await realpath(await mkdtemp(join(tmpdir(), `qb-j1-${mode}-`)));
+    try {
+      const root = join(temp, "project");
+      const storageRoot = join(temp, "storage");
+      await mkdir(join(root, "src"), { recursive: true });
+      await mkdir(join(root, "vendor", "bin"), { recursive: true });
+      await writeFile(join(root, "composer.json"), JSON.stringify({ autoload: { "psr-4": { "App\\": "src/" } } }));
+      await writeFile(join(root, "composer.lock"), "{}");
+      await writeFile(join(root, "vendor", "autoload.php"), "<?php\n");
+      await writeFile(join(root, "src", "Contract.php"), srcContract);
+      await writeFile(join(root, "src", "BaseService.php"), srcBase);
+      await writeFile(join(root, "src", "ServiceB.php"), srcB);
+      await writeFile(join(root, "src", "ServiceA.php"), srcA);
+
+      let externalBin: string | undefined;
+      if (mode === "external") {
+        externalBin = join(temp, process.platform === "win32" ? "scip-php-docker.exe" : "scip-php-docker");
+        await writeFile(externalBin, "#!/bin/sh\n", { mode: 0o755 });
+      } else {
+        await mkdir(join(root, "vendor", "davidrjenni", "scip-php", "bin"), { recursive: true });
+        await mkdir(join(root, "vendor", "davidrjenni", "scip-php", "src", "Composer"), { recursive: true });
+        const localBinName = process.platform === "win32" ? "scip-php.bat" : "scip-php";
+        await writeFile(join(root, "vendor", "bin", localBinName),
+          process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", { mode: 0o755 });
+        await writeFile(join(root, "vendor", "davidrjenni", "scip-php", "bin", "scip-php"), "#!/bin/sh\n", { mode: 0o755 });
+        await writeFile(join(root, "vendor", "davidrjenni", "scip-php", "src", "Composer", "Composer.php"), "<?php\n");
+      }
+
+      const docsByPath: Record<string, (typeof docA)> = {
+        "src/Contract.php": docContract,
+        "src/BaseService.php": docBase,
+        "src/ServiceB.php": docB,
+        "src/ServiceA.php": docA,
+      };
+      let emittedIndex: ScipJsonIndex = { documents: Object.values(docsByPath), externalSymbols: [] };
+      const provider = new ScipPhpProvider(
+        {
+          async run(_exe, args) {
+            const lastArg = args[args.length - 1];
+            if (lastArg && lastArg.endsWith("files.json")) {
+              const parsed = JSON.parse(await readFile(lastArg, "utf8")) as { indexOnly?: string[] } | string[];
+              const only = Array.isArray(parsed) ? null : (parsed.indexOnly ?? null);
+              emittedIndex = {
+                documents: only ? only.map((p) => docsByPath[p]!).filter(Boolean) : Object.values(docsByPath),
+                externalSymbols: [],
+              };
+            } else {
+              emittedIndex = { documents: Object.values(docsByPath), externalSymbols: [] };
+            }
+            await writeFile(join(root, "index.scip"), "mock-j1-scip");
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        },
+        {
+          storageRoot,
+          ...(externalBin ? { indexerExecutable: externalBin, externalExecutableAcceptsSelection: true } : {}),
+          indexReader: { async read() { return emittedIndex; } },
+          now: () => "2026-12-27T00:00:00.000Z",
+        },
+      );
+
+      const req = { projectId: `j1-${mode}`, rootPath: root };
+      const full = await provider.indexProject(req);
+      // Touch ONLY ServiceA.php (nothing calls ServiceA -> indexOnly === ["src/ServiceA.php"]).
+      const inc = await provider.indexIncremental(req, full, [{ path: "src/ServiceA.php", kind: "modified" }]);
+      assert.ok(inc, `${mode}: incremental must succeed`);
+      assert.equal(inc.nodes.length, full.nodes.length, `${mode}: node count must match full`);
+      assert.equal(inc.relations.length, full.relations.length, `${mode}: relation count must match full`);
+      assert.deepEqual(inc.nodes.map((n) => n.id).sort(), full.nodes.map((n) => n.id).sort(),
+        `${mode}: node ID set must match full`);
+      assert.deepEqual(inc.relations.map((r) => r.id).sort(), full.relations.map((r) => r.id).sort(),
+        `${mode}: relation ID set must match full`);
+      assert.ok(!inc.nodes.some((n) => n.canonicalIdentity.startsWith("scip-external:") && n.canonicalIdentity.includes("ServiceB")),
+        `${mode}: ServiceB must not be externalized`);
+      assert.ok(inc.nodes.some((n) => n.canonicalIdentity === `scip-external:${symVendorExt}`),
+        `${mode}: Vendor external symbol must remain scip-external`);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
   }
 });
