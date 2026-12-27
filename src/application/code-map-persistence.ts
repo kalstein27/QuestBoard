@@ -106,6 +106,8 @@ export interface CodeMapRefreshJobReceipt {
   relationCount?: number;
   changedCodeNodeCount?: number;
   changedArchitectureNodeCount?: number;
+  /** Bounded incremental decision recorded for this refresh (reason if declined). */
+  incremental?: import("./code-map-index-observability.js").CodeMapIncrementalDecision;
   /** Bounded OS-independent timings and external indexer execution evidence. */
   diagnostics?: import("./code-map-index-observability.js").CodeMapIndexDiagnostics;
   error?: CodeMapResourceDiagnostic | {

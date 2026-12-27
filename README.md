@@ -141,6 +141,8 @@ diagnostic identifiers. Do not commit or share raw logs.
 | `QUESTBOARD_CODE_MAP_PHP_STRICT` | `1` rejects any PHP AST parse failure; `0` skips explicitly diagnosed files and publishes degraded coverage | `0` |
 | `QUESTBOARD_SCIP_TYPESCRIPT_EXECUTABLE` | Optional override for the bundled `scip-typescript` indexer executable | local `node_modules/.bin/scip-typescript` |
 | `QUESTBOARD_SCIP_PHP_EXECUTABLE` | Optional SCIP PHP executable override | target project's `vendor/bin/scip-php` |
+| `QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION` | `1` opts an external `QUESTBOARD_SCIP_PHP_EXECUTABLE` into incremental `<files.json>` (`{ paths, indexOnly }`) selection with automatic full fallback on error | `0` |
+| `QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES` | Max PHP files (changed + 1-hop callers) reparsed incrementally before falling back to full index (1–2000) | `50` |
 | `QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE` | Optional Swift SourceKit-LSP launcher override | `/usr/bin/xcrun` |
 | `QUESTBOARD_SOURCEKIT_MAX_FILES` | Max Swift files inspected per Code Map refresh (10–5000; overridden per matching supplemental project by `QUESTBOARD_SOURCEKIT_MAX_FILES_BY_PROJECT`) | `150` |
 | `QUESTBOARD_SOURCEKIT_MAX_FUNCTIONS` | Max Swift functions inspected per Code Map refresh across primary and supplemental contexts (100–100000) | `20000` |
@@ -234,6 +236,8 @@ Use `questboard_get_code_map_runtime_settings` for the serving runtime's enabled
 | QUESTBOARD_CODE_MAP | Daemon: 1 or true enables; otherwise disabled (managed service defaults to enabled when unset). |
 | QUESTBOARD_CODE_MAP_PROVIDERS / QUESTBOARD_CODE_MAP_PROVIDER | Daemon: plural comma-separated list takes precedence; default scip-typescript,scip-php. |
 | QUESTBOARD_SCIP_PHP_EXECUTABLE | Daemon: explicit path; otherwise project's vendor/bin/scip-php (Windows: scip-php.bat). |
+| QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION | Daemon: `1` enables incremental `<files.json>` selection for an external PHP wrapper; full refresh still runs with no arguments. |
+| QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES | Daemon: 1–2000, default 50; PHP incremental reparse cap before full fallback. |
 | QUESTBOARD_CODE_MAP_STORAGE_ROOT | Daemon: defaults to XDG_DATA_HOME/questboard/code-map or ~/.local/share/questboard/code-map; outside indexed roots. |
 | QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB | Daemon: 128 MiB, 16–2048. |
 | QUESTBOARD_CODE_MAP_ISOLATED_READ / QUESTBOARD_CODE_MAP_ISOLATED_REFRESH | Daemon: enabled unless set to 0. |

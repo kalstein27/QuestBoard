@@ -1176,7 +1176,7 @@ export const QUESTBOARD_AGENT_TOOLS = [
   },
   {
     name: "questboard_refresh_code_map",
-    description: "Start or reuse one background Code Map refresh for the canonical Project rootPath when status recommends refresh. Automatically selects zero-write cache-hit, manifest-based incremental indexing (TypeScript/JavaScript, PHP, and Swift on macOS), or full refresh across macOS, Windows, and Linux, and preserves mid-index work with bounded automatic catch-up. Returns a bounded receipt immediately with lastGoodSnapshotAvailable and recommendedNextAction, normally questboard_get_code_map_refresh_status. Never installs providers and never accepts a caller-supplied rootPath override.",
+    description: "Start or reuse one background Code Map refresh for the canonical Project rootPath when status recommends refresh. Automatically selects zero-write cache-hit, manifest-based incremental indexing (TypeScript/JavaScript SHA-256 short-circuit, PHP project-local native bridge or opt-in external selection wrapper via QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION=1, and Swift on macOS), or full refresh across macOS, Windows, and Linux, and preserves mid-index work with bounded automatic catch-up. Returns a bounded receipt immediately with lastGoodSnapshotAvailable and recommendedNextAction, normally questboard_get_code_map_refresh_status. Never installs providers and never accepts a caller-supplied rootPath override.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -2633,7 +2633,11 @@ async function codeMapAgentStatus(
       indexed: null, excludedPaths: project.codeMapExcludedPaths ?? [],
       ...(summary.snapshotSize ? { snapshotSize: summary.snapshotSize } : {}),
       snapshotReadError: summary.snapshotReadError,
-      ...(codeMap ? { provider: codeMap.providerId, capabilities: codeMap.capabilities } : {}),
+      ...(codeMap ? {
+      provider: codeMap.providerId,
+      capabilities: codeMap.capabilities,
+      incrementalIndexing: codeMap.incrementalIndexingStatus(projectId, project.rootPath),
+    } : {}),
     };
   }
   const snapshotState = 'snapshotState' in summary ? summary.snapshotState : undefined;
@@ -2661,7 +2665,11 @@ async function codeMapAgentStatus(
     indexed: summary.indexed,
     excludedPaths: project.codeMapExcludedPaths ?? [],
     ...("snapshotSize" in summary && summary.snapshotSize ? { snapshotSize: summary.snapshotSize } : {}),
-    ...(codeMap ? { provider: codeMap.providerId, capabilities: codeMap.capabilities } : {}),
+    ...(codeMap ? {
+      provider: codeMap.providerId,
+      capabilities: codeMap.capabilities,
+      incrementalIndexing: codeMap.incrementalIndexingStatus(projectId, project.rootPath),
+    } : {}),
     ...(summary.indexed
       ? {
           indexedAt: summary.indexedAt,

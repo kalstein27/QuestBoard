@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { measureCodeMapIndexStage } from "./code-map-index-observability.js";
+import {
+  currentCodeMapIncrementalDecision,
+  measureCodeMapIndexStage,
+  recordCodeMapIncrementalDecision,
+} from "./code-map-index-observability.js";
 import { projectCodeMapExclusionPrefixes, isConfiguredCodeMapExcluded } from "./code-map-exclusions.js";
 import { normalizeCodeMapExcludedPaths, scopedCodeMapFiles, scopedCodeMapGraph } from "./code-map-path-scope.js";
 import {
@@ -512,6 +516,14 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     };
     const projectExclusionChanged = Boolean(baseline?.changes.some(({ path }) =>
       path.split("/").pop()?.toLowerCase() === "questboard-code-map.json"));
+    if (!baseline) {
+      recordCodeMapIncrementalDecision({ attempted: false, applied: false, reason: "no_baseline" });
+    } else if (projectExclusionChanged) {
+      recordCodeMapIncrementalDecision({
+        attempted: true, applied: false, reason: "project_exclusion_changed",
+        changedFileCount: baseline.changes.length,
+      });
+    }
     let activeProviderCount = 0;
     let reusedProviderCount = 0;
     let incrementalProviderCount = 0;
@@ -525,20 +537,50 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
       activeProviderCount++;
       try {
         let graph: CodeGraphSnapshot | undefined;
-        if (baseline && !projectExclusionChanged && !isProviderGlobalConfigChange(providerId, baseline.changes)) {
-          const prevSubgraph = extractFreshProviderSubgraph(baseline.graph, providerId, provider.languages);
+        if (baseline && !projectExclusionChanged) {
+          const globalConfigChanged = isProviderGlobalConfigChange(providerId, baseline.changes);
           const providerChanges = baseline.changes.filter((change) => {
             const lang = inferCodeLanguageFromPath(change.path)?.toLowerCase();
             return !provider.languages || (lang !== undefined && provider.languages.includes(lang));
           });
-          if (prevSubgraph && providerChanges.length === 0) {
-            graph = scopedCodeMapGraph(prevSubgraph, request);
-            reusedProviderCount++;
-          } else if (prevSubgraph && providerChanges.length > 0 && provider.indexIncremental) {
-            const delta = await provider.indexIncremental(childRequest, prevSubgraph, providerChanges);
-            if (delta !== null) {
-              graph = scopedCodeMapGraph(delta, request);
-              incrementalProviderCount++;
+          if (globalConfigChanged) {
+            recordCodeMapIncrementalDecision({
+              providerId, attempted: true, applied: false, reason: "global_config_changed",
+              changedFileCount: baseline.changes.length,
+            });
+          } else {
+            const prevSubgraph = extractFreshProviderSubgraph(baseline.graph, providerId, provider.languages);
+            if (prevSubgraph && providerChanges.length === 0) {
+              graph = scopedCodeMapGraph(prevSubgraph, request);
+              reusedProviderCount++;
+            } else if (!prevSubgraph) {
+              recordCodeMapIncrementalDecision({
+                providerId, attempted: true, applied: false, reason: "no_baseline",
+                changedFileCount: providerChanges.length,
+              });
+            } else if (providerChanges.length > 0 && provider.indexIncremental) {
+              const beforeDecision = currentCodeMapIncrementalDecision();
+              const delta = await provider.indexIncremental(childRequest, prevSubgraph, providerChanges);
+              if (delta !== null) {
+                graph = scopedCodeMapGraph(delta, request);
+                incrementalProviderCount++;
+                if (currentCodeMapIncrementalDecision() === beforeDecision) {
+                  recordCodeMapIncrementalDecision({
+                    providerId, attempted: true, applied: true, reason: "applied",
+                    changedFileCount: providerChanges.length,
+                  });
+                }
+              } else if (currentCodeMapIncrementalDecision() === beforeDecision) {
+                recordCodeMapIncrementalDecision({
+                  providerId, attempted: true, applied: false, reason: "provider_not_supported",
+                  changedFileCount: providerChanges.length,
+                });
+              }
+            } else if (providerChanges.length > 0) {
+              recordCodeMapIncrementalDecision({
+                providerId, attempted: true, applied: false, reason: "provider_not_supported",
+                changedFileCount: providerChanges.length,
+              });
             }
           }
         }
@@ -625,6 +667,9 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     }
     if (baseline && !projectExclusionChanged && baseline.changes.length === 0
       && reusedProviderCount + unchangedFailedProviderCount === activeProviderCount) {
+      recordCodeMapIncrementalDecision({
+        attempted: true, applied: true, reason: "cache_hit", changedFileCount: 0,
+      });
       request.onIncrementalApplied?.("cache-hit");
       return baseline.graph;
     }
@@ -652,6 +697,37 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
       }
     }
     return snapshot;
+  }
+
+  describeIncrementalReadiness(rootPath: string): { ready: boolean; reason: string } {
+    if (this.#providers.length === 0) {
+      return { ready: true, reason: "file_inventory_only" };
+    }
+    if (this.#providers.length === 1) {
+      const only = this.#providers[0]!;
+      return only.describeIncrementalReadiness?.(rootPath)
+        ?? { ready: Boolean(only.indexIncremental), reason: only.indexIncremental ? "provider_supported" : "provider_not_supported" };
+    }
+    const results = this.#providers.map((provider, index) => {
+      const id = provider.providerId?.trim() || `provider-${index + 1}`;
+      const status = provider.describeIncrementalReadiness?.(rootPath)
+        ?? { ready: Boolean(provider.indexIncremental), reason: provider.indexIncremental ? "provider_supported" : "provider_not_supported" };
+      return { id, ...status };
+    });
+    const unready = results.filter((entry) => !entry.ready);
+    if (unready.length === 0) {
+      return { ready: true, reason: "all_configured_providers_ready" };
+    }
+    if (unready.length < results.length) {
+      return {
+        ready: true,
+        reason: `partial (${unready.map((entry) => `${entry.id}:${entry.reason}`).join(", ")})`,
+      };
+    }
+    return {
+      ready: false,
+      reason: unready.map((entry) => `${entry.id}:${entry.reason}`).join(", "),
+    };
   }
 
   async indexIncremental(

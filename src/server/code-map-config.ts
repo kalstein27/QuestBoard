@@ -8,7 +8,12 @@ import { CompositeCodeIntelligenceProvider } from "../application/composite-code
 import { CodeMapService } from "../application/code-map-service.js";
 import type { CodeMapManualRelationReader } from "../application/code-map-augmentation.js";
 import { FileSystemCodeFileInventory } from "../adapters/code-intelligence/file-inventory.js";
-import { ScipPhpProvider } from "../adapters/code-intelligence/scip-php-provider.js";
+import {
+  DEFAULT_SCIP_PHP_INCREMENTAL_MAX_FILES,
+  MAX_SCIP_PHP_INCREMENTAL_MAX_FILES,
+  MIN_SCIP_PHP_INCREMENTAL_MAX_FILES,
+  ScipPhpProvider,
+} from "../adapters/code-intelligence/scip-php-provider.js";
 import {
   DEFAULT_SOURCEKIT_LOCAL_DEF_MAX_REQUESTS,
   DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
@@ -88,6 +93,9 @@ function withProviderMetadata(
         if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
         return provider.indexIncremental!(request, baseline, changes);
       },
+    } : {}),
+    ...(provider.describeIncrementalReadiness ? {
+      describeIncrementalReadiness: (rootPath) => provider.describeIncrementalReadiness!(rootPath),
     } : {}),
   };
 }
@@ -287,6 +295,23 @@ export function resolveSourceKitLocalDefTimeoutMs(env: NodeJS.ProcessEnv = proce
     DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
     MIN_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
     MAX_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS,
+  );
+}
+
+export function resolveScipPhpExternalAcceptsSelection(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION?.trim();
+  if (!raw || raw === "0") return false;
+  if (raw === "1") return true;
+  throw new RangeError("QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION must be 0 or 1");
+}
+
+export function resolveScipPhpIncrementalMaxFiles(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveBoundedIntegerEnv(
+    env,
+    "QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES",
+    DEFAULT_SCIP_PHP_INCREMENTAL_MAX_FILES,
+    MIN_SCIP_PHP_INCREMENTAL_MAX_FILES,
+    MAX_SCIP_PHP_INCREMENTAL_MAX_FILES,
   );
 }
 
@@ -508,6 +533,8 @@ function createConfiguredSemanticProvider(
 
   const provider = new ScipPhpProvider(new ExecFileScipProcessRunner(), {
     storageRoot,
+    externalExecutableAcceptsSelection: resolveScipPhpExternalAcceptsSelection(env),
+    incrementalMaxFiles: resolveScipPhpIncrementalMaxFiles(env),
     ...(env.QUESTBOARD_CODE_MAP_ISOLATED_CHILD === "1"
       ? { graphLoader: { load: loadScipGraphInProcess } } : {}),
     ...(env.QUESTBOARD_SCIP_PHP_EXECUTABLE?.trim()

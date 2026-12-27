@@ -13,6 +13,17 @@ export function writeCodeMapRefreshLog(
     phase: event.phase,
     elapsedMs: Math.max(0, Math.round(event.elapsedMs)),
     result: event.state === "running" ? "started" : event.state,
+    ...(event.incremental ? {
+      incremental: {
+        ...(event.incremental.providerId ? { providerId: identifier(event.incremental.providerId) } : {}),
+        attempted: event.incremental.attempted,
+        applied: event.incremental.applied,
+        reason: event.incremental.reason,
+        ...(event.incremental.changedFileCount !== undefined ? { changedFileCount: event.incremental.changedFileCount } : {}),
+        ...(event.incremental.reparseFileCount !== undefined ? { reparseFileCount: event.incremental.reparseFileCount } : {}),
+        ...(event.incremental.maxReparseFiles !== undefined ? { maxReparseFiles: event.incremental.maxReparseFiles } : {}),
+      },
+    } : {}),
     ...(event.errorCode
       ? { errorCode: /^[a-z][a-z0-9_]{0,63}$/.test(event.errorCode) ? event.errorCode : "unknown" }
       : {}),

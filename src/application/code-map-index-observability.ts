@@ -21,14 +21,39 @@ export interface CodeMapIndexerExecution {
   artifactWaitMs?: number;
 }
 
+export type CodeMapIncrementalDecisionReason =
+  | "applied"
+  | "cache_hit"
+  | "no_baseline"
+  | "baseline_degraded"
+  | "global_config_changed"
+  | "project_exclusion_changed"
+  | "external_executable_without_selection"
+  | "reparse_limit_exceeded"
+  | "incremental_indexer_failed"
+  | "provider_not_supported"
+  | "file_limit_exceeded";
+
+export interface CodeMapIncrementalDecision {
+  providerId?: string;
+  attempted: boolean;
+  applied: boolean;
+  reason: CodeMapIncrementalDecisionReason;
+  changedFileCount?: number;
+  reparseFileCount?: number;
+  maxReparseFiles?: number;
+}
+
 export interface CodeMapIndexDiagnostics {
   stages: readonly { stage: CodeMapIndexStage; elapsedMs: number; samples: number }[];
   indexers: readonly CodeMapIndexerExecution[];
+  incremental?: CodeMapIncrementalDecision;
 }
 
 interface Collector {
   stages: Map<CodeMapIndexStage, { elapsedMs: number; samples: number }>;
   indexers: CodeMapIndexerExecution[];
+  incremental?: CodeMapIncrementalDecision;
 }
 
 const context = new AsyncLocalStorage<Collector>();
@@ -50,8 +75,19 @@ export function createCodeMapIndexObserver(): {
         return value ? [{ stage, elapsedMs: Math.round(value.elapsedMs), samples: value.samples }] : [];
       }),
       indexers: collector.indexers.map(value => ({ ...value })),
+      ...(collector.incremental ? { incremental: { ...collector.incremental } } : {}),
     }),
   };
+}
+
+export function recordCodeMapIncrementalDecision(decision: CodeMapIncrementalDecision): void {
+  const collector = context.getStore();
+  if (!collector) return;
+  collector.incremental = { ...decision };
+}
+
+export function currentCodeMapIncrementalDecision(): CodeMapIncrementalDecision | undefined {
+  return context.getStore()?.incremental;
 }
 
 export function measureCodeMapIndexStage<T>(stage: CodeMapIndexStage, action: () => Promise<T>): Promise<T>;

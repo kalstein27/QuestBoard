@@ -12,7 +12,12 @@ import type {
 } from "../../application/code-intelligence.js";
 import { CodeMapSemanticIndexFailureError } from "../../application/code-intelligence.js";
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
-import { measureCodeMapIndexStage, observeCodeMapIndexer, recordCodeMapIndexArtifact } from "../../application/code-map-index-observability.js";
+import {
+  measureCodeMapIndexStage,
+  observeCodeMapIndexer,
+  recordCodeMapIncrementalDecision,
+  recordCodeMapIndexArtifact,
+} from "../../application/code-map-index-observability.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { normalizeScipGraph } from "./scip-normalizer.js";
@@ -28,9 +33,17 @@ import {
   type ScipProcessRunner,
 } from "./scip-provider.js";
 
+export const DEFAULT_SCIP_PHP_INCREMENTAL_MAX_FILES = 50;
+export const MIN_SCIP_PHP_INCREMENTAL_MAX_FILES = 1;
+export const MAX_SCIP_PHP_INCREMENTAL_MAX_FILES = 2_000;
+
 export interface ScipPhpProviderOptions {
   storageRoot: string;
   indexerExecutable?: string;
+  /** Opt-in: pass `<files.json>` (`{ paths, indexOnly }`) to an external PHP wrapper during incremental refresh. */
+  externalExecutableAcceptsSelection?: boolean;
+  /** Bounded maximum reparse file count (changed + 1-hop callers) before falling back to full index. */
+  incrementalMaxFiles?: number;
   indexReader?: ScipIndexReader;
   graphLoader?: ScipGraphLoader;
   now?: () => string;
@@ -175,6 +188,8 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
   readonly #runner: ScipProcessRunner;
   readonly #storageRoot: string;
   readonly #indexerExecutable: string | undefined;
+  readonly #externalExecutableAcceptsSelection: boolean;
+  readonly #incrementalMaxFiles: number;
   readonly #indexReader: ScipIndexReader;
   readonly #graphLoader: ScipGraphLoader | undefined;
   readonly #now: () => string;
@@ -184,9 +199,28 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     this.#runner = runner;
     this.#storageRoot = options.storageRoot;
     this.#indexerExecutable = options.indexerExecutable?.trim() || undefined;
+    this.#externalExecutableAcceptsSelection = options.externalExecutableAcceptsSelection === true;
+    this.#incrementalMaxFiles = options.incrementalMaxFiles ?? DEFAULT_SCIP_PHP_INCREMENTAL_MAX_FILES;
     this.#indexReader = options.indexReader ?? new BundledScipIndexReader();
     this.#graphLoader = options.graphLoader ?? (options.indexReader ? undefined : new WorkerScipGraphLoader());
     this.#now = options.now ?? (() => new Date().toISOString());
+  }
+
+  describeIncrementalReadiness(rootPath: string): { ready: boolean; reason: string } {
+    const configuredExecutable = this.#indexerExecutable;
+    const executable = configuredExecutable
+      ? (isAbsolute(configuredExecutable) ? configuredExecutable : resolve(rootPath, configuredExecutable))
+      : projectLocalExecutable(rootPath);
+    const invocation = scipPhpNativeInvocation(rootPath, executable);
+    if (invocation.args.length > 0) {
+      return { ready: true, reason: "project_local_native_bridge" };
+    }
+    if (configuredExecutable) {
+      return this.#externalExecutableAcceptsSelection
+        ? { ready: true, reason: "external_executable_selection_enabled" }
+        : { ready: false, reason: "external_executable_without_selection" };
+    }
+    return { ready: false, reason: "project_local_scip_php_missing" };
   }
 
   async indexIncremental(
@@ -197,8 +231,31 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     const phpChanges = changes.filter((change) => inferCodeLanguageFromPath(change.path) === "php");
     if (phpChanges.length === 0) return baseline;
     const prevPhp = baseline.coverage?.languages.find((lang) => lang.language === "php");
-    if (!prevPhp || prevPhp.degraded || baseline.coverage?.degraded) return null;
-    if (prevPhp.semanticFileDiagnostics?.some((diag) => diag.reason === "scip_php_parse_failed")) return null;
+    if (!prevPhp) {
+      recordCodeMapIncrementalDecision({
+        providerId: this.providerId,
+        attempted: true,
+        applied: false,
+        reason: "no_baseline",
+        changedFileCount: phpChanges.length,
+      });
+      return null;
+    }
+    const hasOnlyKnownParseFailureDegradation = Boolean(
+      prevPhp.semanticFileDiagnostics?.some((diag) => diag.reason === "scip_php_parse_failed"),
+    );
+    const baselineUnusable = (prevPhp.semanticIndexedFileCount === 0 && (prevPhp.semanticEligibleFileCount ?? 0) > 0)
+      || ((prevPhp.degraded || baseline.coverage?.degraded) && !hasOnlyKnownParseFailureDegradation);
+    if (baselineUnusable) {
+      recordCodeMapIncrementalDecision({
+        providerId: this.providerId,
+        attempted: true,
+        applied: false,
+        reason: "baseline_degraded",
+        changedFileCount: phpChanges.length,
+      });
+      return null;
+    }
     if (!request.rootPath.trim()) throw new Error("SCIP PHP rootPath must not be empty");
 
     const inventory = request.inventoryFiles
@@ -207,15 +264,16 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     const phpFiles = inventory.filter((entry) =>
       (!request.baselinePaths || request.baselinePaths.has(entry.path))
       && inferCodeLanguageFromPath(entry.path) === "php");
-    if (phpFiles.length === 0) return null;
-
-    const configuredExecutable = this.#indexerExecutable;
-    const executable = configuredExecutable
-      ? (isAbsolute(configuredExecutable) ? configuredExecutable : resolve(request.rootPath, configuredExecutable))
-      : projectLocalExecutable(request.rootPath);
-    const invocation = scipPhpNativeInvocation(request.rootPath, executable);
-    // Only the QuestBoard native PHP bridge supports explicit indexOnly file selection.
-    if (!invocation.args.length) return null;
+    if (phpFiles.length === 0) {
+      recordCodeMapIncrementalDecision({
+        providerId: this.providerId,
+        attempted: true,
+        applied: false,
+        reason: "no_baseline",
+        changedFileCount: phpChanges.length,
+      });
+      return null;
+    }
 
     const allPhpSet = new Set(phpFiles.map((entry) => entry.path));
     const deletedPaths = new Set(phpChanges.filter((c) => c.kind === "deleted").map((c) => c.path));
@@ -241,7 +299,38 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         reparsePaths.add(fromPath);
       }
     }
-    if (reparsePaths.size > 50 || (phpFiles.length > 10 && reparsePaths.size * 2 >= phpFiles.length)) {
+
+    const configuredExecutable = this.#indexerExecutable;
+    const executable = configuredExecutable
+      ? (isAbsolute(configuredExecutable) ? configuredExecutable : resolve(request.rootPath, configuredExecutable))
+      : projectLocalExecutable(request.rootPath);
+    const invocation = scipPhpNativeInvocation(request.rootPath, executable);
+    const useNativeBridge = invocation.args.length > 0;
+    const useExternalSelection = !useNativeBridge && Boolean(configuredExecutable) && this.#externalExecutableAcceptsSelection;
+    if (!useNativeBridge && !useExternalSelection) {
+      recordCodeMapIncrementalDecision({
+        providerId: this.providerId,
+        attempted: true,
+        applied: false,
+        reason: "external_executable_without_selection",
+        changedFileCount: phpChanges.length,
+        reparseFileCount: reparsePaths.size,
+        maxReparseFiles: this.#incrementalMaxFiles,
+      });
+      return null;
+    }
+
+    if (reparsePaths.size > this.#incrementalMaxFiles
+      || (phpFiles.length > 10 && reparsePaths.size * 2 >= phpFiles.length)) {
+      recordCodeMapIncrementalDecision({
+        providerId: this.providerId,
+        attempted: true,
+        applied: false,
+        reason: "reparse_limit_exceeded",
+        changedFileCount: phpChanges.length,
+        reparseFileCount: reparsePaths.size,
+        maxReparseFiles: this.#incrementalMaxFiles,
+      });
       return null;
     }
 
@@ -263,6 +352,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       const indexPath = join(outputDirectory, "index.incremental.scip");
       mkdirSync(dirname(indexPath), { recursive: true });
       let selectionDirectory: string | undefined;
+      let externalSelectionFailed = false;
       try {
         selectionDirectory = mkdtempSync(join(outputDirectory, "selection-"));
         const selectionPath = join(selectionDirectory, "files.json");
@@ -270,24 +360,43 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
           paths: phpFiles.map((entry) => entry.path).filter((path) => !isCodeMapPathExcluded(path, request.excludedPaths)),
           indexOnly: [...reparsePaths].sort(),
         }), { flag: "wx", mode: 0o600 });
-        invocation.args.push(selectionPath);
+        const runExecutable = useNativeBridge ? invocation.executable : executable;
+        const runArgs = useNativeBridge ? [...invocation.args, selectionPath] : [selectionPath];
         await measureCodeMapIndexStage("external_indexer", () => observeCodeMapIndexer({
           providerId: this.providerId,
           configuredExecutable: executable,
-          invokedExecutable: invocation.executable,
+          invokedExecutable: runExecutable,
           source: configuredExecutable ? "environment" : "project_local",
-          invocationMode: "explicit_project_files",
-        }, () => this.#runner.run(invocation.executable, invocation.args, { cwd: request.rootPath })));
+          invocationMode: useNativeBridge ? "explicit_project_files" : "external_indexer",
+        }, () => this.#runner.run(runExecutable, runArgs, { cwd: request.rootPath })));
         const artifact = await awaitPhpScipArtifact(generatedIndexPath);
         if (artifact.visibility !== "immediate" && artifact.visibility !== "delayed") {
           throw new Error(`SCIP PHP completed without a stable index.scip (artifact=${artifact.visibility}, waitedMs=${artifact.waitMs})`);
         }
         copyFileSync(generatedIndexPath, indexPath);
       } catch (error) {
-        throw new CodeMapSemanticIndexFailureError(this.providerId, error);
+        if (useExternalSelection) {
+          // External selection wrapper failed or produced no index.scip: fall back cleanly to full index.
+          externalSelectionFailed = true;
+          recordCodeMapIncrementalDecision({
+            providerId: this.providerId,
+            attempted: true,
+            applied: false,
+            reason: "incremental_indexer_failed",
+            changedFileCount: phpChanges.length,
+            reparseFileCount: reparsePaths.size,
+            maxReparseFiles: this.#incrementalMaxFiles,
+          });
+        } else {
+          throw new CodeMapSemanticIndexFailureError(this.providerId, error);
+        }
       } finally {
         rmSync(generatedIndexPath, { force: true });
         if (selectionDirectory) rmSync(selectionDirectory, { recursive: true, force: true });
+      }
+      if (externalSelectionFailed) {
+        rmSync(indexPath, { force: true });
+        return null;
       }
 
       try {
@@ -298,11 +407,12 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         const deltaEligible = deltaDiscovered.filter((path) => !path.endsWith(".blade.php")
           && (!declaredRoots || declaredRoots.some((root) =>
             root === "" || path === root || path.startsWith(root + "/"))));
+        const selectionMode: PhpNativeSelectionMode = useNativeBridge ? "explicit_project_files" : "external_indexer";
         if (this.#graphLoader) {
           deltaGraph = await this.#graphLoader.load({
             indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
             eligiblePhpPaths: deltaEligible, discoveredPhpPaths: deltaDiscovered,
-            phpNativeSelectionMode: "explicit_project_files",
+            phpNativeSelectionMode: selectionMode,
           });
         } else {
           const deltaIndex = normalizePhpScipDocumentPaths(
@@ -317,7 +427,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
             indexArtifactSha256,
             phpEligibleFilePaths: deltaEligible,
             phpDiscoveredFilePaths: deltaDiscovered,
-            phpNativeSelectionMode: "explicit_project_files",
+            phpNativeSelectionMode: selectionMode,
             ...(request.excludedPaths ? { excludedPaths: request.excludedPaths } : {}),
           });
         }
@@ -368,6 +478,15 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
     const indexedCount = eligiblePhpPaths.filter((path) => !missingOrFailed.has(path)).length;
     const excludedCount = Math.max(0, discoveredPhpPaths.length - eligiblePhpPaths.length);
     const degraded = mergedDiags.some((diag) => diag.reason === "scip_php_parse_failed");
+    recordCodeMapIncrementalDecision({
+      providerId: this.providerId,
+      attempted: true,
+      applied: true,
+      reason: "applied",
+      changedFileCount: phpChanges.length,
+      reparseFileCount: reparsePaths.size,
+      maxReparseFiles: this.#incrementalMaxFiles,
+    });
     return {
       schemaVersion: baseline.schemaVersion,
       projectId: request.projectId,

@@ -19,7 +19,12 @@ import {
 import { SourceKitLspProvider } from "../src/adapters/code-intelligence/sourcekit-lsp-provider.js";
 import { ScipTypeScriptCodeIntelligenceProvider } from "../src/adapters/code-intelligence/scip-provider.js";
 import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
-import { createConfiguredCodeMapRuntime } from "../src/server/code-map-config.js";
+import {
+  createConfiguredCodeMapRuntime,
+  resolveScipPhpExternalAcceptsSelection,
+  resolveScipPhpIncrementalMaxFiles,
+} from "../src/server/code-map-config.js";
+import { writeCodeMapRefreshLog } from "../src/server/code-map-refresh-log.js";
 import { createIsolatedCodeMapRefreshExecutor } from "../src/server/code-map-isolated-refresh.js";
 
 async function createCountingSwiftLspFixture(root: string, logPath: string): Promise<string> {
@@ -1283,6 +1288,242 @@ test("Swift incremental refresh preserves project-wide semanticFunctionDiagnosti
     assert.equal(delDiag?.attemptedCount, 5);
     assert.equal(delDiag?.preparedCount, 5);
     assert.equal(delDiag?.resolvedCount, 5);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("SCIP PHP external selection wrapper (I1), untouched parse failure (I2), decision observability (I3), and max-files cap (I4)", async () => {
+  // Env resolver validation (I1 & I4)
+  assert.equal(resolveScipPhpExternalAcceptsSelection({}), false);
+  assert.equal(resolveScipPhpExternalAcceptsSelection({ QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION: "0" }), false);
+  assert.equal(resolveScipPhpExternalAcceptsSelection({ QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION: "1" }), true);
+  assert.throws(() => resolveScipPhpExternalAcceptsSelection({ QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION: "yes" }), RangeError);
+  assert.equal(resolveScipPhpIncrementalMaxFiles({}), 50);
+  assert.equal(resolveScipPhpIncrementalMaxFiles({ QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES: "250" }), 250);
+  assert.throws(() => resolveScipPhpIncrementalMaxFiles({ QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES: "0" }), RangeError);
+  assert.throws(() => resolveScipPhpIncrementalMaxFiles({ QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES: "2001" }), RangeError);
+
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-php-ext-inc-")));
+  try {
+    const root = join(temp, "project");
+    const storeDir = join(temp, "storage");
+    const externalBin = join(temp, process.platform === "win32" ? "scip-php-docker.exe" : "scip-php-docker");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor"), { recursive: true });
+    await writeFile(externalBin, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(join(root, "composer.json"), JSON.stringify({ autoload: { "psr-4": { "App\\": "src/" } } }));
+    await writeFile(join(root, "composer.lock"), "{}");
+    await writeFile(join(root, "vendor", "autoload.php"), "<?php\n");
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() {}\n");
+    await writeFile(join(root, "src", "Caller.php"), "<?php function callLeaf() { leaf(); }\n");
+    await writeFile(join(root, "src", "Unrelated.php"), "<?php function other() {}\n");
+    await writeFile(join(root, "src", "LegacyBroken.php"), "<?php $s = 'a'; echo $s{0};\n");
+
+    const allDocs = {
+      "src/Callee.php": {
+        relativePath: "src/Callee.php",
+        language: "php",
+        symbols: [{ symbol: "scip-php composer . . leaf().", displayName: "leaf", documentation: [], relationships: [] }],
+        occurrences: [{
+          symbol: "scip-php composer . . leaf().",
+          symbolRoles: 1,
+          range: { startLine: 0, startCharacter: 15, endLine: 0, endCharacter: 19 },
+          enclosingRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 24 },
+        }],
+      },
+      "src/Caller.php": {
+        relativePath: "src/Caller.php",
+        language: "php",
+        symbols: [{ symbol: "scip-php composer . . callLeaf().", displayName: "callLeaf", documentation: [], relationships: [] }],
+        occurrences: [
+          {
+            symbol: "scip-php composer . . callLeaf().",
+            symbolRoles: 1,
+            range: { startLine: 0, startCharacter: 15, endLine: 0, endCharacter: 23 },
+            enclosingRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 37 },
+          },
+          {
+            symbol: "scip-php composer . . leaf().",
+            symbolRoles: 0,
+            range: { startLine: 0, startCharacter: 28, endLine: 0, endCharacter: 32 },
+          },
+        ],
+      },
+      "src/Unrelated.php": {
+        relativePath: "src/Unrelated.php",
+        language: "php",
+        symbols: [{ symbol: "scip-php composer . . other().", displayName: "other", documentation: [], relationships: [] }],
+        occurrences: [{
+          symbol: "scip-php composer . . other().",
+          symbolRoles: 1,
+          range: { startLine: 0, startCharacter: 15, endLine: 0, endCharacter: 20 },
+          enclosingRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 25 },
+        }],
+      },
+    };
+
+    const calls: Array<{ exe: string; args: readonly string[]; selection?: unknown }> = [];
+    let failExternalSelection = false;
+    let nextDocs: (typeof allDocs)[keyof typeof allDocs][] = Object.values(allDocs);
+
+    const makeService = (acceptsSelection: boolean, maxFiles = 50) => {
+      const provider = new ScipPhpProvider(
+        {
+          async run(exe, args) {
+            let selection: unknown;
+            if (args.length === 1) {
+              selection = JSON.parse(await readFile(args[0]!, "utf8"));
+            }
+            calls.push({ exe, args: [...args], selection });
+            if (args.length === 1 && failExternalSelection) {
+              throw new Error("external wrapper exited with code 1");
+            }
+            await writeFile(join(root, "index.scip"), "mock-external-php-scip");
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        },
+        {
+          storageRoot: storeDir,
+          indexerExecutable: externalBin,
+          externalExecutableAcceptsSelection: acceptsSelection,
+          incrementalMaxFiles: maxFiles,
+          indexReader: {
+            async read() {
+              return { documents: nextDocs, externalSymbols: [] };
+            },
+          },
+          now: () => "2026-12-27T00:00:00.000Z",
+        },
+      );
+      const inventory = new FileSystemCodeFileInventory();
+      return new CodeMapService(
+        new CompositeCodeIntelligenceProvider([provider], inventory),
+        undefined,
+        undefined,
+        undefined,
+        {
+          store: new FileSystemCodeMapPersistedSnapshotStore(storeDir),
+          sourceState: new FileSystemCodeMapSourceStateProvider(),
+          providerConfigFingerprint: "fp-php-ext-inc",
+          rootPathForProject: () => root,
+        },
+        inventory,
+      );
+    };
+
+    const runJob = async (svc: CodeMapService, projectId: string) => {
+      const logs: string[] = [];
+      svc.setRefreshLogSink((event) => writeCodeMapRefreshLog(event, {
+        log: (line) => logs.push(line),
+        error: (line) => logs.push(line),
+      }));
+      svc.startRefresh({ projectId, rootPath: root });
+      for (let i = 0; i < 200; i++) {
+        const job = svc.refreshJob(projectId);
+        if (job && job.state !== "running") return { job, logs: logs.map((l) => JSON.parse(l) as Record<string, unknown>) };
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("Job did not complete");
+    };
+
+    // 1. Without opt-in: status reports external_executable_without_selection; edit declines with reparseFileCount.
+    const svcNoOptIn = makeService(false);
+    assert.deepEqual(svcNoOptIn.incrementalIndexingStatus("p-ext", root), {
+      ready: false,
+      reason: "external_executable_without_selection",
+    });
+    const full1 = await runJob(svcNoOptIn, "p-ext");
+    assert.equal(full1.job.state, "succeeded");
+    assert.equal(full1.job.mode, "full");
+    assert.equal(full1.job.incremental?.reason, "no_baseline");
+    assert.equal(calls.at(-1)?.args.length, 0, "full refresh must invoke external wrapper with no arguments");
+
+    // Inject a known untouched scip_php_parse_failed diagnostic into the persisted baseline to verify I2 as well.
+    const cached1 = svcNoOptIn.getCached("p-ext");
+    assert.ok(cached1);
+    const phpLang1 = cached1.graph.coverage?.languages.find((l) => l.language === "php");
+    assert.ok(phpLang1);
+    phpLang1.degraded = true;
+    phpLang1.semanticFileDiagnostics = [
+      ...(phpLang1.semanticFileDiagnostics ?? []),
+      { path: "src/LegacyBroken.php", reason: "scip_php_parse_failed", line: 1, message: "Legacy brace syntax" },
+    ];
+    cached1.graph.coverage!.degraded = true;
+
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() { return 1; }\n");
+    const declined = await svcNoOptIn.refresh({ projectId: "p-ext", rootPath: root });
+    assert.equal(declined.mode, "full");
+    assert.equal(calls.at(-1)?.args.length, 0);
+
+    // Run via startRefresh on a fresh service instance with opt-in disabled to inspect receipt + JSONL log.
+    const svcNoOptIn2 = makeService(false);
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() { return 2; }\n");
+    const decJob = await runJob(svcNoOptIn2, "p-ext");
+    assert.equal(decJob.job.mode, "full");
+    assert.equal(decJob.job.incremental?.reason, "external_executable_without_selection");
+    assert.equal(decJob.job.incremental?.changedFileCount, 1);
+    assert.equal(decJob.job.incremental?.reparseFileCount, 2);
+    assert.equal(decJob.logs.at(-1)?.incremental && (decJob.logs.at(-1)!.incremental as { reason: string }).reason,
+      "external_executable_without_selection");
+
+    // 2. With opt-in enabled (I1) AND untouched scip_php_parse_failed (I2): runs incremental!
+    const svcOptIn = makeService(true, 50);
+    assert.deepEqual(svcOptIn.incrementalIndexingStatus("p-ext", root), {
+      ready: true,
+      reason: "external_executable_selection_enabled",
+    });
+    // Mark LegacyBroken.php as scip_php_parse_failed in the cached baseline before editing Callee.php.
+    const cachedBeforeInc = svcOptIn.getCached("p-ext");
+    assert.ok(cachedBeforeInc);
+    const phpBeforeInc = cachedBeforeInc.graph.coverage?.languages.find((l) => l.language === "php")!;
+    phpBeforeInc.degraded = true;
+    phpBeforeInc.semanticFileDiagnostics = [
+      { path: "src/LegacyBroken.php", reason: "scip_php_parse_failed", line: 1, message: "Legacy brace syntax" },
+    ];
+    cachedBeforeInc.graph.coverage!.degraded = true;
+
+    nextDocs = [allDocs["src/Callee.php"], allDocs["src/Caller.php"]];
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() { return 3; }\n");
+    const incRun = await runJob(svcOptIn, "p-ext");
+    assert.equal(incRun.job.state, "succeeded");
+    assert.equal(incRun.job.mode, "incremental", "external selection wrapper must apply incremental even with untouched parse failure");
+    assert.equal(incRun.job.incremental?.applied, true);
+    assert.equal(incRun.job.incremental?.reason, "applied");
+    assert.equal(incRun.job.incremental?.changedFileCount, 1);
+    assert.equal(incRun.job.incremental?.reparseFileCount, 2);
+    assert.equal(calls.at(-1)?.args.length, 1, "incremental must pass <files.json> absolute path");
+    assert.deepEqual(calls.at(-1)?.selection, {
+      paths: ["src/Callee.php", "src/Caller.php", "src/LegacyBroken.php", "src/Unrelated.php"],
+      indexOnly: ["src/Callee.php", "src/Caller.php"],
+    });
+    const phpAfterInc = svcOptIn.getCached("p-ext")?.graph.coverage?.languages.find((l) => l.language === "php");
+    assert.equal(phpAfterInc?.degraded, true, "untouched parse failure must remain recorded");
+    assert.ok(phpAfterInc?.semanticFileDiagnostics?.some((d) => d.path === "src/LegacyBroken.php" && d.reason === "scip_php_parse_failed"));
+
+    // 3. Reparse cap exceeded (I4): reports reparse_limit_exceeded with exact reparseFileCount & maxReparseFiles.
+    const svcLowCap = makeService(true, 1);
+    nextDocs = Object.values(allDocs);
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() { return 4; }\n");
+    const capJob = await runJob(svcLowCap, "p-ext");
+    assert.equal(capJob.job.state, "succeeded");
+    assert.equal(capJob.job.mode, "full");
+    assert.equal(capJob.job.incremental?.reason, "reparse_limit_exceeded");
+    assert.equal(capJob.job.incremental?.reparseFileCount, 2);
+    assert.equal(capJob.job.incremental?.maxReparseFiles, 1);
+
+    // 4. External selection failure falls back cleanly to full refresh (I1 fallback guarantee).
+    const svcFallback = makeService(true, 50);
+    failExternalSelection = true;
+    nextDocs = Object.values(allDocs);
+    await writeFile(join(root, "src", "Callee.php"), "<?php function leaf() { return 5; }\n");
+    const fbJob = await runJob(svcFallback, "p-ext");
+    assert.equal(fbJob.job.state, "succeeded", "external wrapper incremental failure must fall back to full index");
+    assert.equal(fbJob.job.mode, "full");
+    assert.equal(fbJob.job.incremental?.reason, "incremental_indexer_failed");
+    assert.equal(fbJob.job.incremental?.reparseFileCount, 2);
+    assert.equal(calls.at(-2)?.args.length, 1, "first attempted incremental with selection file");
+    assert.equal(calls.at(-1)?.args.length, 0, "then fell back to full index with no arguments");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

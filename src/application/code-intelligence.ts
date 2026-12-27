@@ -286,6 +286,8 @@ export interface CodeIntelligenceProvider {
     baseline: CodeGraphSnapshot,
     changes: readonly CodeFileChange[],
   ): Promise<CodeGraphSnapshot | null>;
+  /** Optional cheap readiness summary for get_code_map_status (no external process spawns). */
+  describeIncrementalReadiness?(rootPath: string): { ready: boolean; reason: string };
 }
 
 export type CodeGraphValidationIssueCode =

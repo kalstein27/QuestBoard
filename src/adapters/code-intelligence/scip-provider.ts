@@ -412,6 +412,10 @@ export class ScipTypeScriptCodeIntelligenceProvider implements CodeIntelligenceP
     this.#now = options.now ?? (() => new Date().toISOString());
   }
 
+  describeIncrementalReadiness(): { ready: boolean; reason: string } {
+    return { ready: true, reason: "artifact_sha256_short_circuit" };
+  }
+
   async indexIncremental(
     request: CodeIndexRequest,
     baseline: CodeGraphSnapshot,

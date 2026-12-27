@@ -22,6 +22,8 @@ const TEST_TIMEOUT_MS = 40_000;
 test("G1/G5 worker environment and timeout use explicit bounded settings", () => {
   const env = isolatedCodeMapEnv({
     PATH: "/empty", QUESTBOARD_PHP_EXECUTABLE: "/tools/php",
+    QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION: "1",
+    QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES: "250",
     QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE: "/tools/sourcekit-lsp",
     QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS: '[{"sourcePrefixes":["MacHost/"],"logsPath":"MacLogs"}]',
     QUESTBOARD_SOURCEKIT_BUILD_SERVER_EXECUTABLE: "/tools/xcode-build-server",
@@ -33,6 +35,8 @@ test("G1/G5 worker environment and timeout use explicit bounded settings", () =>
     UNRELATED_SECRET: "must not be inherited",
   });
   assert.equal(env.QUESTBOARD_PHP_EXECUTABLE, "/tools/php");
+  assert.equal(env.QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION, "1");
+  assert.equal(env.QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES, "250");
   assert.equal(env.QUESTBOARD_SOURCEKIT_LSP_EXECUTABLE, "/tools/sourcekit-lsp");
   assert.equal(env.QUESTBOARD_SOURCEKIT_EXTRA_BUILD_CONTEXTS,
     '[{"sourcePrefixes":["MacHost/"],"logsPath":"MacLogs"}]');

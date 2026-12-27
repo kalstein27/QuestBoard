@@ -20,6 +20,7 @@ import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import { scopedCodeMapFiles } from "../../application/code-map-path-scope.js";
 import type { CodeFileInventory } from "../../application/code-map-hierarchy.js";
 import { swiftSourceFunctionDeclarations } from "../../application/code-map-lexical-declarations.js";
+import { recordCodeMapIncrementalDecision } from "../../application/code-map-index-observability.js";
 
 type Position = { line: number; character: number };
 type Range = { start: Position; end: Position };
@@ -1169,6 +1170,12 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     };
   }
 
+  describeIncrementalReadiness(rootPath: string): { ready: boolean; reason: string } {
+    return existsSync(join(rootPath, "buildServer.json"))
+      ? { ready: true, reason: "swift_file_and_body_incremental" }
+      : { ready: false, reason: "missing_swift_build_server_config" };
+  }
+
   async indexIncremental(
     request: CodeIndexRequest,
     baseline: CodeGraphSnapshot,
@@ -1177,8 +1184,18 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const swiftChanges = changes.filter((change) => change.path.endsWith(".swift"));
     if (swiftChanges.length === 0) return baseline;
     const prevSwift = baseline.coverage?.languages.find((lang) => lang.language === "swift");
-    if (!prevSwift || prevSwift.semanticUnindexedFileReasons === undefined) return null;
+    if (!prevSwift || prevSwift.semanticUnindexedFileReasons === undefined) {
+      recordCodeMapIncrementalDecision({
+        providerId: PROVIDER_ID, attempted: true, applied: false,
+        reason: "no_baseline", changedFileCount: swiftChanges.length,
+      });
+      return null;
+    }
     if (prevSwift.semanticFileGapReasons?.some((gap) => gap.reason === "file_limit" || gap.reason === "function_limit")) {
+      recordCodeMapIncrementalDecision({
+        providerId: PROVIDER_ID, attempted: true, applied: false,
+        reason: "file_limit_exceeded", changedFileCount: swiftChanges.length,
+      });
       return null;
     }
 
@@ -1191,7 +1208,13 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     const projectLimit = this.#options.supplementalFileLimits?.get(request.projectId);
     const effectiveMaxFiles = (this.#options.supplementalBuilds?.length && projectLimit?.rootPath === root
       ? projectLimit.maxFiles : this.#options.maxFiles) ?? DEFAULT_SOURCEKIT_MAX_FILES;
-    if (allSwiftFiles.length > effectiveMaxFiles) return null;
+    if (allSwiftFiles.length > effectiveMaxFiles) {
+      recordCodeMapIncrementalDecision({
+        providerId: PROVIDER_ID, attempted: true, applied: false,
+        reason: "file_limit_exceeded", changedFileCount: swiftChanges.length,
+      });
+      return null;
+    }
 
     const allSwiftSet = new Set(allSwiftFiles.map((file) => file.path));
     const deletedPaths = new Set(swiftChanges.filter((c) => c.kind === "deleted").map((c) => c.path));
@@ -1217,6 +1240,11 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
     }
 
     if (reparsePaths.size > 50 || (allSwiftFiles.length > 10 && reparsePaths.size * 2 >= allSwiftFiles.length)) {
+      recordCodeMapIncrementalDecision({
+        providerId: PROVIDER_ID, attempted: true, applied: false,
+        reason: "reparse_limit_exceeded", changedFileCount: swiftChanges.length,
+        reparseFileCount: reparsePaths.size, maxReparseFiles: 50,
+      });
       return null;
     }
 
@@ -1423,6 +1451,11 @@ export class SourceKitLspProvider implements CodeIntelligenceProvider {
         }],
       },
     };
+    recordCodeMapIncrementalDecision({
+      providerId: PROVIDER_ID, attempted: true, applied: true,
+      reason: "applied", changedFileCount: swiftChanges.length,
+      reparseFileCount: reparsePaths.size, maxReparseFiles: 50,
+    });
     return merged;
   }
 

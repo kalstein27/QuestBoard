@@ -85,7 +85,7 @@ import {
 
 /** Bounded daemon event. Never passes request paths, worker output, or error messages. */
 export type CodeMapRefreshLogEvent = Readonly<Pick<
-  CodeMapRefreshJobReceipt, "jobId" | "projectId" | "state" | "phase"
+  CodeMapRefreshJobReceipt, "jobId" | "projectId" | "state" | "phase" | "incremental"
 > & { elapsedMs: number; errorCode?: string }>;
 
 export type CodeMapRefreshMode = "full" | "incremental" | "cache-hit";
@@ -522,6 +522,7 @@ export class CodeMapService {
         state: receipt.state,
         phase: receipt.phase,
         elapsedMs,
+        ...(receipt.incremental ? { incremental: receipt.incremental } : {}),
         ...(receipt.error ? { errorCode: receipt.error.code } : {}),
       });
     } catch {
@@ -1093,6 +1094,19 @@ export class CodeMapService {
     return assertCurrent;
   }
 
+  incrementalIndexingStatus(projectId: string, rootPath?: string): { ready: boolean; reason: string } {
+    const resolvedRoot = rootPath ?? this.#persistence?.rootPathForProject?.(projectId);
+    if (!resolvedRoot) return { ready: false, reason: "root_path_not_configured" };
+    if (this.#provider.describeIncrementalReadiness) {
+      return this.#provider.describeIncrementalReadiness(resolvedRoot);
+    }
+    return {
+      ready: this.#provider.capabilities.incrementalIndexing || Boolean(this.#provider.indexIncremental),
+      reason: this.#provider.capabilities.incrementalIndexing || this.#provider.indexIncremental
+        ? "provider_supported" : "provider_not_supported",
+    };
+  }
+
   async indexIncremental(
     request: CodeIndexRequest,
     baseline: CodeGraphSnapshot,
@@ -1301,7 +1315,8 @@ export class CodeMapService {
         relationCount: lastIsolated?.relationCount ?? lastRefreshed!.graph.relations.length,
         changedCodeNodeCount: lastIsolated?.changedCodeNodeCount ?? lastRefreshed!.changedCodeNodeIds.length,
         changedArchitectureNodeCount: lastIsolated?.changedArchitectureNodeCount ?? lastRefreshed!.changedArchitectureNodeIds.length,
-        ...(diagnostics.stages.length || diagnostics.indexers.length ? { diagnostics } : {}),
+        ...(diagnostics.incremental ? { incremental: diagnostics.incremental } : {}),
+        ...(diagnostics.stages.length || diagnostics.indexers.length || diagnostics.incremental ? { diagnostics } : {}),
       };
       this.#refreshJobs.set(request.projectId, completed);
       this.#persistRefreshJob(completed);
@@ -1316,7 +1331,8 @@ export class CodeMapService {
         phase: "complete",
         updatedAt: finishedAt,
         finishedAt,
-        ...(diagnostics.stages.length || diagnostics.indexers.length ? { diagnostics } : {}),
+        ...(diagnostics.incremental ? { incremental: diagnostics.incremental } : {}),
+        ...(diagnostics.stages.length || diagnostics.indexers.length || diagnostics.incremental ? { diagnostics } : {}),
         error: findCodeMapResourceError(error)?.diagnostic ?? {
           code: "refresh_failed",
           message: (error instanceof Error ? error.message : String(error)).slice(0, 500),
