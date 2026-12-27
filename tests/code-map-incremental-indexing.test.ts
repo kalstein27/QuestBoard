@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,8 +19,16 @@ import {
   FileSystemCodeMapSourceStateProvider,
 } from "../src/adapters/code-intelligence/code-map-persistence.js";
 import { SourceKitLspProvider } from "../src/adapters/code-intelligence/sourcekit-lsp-provider.js";
-import { ScipTypeScriptCodeIntelligenceProvider } from "../src/adapters/code-intelligence/scip-provider.js";
+import { ScipTypeScriptCodeIntelligenceProvider, indexDirectory, type ScipGraphLoadInput } from "../src/adapters/code-intelligence/scip-provider.js";
 import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
+import {
+  PHP_DECLARATION_CACHE_SCHEMA_VERSION,
+  extractPhpLexicalScopes,
+  inspectPhpDeclarationCache,
+  phpFileStaticReturnContextFromDeclarationCache,
+  prunePhpDeclarationCache,
+} from "../src/adapters/code-intelligence/php-lexical-scopes.js";
+import { createCodeMapIndexObserver } from "../src/application/code-map-index-observability.js";
 import {
   buildScipBaselineContext,
   normalizeScipGraph,
@@ -1783,5 +1793,902 @@ test("J1: PHP incremental resolves untouched project symbols without externalizi
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
+  }
+});
+
+test("J2: PHP declaration cache validation, pruning, static factory extraction, and ScipPhpProvider fail-closed fallback", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-j2-cache-")));
+  try {
+    const cachePath = join(temp, "php-declarations.json");
+    assert.deepEqual(
+      inspectPhpDeclarationCache(cachePath, new Set(["src/B.php"]), new Set(["src/B.php"])),
+      { ok: false, reason: "missing_or_invalid" },
+    );
+
+    await writeFile(cachePath, "{not-valid-json");
+    assert.deepEqual(
+      inspectPhpDeclarationCache(cachePath, new Set(["src/B.php"]), new Set(["src/B.php"])),
+      { ok: false, reason: "missing_or_invalid" },
+    );
+
+    await writeFile(cachePath, JSON.stringify({ schemaVersion: 99, files: {} }));
+    assert.deepEqual(
+      inspectPhpDeclarationCache(cachePath, new Set(["src/B.php"]), new Set(["src/B.php"])),
+      { ok: false, reason: "missing_or_invalid" },
+    );
+
+    await writeFile(cachePath, JSON.stringify({
+      schemaVersion: PHP_DECLARATION_CACHE_SCHEMA_VERSION,
+      files: {
+        "src/B.php": {
+          c: [{
+            k: "app\\serviceb",
+            m: [
+              ["make", "App\\Row", 0, 0, "App\\Row"],
+              ["dup", "App\\Row", 0, 0, "App\\Row"],
+              ["dup", "App\\Row", 0, 0, "App\\Row"],
+            ],
+          }],
+        },
+        "src/Phantom.php": {},
+      },
+    }));
+    assert.deepEqual(
+      inspectPhpDeclarationCache(cachePath, new Set(["src/B.php", "src/Missing.php"]), new Set(["src/B.php", "src/Missing.php"])),
+      { ok: false, reason: "incomplete" },
+    );
+    assert.deepEqual(
+      inspectPhpDeclarationCache(cachePath, new Set(["src/B.php"]), new Set(["src/B.php"])),
+      { ok: true, stalePaths: ["src/Phantom.php"] },
+    );
+    assert.deepEqual(
+      phpFileStaticReturnContextFromDeclarationCache(cachePath),
+      { "app\\serviceb::make": "App\\Row" },
+    );
+    assert.deepEqual(
+      phpFileStaticReturnContextFromDeclarationCache(cachePath, new Set(["src/B.php"])),
+      {},
+    );
+
+    prunePhpDeclarationCache(cachePath, new Set(["src/Phantom.php"]));
+    const pruned = JSON.parse(await readFile(cachePath, "utf8")) as { files: Record<string, unknown> };
+    assert.deepEqual(Object.keys(pruned.files), ["src/B.php"]);
+
+    // Verify ScipPhpProvider with graphLoader fails closed BEFORE running external indexer when cache is missing,
+    // and passes readPath/writePath/dropPaths + commits staged cache once present.
+    const root = join(temp, "project");
+    const storageRoot = join(temp, "storage");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor", "bin"), { recursive: true });
+    await writeFile(join(root, "composer.json"), JSON.stringify({ autoload: { "psr-4": { "App\\": "src/" } } }));
+    await writeFile(join(root, "composer.lock"), "{}");
+    await writeFile(join(root, "vendor", "autoload.php"), "<?php\n");
+    await writeFile(join(root, "src", "A.php"), "<?php namespace App; class A {}\n");
+    await writeFile(join(root, "src", "B.php"), "<?php namespace App; class B {}\n");
+    await writeFile(join(root, "src", "Unused.php"), "<?php namespace App; class Unused {}\n");
+    const externalBin = join(temp, process.platform === "win32" ? "scip-php-wrapper.exe" : "scip-php-wrapper");
+    await writeFile(externalBin, "#!/bin/sh\n", { mode: 0o755 });
+
+    let runnerCalls = 0;
+    const loaderCalls: ScipGraphLoadInput[] = [];
+    const makeGraph = (paths: readonly string[]): CodeGraphSnapshot => ({
+      schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+      projectId: "j2-provider",
+      rootPath: root,
+      indexedAt: "2026-12-27T00:00:00.000Z",
+      nodes: paths.map((p) => {
+        const cls = p.slice(4, -4);
+        return {
+          id: `code:node:${cls}`,
+          kind: "class",
+          name: cls,
+          canonicalIdentity: `scip:php-project:${p}:scip-php composer acme/app App/${cls}#`,
+          language: "php",
+          location: { path: p, startLine: 1, startColumn: 1, endLine: 1, endColumn: 10 },
+        };
+      }),
+      relations: [],
+      coverage: {
+        degraded: false,
+        providers: [{
+          providerId: "scip-php", status: "fresh", fidelity: "semantic-call",
+          languages: ["php"], nodeCount: paths.length, relationCount: 0,
+        }],
+        languages: [{
+          language: "php", fileCount: paths.length,
+          semanticEligibleFileCount: paths.length, semanticIndexedFileCount: paths.length,
+          fidelity: "semantic-call", providerIds: ["scip-php"], degraded: false,
+        }],
+      },
+    });
+
+    const provider = new ScipPhpProvider(
+      {
+        async run() {
+          runnerCalls++;
+          await writeFile(join(root, "index.scip"), "mock-scip");
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+      {
+        storageRoot,
+        indexerExecutable: externalBin,
+        externalExecutableAcceptsSelection: true,
+        graphLoader: {
+          async load(input) {
+            loaderCalls.push(input);
+            const cache = input.phpDeclarationCache;
+            if (cache?.writePath) {
+              const existing = cache.readPath && existsSync(cache.readPath)
+                ? (JSON.parse(await readFile(cache.readPath, "utf8")) as { files: Record<string, unknown> }).files
+                : {};
+              for (const drop of cache.dropPaths ?? []) delete existing[drop];
+              for (const p of input.discoveredPhpPaths ?? []) existing[p] = {};
+              await writeFile(cache.writePath, JSON.stringify({
+                schemaVersion: PHP_DECLARATION_CACHE_SCHEMA_VERSION,
+                files: existing,
+              }));
+            }
+            return makeGraph(input.discoveredPhpPaths ?? []);
+          },
+        },
+        now: () => "2026-12-27T00:00:00.000Z",
+      },
+    );
+
+    const req = { projectId: "j2-provider", rootPath: root };
+    const baseline = await provider.indexProject(req);
+    const outDir = indexDirectory(storageRoot, req);
+    const persistedCache = join(outDir, "php-declarations.json");
+    assert.equal(existsSync(persistedCache), true, "full index must commit php-declarations.json");
+    assert.equal(loaderCalls.length, 1);
+    assert.ok(loaderCalls[0]!.phpDeclarationCache?.writePath?.endsWith(".tmp"));
+    assert.equal(existsSync(loaderCalls[0]!.phpDeclarationCache!.writePath!), false, "staged cache temp file must be moved/cleaned");
+
+    // Simulate upgrade from 04ab1d4 where php-declarations.json does not exist yet:
+    await unlink(persistedCache);
+    runnerCalls = 0;
+    const observerMissing = createCodeMapIndexObserver();
+    const declined = await observerMissing.run(() =>
+      provider.indexIncremental(req, baseline, [{ path: "src/A.php", kind: "modified" }]));
+    assert.equal(declined, null, "missing declaration cache must decline incremental and trigger full rebuild");
+    assert.equal(runnerCalls, 0, "must decline BEFORE invoking the external SCIP PHP indexer");
+    assert.equal(observerMissing.snapshot().incremental?.reason, "declaration_cache_missing");
+
+    // Re-run full index to restore cache, then run incremental on src/A.php:
+    const rebuilt = await provider.indexProject(req);
+    runnerCalls = 0;
+    const inc = await provider.indexIncremental(req, rebuilt, [{ path: "src/A.php", kind: "modified" }]);
+    assert.ok(inc, "incremental must succeed when php-declarations.json covers untouched baseline files");
+    assert.equal(runnerCalls, 1);
+    const incLoaderCall = loaderCalls.at(-1)!;
+    assert.equal(incLoaderCall.phpDeclarationCache?.readPath, persistedCache);
+    assert.ok(incLoaderCall.phpDeclarationCache?.writePath?.endsWith(".tmp"));
+    assert.deepEqual(incLoaderCall.phpDeclarationCache?.dropPaths, ["src/A.php"]);
+    assert.equal(existsSync(incLoaderCall.phpDeclarationCache!.writePath!), false);
+
+    // Pure deletion of an unused file prunes php-declarations.json without invoking the indexer:
+    await unlink(join(root, "src", "Unused.php"));
+    runnerCalls = 0;
+    const afterDelete = await provider.indexIncremental(req, inc, [{ path: "src/Unused.php", kind: "deleted" }]);
+    assert.ok(afterDelete);
+    assert.equal(runnerCalls, 0);
+    const cacheAfterDelete = JSON.parse(await readFile(persistedCache, "utf8")) as { files: Record<string, unknown> };
+    assert.equal(Object.hasOwn(cacheAfterDelete.files, "src/Unused.php"), false);
+    assert.equal(Object.hasOwn(cacheAfterDelete.files, "src/B.php"), true);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("J2: PHP AST script declaration cache preserves all 5 cross-file return-type patterns identically to full index (PHP CLI)", async (t) => {
+  const phpExecutable = process.env.QUESTBOARD_PHP_EXECUTABLE?.trim() || "php";
+  if (spawnSync(phpExecutable, ["-v"], { stdio: "ignore" }).status !== 0) {
+    t.skip("php CLI is not available in PATH");
+    return;
+  }
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-j2-php-cli-")));
+  try {
+    const root = join(temp, "project");
+    const cachePath = join(temp, "php-declarations.json");
+    const stagedPath = join(temp, "php-declarations.inc.tmp");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor"), { recursive: true });
+
+    const srcRow = [
+      "<?php",
+      "namespace App;",
+      "class Row {",
+      "  public string $label = '';",
+      "}",
+      "",
+    ].join("\n");
+    const srcBuilder = [
+      "<?php",
+      "namespace App;",
+      "class Builder {",
+      "  public function setA(int $x): static { return $this; }",
+      "  public function setB(int $y): static { return $this; }",
+      "  public function setC(int $z): static { return $this; }",
+      "}",
+      "",
+    ].join("\n");
+    const srcServiceB = [
+      "<?php",
+      "namespace App;",
+      "class ServiceB {",
+      "  public static function fetchRow(): Row { return new Row(); }",
+      "  /** @return Row[] */",
+      "  public static function fetchRows(): array { return []; }",
+      "  public static function getInstance(): self { return new self(); }",
+      "  public function ping(): void {}",
+      "}",
+      "",
+    ].join("\n");
+    const srcServiceA = [
+      "<?php",
+      "namespace App;",
+      "class ServiceA {",
+      "  public function handle(): void {",
+      "    $a = ServiceB::fetchRow();",
+      "    $x = $a->label;",
+      "    $r = ServiceB::fetchRow();",
+      "    $r->label = 'v';",
+      "    foreach (ServiceB::fetchRows() as $row) {",
+      "      $y = $row->label;",
+      "    }",
+      "    $obj = new Builder();",
+      "    $obj->setA(1)->setB(2)->setC(3);",
+      "    ServiceB::getInstance()->ping();",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+
+    await writeFile(join(root, "src", "Row.php"), srcRow);
+    await writeFile(join(root, "src", "Builder.php"), srcBuilder);
+    await writeFile(join(root, "src", "ServiceB.php"), srcServiceB);
+    await writeFile(join(root, "src", "ServiceA.php"), srcServiceA);
+
+    // Lightweight PhpParser 5 AST stub for this 4-file fixture so scripts/questboard-php-scip-lexical-scopes.php
+    // executes its real Pass 1 declaration cache + Pass 2 type inference under real PHP in CI without Composer.
+    const stubAutoload = String.raw`<?php
+namespace PhpParser {
+    class Error extends \RuntimeException {
+        public function getStartLine(): int { return 1; }
+        public function getRawMessage(): string { return $this->getMessage(); }
+    }
+    class Comment {
+        public function __construct(private string $text, private int $startPos = 0) {}
+        public function getText(): string { return $this->text; }
+        public function getStartFilePos(): int { return $this->startPos; }
+    }
+    class Node {
+        public array $attrs = [];
+        public ?Comment $doc = null;
+        public function __construct(int $startPos = 0, int $endPos = 0, int $startLine = 1, int $endLine = 1, ?Comment $doc = null) {
+            $this->attrs = ['startFilePos' => $startPos, 'endFilePos' => $endPos, 'startLine' => $startLine, 'endLine' => $endLine];
+            $this->doc = $doc;
+        }
+        public function getStartFilePos(): int { return $this->attrs['startFilePos']; }
+        public function getEndFilePos(): int { return $this->attrs['endFilePos']; }
+        public function getStartLine(): int { return $this->attrs['startLine']; }
+        public function getEndLine(): int { return $this->attrs['endLine']; }
+        public function getDocComment(): ?Comment { return $this->doc; }
+        public function getComments(): array { return $this->doc ? [$this->doc] : []; }
+        public function getAttribute(string $k, mixed $d = null): mixed { return $this->attrs[$k] ?? $d; }
+        public function getSubNodeNames(): array { return []; }
+    }
+    interface FunctionLike {
+        public function getParams(): array;
+        public function getStmts(): ?array;
+    }
+    class NodeTraverser {
+        private array $visitors = [];
+        public function addVisitor(object $v): void { $this->visitors[] = $v; }
+        public function traverse(array $nodes): array {
+            foreach ($this->visitors as $v) $this->walk($nodes, $v);
+            return $nodes;
+        }
+        private function walk(mixed $node, object $v): void {
+            if (is_array($node)) { foreach ($node as $n) $this->walk($n, $v); return; }
+            if (!$node instanceof Node) return;
+            if (method_exists($v, 'enterNode')) $v->enterNode($node);
+            foreach ($node->getSubNodeNames() as $name) $this->walk($node->$name, $v);
+            if (method_exists($v, 'leaveNode')) $v->leaveNode($node);
+        }
+    }
+    class NodeFinder {
+        public function find(array $nodes, callable $pred): array {
+            $out = [];
+            $walk = function(mixed $n) use (&$walk, &$out, $pred): void {
+                if (is_array($n)) { foreach ($n as $x) $walk($x); return; }
+                if (!$n instanceof Node) return;
+                if ($pred($n)) $out[] = $n;
+                foreach ($n->getSubNodeNames() as $f) $walk($n->$f);
+            };
+            $walk($nodes);
+            return $out;
+        }
+        public function findFirst(array $nodes, callable $pred): ?Node {
+            $all = $this->find($nodes, $pred);
+            return $all[0] ?? null;
+        }
+    }
+    class NodeVisitorAbstract {
+        public function enterNode(Node $node): ?int { return null; }
+        public function leaveNode(Node $node): ?int { return null; }
+    }
+    interface Parser { public function parse(string $code): ?array; }
+    class ParserFactory {
+        public function createForNewestSupportedVersion(): Parser {
+            return new FixtureParser();
+        }
+    }
+}
+namespace PhpParser\NodeVisitor {
+    class NameResolver extends \PhpParser\NodeVisitorAbstract {}
+}
+namespace PhpParser\Node {
+    use PhpParser\Node;
+    class Identifier extends Node {
+        public function __construct(public string $name, int $sp = 0, int $ep = 0, int $sl = 1, int $el = 1) {
+            parent::__construct($sp, $ep, $sl, $el);
+        }
+        public function toString(): string { return $this->name; }
+    }
+    class Name extends Node {
+        public function __construct(public string $name, int $sp = 0, int $ep = 0, int $sl = 1, int $el = 1) {
+            parent::__construct($sp, $ep, $sl, $el);
+        }
+        public function toString(): string { return $this->name; }
+        public function getLast(): string { $p = explode('\\', $this->name); return end($p); }
+    }
+    class NullableType extends Node {
+        public function __construct(public Node $type) { parent::__construct(); }
+    }
+    class UnionType extends Node { public array $types = []; }
+    class Param extends Node {
+        public function __construct(public Expr\Variable $var, public ?Node $type = null, public bool $byRef = false) { parent::__construct(); }
+    }
+    class Arg extends Node {
+        public ?Identifier $name = null;
+        public function __construct(public Node $value) { parent::__construct(); }
+        public function getSubNodeNames(): array { return ['value']; }
+    }
+    class ClosureUse extends Node { public bool $byRef = false; public Expr\Variable $var; }
+    class Expr extends Node {}
+    class Stmt extends Node {}
+    class Scalar extends Expr {}
+    class PropertyItem extends Node {
+        public ?Expr $default = null;
+        public function __construct(public Identifier $name) { parent::__construct(); }
+    }
+}
+namespace PhpParser\Node\Name {
+    class FullyQualified extends \PhpParser\Node\Name {}
+}
+namespace PhpParser\Node\Scalar {
+    class Int_ extends \PhpParser\Node\Scalar {}
+    class String_ extends \PhpParser\Node\Scalar {}
+}
+namespace PhpParser\Node\Expr {
+    use PhpParser\Node;
+    use PhpParser\Node\Expr;
+    use PhpParser\Node\Identifier;
+    class CallLike extends Expr {
+        public array $args = [];
+        public function isFirstClassCallable(): bool { return false; }
+    }
+    class Variable extends Expr {
+        public function __construct(public string $name) { parent::__construct(); }
+    }
+    class New_ extends CallLike {
+        public function __construct(public Node $class, int $sp = 0, int $ep = 0, int $sl = 1, int $el = 1) {
+            parent::__construct($sp, $ep, $sl, $el);
+        }
+    }
+    class Clone_ extends Expr { public Expr $expr; }
+    class Assign extends Expr {
+        public function __construct(public Expr $var, public Expr $expr) { parent::__construct(); }
+        public function getSubNodeNames(): array { return ['var', 'expr']; }
+    }
+    class AssignOp extends Expr { public Expr $var; public Expr $expr; }
+    class AssignRef extends Expr { public Expr $var; public Expr $expr; }
+    class Array_ extends Expr { public array $items = []; }
+    class ArrayDimFetch extends Expr { public Expr $var; public ?Expr $dim = null; }
+    class PropertyFetch extends Expr {
+        public function __construct(public Expr $var, public Identifier $name, int $sp = 0, int $ep = 0, int $sl = 1, int $el = 1) {
+            parent::__construct($sp, $ep, $sl, $el);
+        }
+        public function getSubNodeNames(): array { return ['var', 'name']; }
+    }
+    class NullsafePropertyFetch extends PropertyFetch {}
+    class StaticCall extends CallLike {
+        public function __construct(public Node $class, public Identifier $name, int $sp = 0, int $ep = 0, int $sl = 1, int $el = 1) {
+            parent::__construct($sp, $ep, $sl, $el);
+        }
+        public function getSubNodeNames(): array { return ['class', 'name']; }
+    }
+    class MethodCall extends CallLike {
+        public function __construct(public Expr $var, public Identifier $name, int $sp = 0, int $ep = 0, int $sl = 1, int $el = 1) {
+            parent::__construct($sp, $ep, $sl, $el);
+        }
+        public function getSubNodeNames(): array { return ['var', 'name']; }
+    }
+    class NullsafeMethodCall extends MethodCall {}
+    class FuncCall extends CallLike { public Node $name; }
+    class ClassConstFetch extends Expr { public Node $class; public Identifier $name; }
+    class ConstFetch extends Expr { public Node $name; }
+    class BooleanNot extends Expr { public Expr $expr; }
+    class Instanceof_ extends Expr { public Expr $expr; public Node $class; }
+    class Ternary extends Expr { public Expr $cond; public ?Expr $if = null; public Expr $else; }
+    class Throw_ extends Expr {}
+    class Exit_ extends Expr {}
+    class Include_ extends Expr {}
+    class Eval_ extends Expr {}
+    class Closure extends Expr implements \PhpParser\FunctionLike {
+        public array $uses = [];
+        public function getParams(): array { return []; }
+        public function getStmts(): ?array { return []; }
+    }
+    class ArrowFunction extends Expr implements \PhpParser\FunctionLike {
+        public Expr $expr;
+        public function getParams(): array { return []; }
+        public function getStmts(): ?array { return null; }
+    }
+}
+namespace PhpParser\Node\Expr\BinaryOp {
+    class Coalesce extends \PhpParser\Node\Expr { public \PhpParser\Node\Expr $left; public \PhpParser\Node\Expr $right; }
+    class Identical extends \PhpParser\Node\Expr { public \PhpParser\Node\Expr $left; public \PhpParser\Node\Expr $right; }
+}
+namespace PhpParser\Node\Stmt {
+    use PhpParser\Comment;
+    use PhpParser\Node;
+    use PhpParser\Node\Expr;
+    use PhpParser\Node\Identifier;
+    use PhpParser\Node\Name;
+    use PhpParser\Node\Stmt;
+    class Namespace_ extends Stmt {
+        public function __construct(public ?Name $name, public array $stmts) { parent::__construct(); }
+        public function getSubNodeNames(): array { return ['stmts']; }
+    }
+    class Use_ extends Stmt { const TYPE_NORMAL = 1; public int $type = 1; public array $uses = []; }
+    class GroupUse extends Stmt {}
+    class Const_ extends Stmt {}
+    class ClassLike extends Stmt {
+        public ?Name $namespacedName = null;
+        public array $stmts = [];
+        public ?Identifier $name = null;
+        public function getMethods(): array {
+            return array_values(array_filter($this->stmts, static fn($s) => $s instanceof ClassMethod));
+        }
+        public function getSubNodeNames(): array { return ['stmts']; }
+    }
+    class Class_ extends ClassLike {
+        public ?Name $extends = null;
+        public array $implements = [];
+        public function __construct(Identifier $name, Name $fqn, array $stmts, int $sp, int $ep, int $sl, int $el) {
+            parent::__construct($sp, $ep, $sl, $el);
+            $this->name = $name; $this->namespacedName = $fqn; $this->stmts = $stmts;
+        }
+    }
+    class Interface_ extends ClassLike { public array $extends = []; }
+    class Trait_ extends ClassLike {}
+    class Enum_ extends ClassLike { public array $implements = []; }
+    class TraitUse extends Stmt { public array $traits = []; }
+    class Property extends Stmt {
+        public function __construct(public array $props, public ?Node $type = null, private bool $static = false, ?Comment $doc = null) {
+            parent::__construct(0, 0, 1, 1, $doc);
+        }
+        public function isStatic(): bool { return $this->static; }
+    }
+    class ClassConst extends Stmt { public array $consts = []; }
+    class EnumCase extends Stmt { public Identifier $name; public ?Expr $expr = null; }
+    class ClassMethod extends Stmt implements \PhpParser\FunctionLike {
+        public function __construct(
+            public Identifier $name,
+            public ?Node $returnType,
+            public array $stmts,
+            private bool $static,
+            int $sp, int $ep, int $sl, int $el,
+            ?Comment $doc = null,
+        ) {
+            parent::__construct($sp, $ep, $sl, $el, $doc);
+        }
+        public function getParams(): array { return []; }
+        public function getStmts(): ?array { return $this->stmts; }
+        public function isStatic(): bool { return $this->static; }
+        public function isPublic(): bool { return true; }
+        public function isPrivate(): bool { return false; }
+        public function isProtected(): bool { return false; }
+        public function isAbstract(): bool { return false; }
+    }
+    class Function_ extends Stmt implements \PhpParser\FunctionLike {
+        public ?Name $namespacedName = null;
+        public Identifier $name;
+        public function getParams(): array { return []; }
+        public function getStmts(): ?array { return []; }
+    }
+    class Expression extends Stmt {
+        public function __construct(public Expr $expr) { parent::__construct(); }
+        public function getSubNodeNames(): array { return ['expr']; }
+    }
+    class Foreach_ extends Stmt {
+        public bool $byRef = false;
+        public ?Expr $keyVar = null;
+        public function __construct(public Expr $expr, public Expr $valueVar, public array $stmts) { parent::__construct(); }
+        public function getSubNodeNames(): array { return ['expr', 'valueVar', 'stmts']; }
+    }
+    class If_ extends Stmt { public Expr $cond; public array $stmts = []; public array $elseifs = []; public ?Stmt $else = null; }
+    class For_ extends Stmt {}
+    class While_ extends Stmt {}
+    class Do_ extends Stmt {}
+    class Switch_ extends Stmt { public Expr $cond; public array $cases = []; }
+    class TryCatch extends Stmt { public array $stmts = []; public array $catches = []; public ?Stmt $finally = null; }
+    class Return_ extends Stmt {}
+    class Continue_ extends Stmt { public ?Node $num = null; }
+    class Break_ extends Stmt { public ?Node $num = null; }
+    class Unset_ extends Stmt { public array $vars = []; }
+    class Global_ extends Stmt {}
+    class Nop extends Stmt {}
+}
+namespace PhpParser {
+    use PhpParser\Node\Expr;
+    use PhpParser\Node\Identifier;
+    use PhpParser\Node\Name;
+    use PhpParser\Node\PropertyItem;
+    use PhpParser\Node\Stmt;
+
+    class FixtureParser implements Parser {
+        private function tok(string $code, string $needle, int $occurrence = 1): array {
+            $pos = -1;
+            for ($i = 0; $i < $occurrence; $i++) {
+                $pos = strpos($code, $needle, $pos + 1);
+                if ($pos === false) throw new \RuntimeException("Token not found: $needle #$occurrence");
+            }
+            $line = substr_count(substr($code, 0, $pos), "\n") + 1;
+            $endPos = $pos + strlen($needle) - 1;
+            $endLine = substr_count(substr($code, 0, $endPos), "\n") + 1;
+            return [$pos, $endPos, $line, $endLine];
+        }
+        private function id(string $code, string $name, int $occ = 1): Identifier {
+            [$sp, $ep, $sl, $el] = $this->tok($code, $name, $occ);
+            return new Identifier($name, $sp, $ep, $sl, $el);
+        }
+        public function parse(string $code): ?array {
+            $len = strlen($code);
+            $lastLine = substr_count($code, "\n") + 1;
+            if (str_contains($code, 'class Row')) {
+                [$csp, , $csl] = $this->tok($code, 'class Row');
+                $propId = $this->id($code, 'label');
+                $cls = new Stmt\Class_($this->id($code, 'Row'), new Name('App\\Row'), [
+                    new Stmt\Property([new PropertyItem($propId)], new Identifier('string')),
+                ], $csp, $len - 2, $csl, $lastLine - 1);
+                return [new Stmt\Namespace_(new Name('App'), [$cls])];
+            }
+            if (str_contains($code, 'class Builder')) {
+                [$csp, , $csl] = $this->tok($code, 'class Builder');
+                $methods = [];
+                foreach (['setA', 'setB', 'setC'] as $m) {
+                    [$msp, , $msl] = $this->tok($code, "public function $m");
+                    [$mep, , $mel] = $this->tok($code, "return \$this; }", count($methods) + 1);
+                    $methods[] = new Stmt\ClassMethod(
+                        $this->id($code, $m), new Name('static'), [], false,
+                        $msp, $mep + strlen('return $this; }') - 1, $msl, $mel,
+                    );
+                }
+                $cls = new Stmt\Class_($this->id($code, 'Builder'), new Name('App\\Builder'), $methods, $csp, $len - 2, $csl, $lastLine - 1);
+                return [new Stmt\Namespace_(new Name('App'), [$cls])];
+            }
+            if (str_contains($code, 'class ServiceB')) {
+                [$csp, , $csl] = $this->tok($code, 'class ServiceB');
+                [$m1sp, , $m1sl] = $this->tok($code, 'public static function fetchRow');
+                [$m1ep, , $m1el] = $this->tok($code, 'return new Row(); }');
+                [$m2sp, , $m2sl] = $this->tok($code, 'public static function fetchRows');
+                [$m2ep, , $m2el] = $this->tok($code, 'return []; }');
+                [$m3sp, , $m3sl] = $this->tok($code, 'public static function getInstance');
+                [$m3ep, , $m3el] = $this->tok($code, 'return new self(); }');
+                [$m4sp, , $m4sl] = $this->tok($code, 'public function ping');
+                [$m4ep, , $m4el] = $this->tok($code, 'ping(): void {}');
+                $m1 = new Stmt\ClassMethod($this->id($code, 'fetchRow'), new Name('App\\Row'), [], true, $m1sp, $m1ep + 18, $m1sl, $m1el);
+                $m2 = new Stmt\ClassMethod($this->id($code, 'fetchRows'), new Identifier('array'), [], true, $m2sp, $m2ep + 11, $m2sl, $m2el, new Comment('/** @return Row[] */'));
+                $m3 = new Stmt\ClassMethod($this->id($code, 'getInstance'), new Name('self'), [], true, $m3sp, $m3ep + 19, $m3sl, $m3el);
+                $m4 = new Stmt\ClassMethod($this->id($code, 'ping'), new Identifier('void'), [], false, $m4sp, $m4ep + 14, $m4sl, $m4el);
+                $cls = new Stmt\Class_($this->id($code, 'ServiceB'), new Name('App\\ServiceB'), [$m1, $m2, $m3, $m4], $csp, $len - 2, $csl, $lastLine - 1);
+                return [new Stmt\Namespace_(new Name('App'), [$cls])];
+            }
+            if (str_contains($code, 'class ServiceA')) {
+                [$csp, , $csl] = $this->tok($code, 'class ServiceA');
+                [$msp, , $msl] = $this->tok($code, 'public function handle');
+                $closing = strrpos($code, "  }");
+                $mel = substr_count(substr($code, 0, $closing), "\n") + 1;
+                $s1 = new Stmt\Expression(new Expr\Assign(
+                    new Expr\Variable('a'),
+                    new Expr\StaticCall(new Name('App\\ServiceB'), $this->id($code, 'fetchRow', 1)),
+                ));
+                $s2 = new Stmt\Expression(new Expr\Assign(
+                    new Expr\Variable('x'),
+                    new Expr\PropertyFetch(new Expr\Variable('a'), $this->id($code, 'label', 1)),
+                ));
+                $s3 = new Stmt\Expression(new Expr\Assign(
+                    new Expr\Variable('r'),
+                    new Expr\StaticCall(new Name('App\\ServiceB'), $this->id($code, 'fetchRow', 2)),
+                ));
+                $s4 = new Stmt\Expression(new Expr\Assign(
+                    new Expr\PropertyFetch(new Expr\Variable('r'), $this->id($code, 'label', 2)),
+                    new Node\Scalar\String_(),
+                ));
+                $s5 = new Stmt\Foreach_(
+                    new Expr\StaticCall(new Name('App\\ServiceB'), $this->id($code, 'fetchRows', 1)),
+                    new Expr\Variable('row'),
+                    [new Stmt\Expression(new Expr\Assign(
+                        new Expr\Variable('y'),
+                        new Expr\PropertyFetch(new Expr\Variable('row'), $this->id($code, 'label', 3)),
+                    ))],
+                );
+                $s6 = new Stmt\Expression(new Expr\Assign(
+                    new Expr\Variable('obj'),
+                    new Expr\New_(new Name('App\\Builder')),
+                ));
+                $callA = new Expr\MethodCall(new Expr\Variable('obj'), $this->id($code, 'setA'));
+                $callB = new Expr\MethodCall($callA, $this->id($code, 'setB'));
+                $callC = new Expr\MethodCall($callB, $this->id($code, 'setC'));
+                $s7 = new Stmt\Expression($callC);
+                $s8 = new Stmt\Expression(new Expr\MethodCall(
+                    new Expr\StaticCall(new Name('App\\ServiceB'), $this->id($code, 'getInstance')),
+                    $this->id($code, 'ping'),
+                ));
+                $handle = new Stmt\ClassMethod(
+                    $this->id($code, 'handle'), new Identifier('void'),
+                    [$s1, $s2, $s3, $s4, $s5, $s6, $s7, $s8],
+                    false, $msp, $closing + 2, $msl, $mel,
+                );
+                $cls = new Stmt\Class_($this->id($code, 'ServiceA'), new Name('App\\ServiceA'), [$handle], $csp, $len - 2, $csl, $lastLine - 1);
+                return [new Stmt\Namespace_(new Name('App'), [$cls])];
+            }
+            return [];
+        }
+    }
+}
+`;
+    await writeFile(join(root, "vendor", "autoload.php"), stubAutoload);
+
+    const allPaths = ["src/Row.php", "src/Builder.php", "src/ServiceB.php", "src/ServiceA.php"];
+    const fullScopes = await extractPhpLexicalScopes(root, allPaths, {
+      phpExecutable,
+      declarationCache: { writePath: cachePath },
+    });
+    assert.equal(existsSync(cachePath), true, "PHP script must write declaration cache on full pass");
+
+    // Control assertion: without declarationCache, reparsing only ServiceA loses cross-file return-type inference.
+    const withoutCache = await extractPhpLexicalScopes(root, ["src/ServiceA.php"], { phpExecutable });
+    const handleWithoutCache = withoutCache.get("src/ServiceA.php")!.find((s) => s.type === "method" && s.name === "handle")!;
+    assert.equal((handleWithoutCache.propertyAccesses ?? []).length, 0,
+      "control: without declaration cache, cross-file static/docblock return property accesses are lost");
+    assert.ok(!(handleWithoutCache.calls ?? []).some((c) => c.name === "setB" || c.name === "setC" || c.name === "ping"),
+      "control: without declaration cache, chained calls on cross-file return types are lost");
+
+    // Incremental pass 1: reparse ONLY ServiceA.php, reading untouched declarations from php-declarations.json!
+    const incScopes = await extractPhpLexicalScopes(root, ["src/ServiceA.php"], {
+      phpExecutable,
+      declarationCache: {
+        readPath: cachePath,
+        writePath: stagedPath,
+        dropPaths: ["src/ServiceA.php"],
+      },
+    });
+    assert.equal(existsSync(stagedPath), true, "PHP script must write updated declaration cache on incremental pass");
+    assert.deepEqual(
+      incScopes.get("src/ServiceA.php"),
+      fullScopes.get("src/ServiceA.php"),
+      "Incremental PHP AST scopes for ServiceA must be 100% identical to full index scopes",
+    );
+
+    // Incremental pass 2 (multi-file): reparse ServiceB + caller ServiceA while Row & Builder stay cached!
+    const stagedMultiPath = join(temp, "php-declarations.multi.tmp");
+    const incMultiScopes = await extractPhpLexicalScopes(root, ["src/ServiceA.php", "src/ServiceB.php"], {
+      phpExecutable,
+      declarationCache: {
+        readPath: stagedPath,
+        writePath: stagedMultiPath,
+        dropPaths: ["src/ServiceA.php", "src/ServiceB.php"],
+      },
+    });
+    assert.equal(existsSync(stagedMultiPath), true);
+    assert.deepEqual(incMultiScopes.get("src/ServiceA.php"), fullScopes.get("src/ServiceA.php"),
+      "Multi-file incremental PHP AST scopes for ServiceA must match full index identically");
+    assert.deepEqual(incMultiScopes.get("src/ServiceB.php"), fullScopes.get("src/ServiceB.php"),
+      "Multi-file incremental PHP AST scopes for ServiceB must match full index identically");
+
+    // Build SCIP documents for all 4 files and verify normalizeScipGraph full vs incremental parity!
+    const pkg = "scip-php composer acme/app deadbeef ";
+    const makeDoc = (relativePath: string, scopes: readonly ScipPhpLexicalScope[]) => ({
+      relativePath,
+      language: "php",
+      symbols: [
+        ...scopes.filter((s) => (s.type === "class" || s.type === "method") && s.nameRange).map((s) => ({
+          symbol: pkg + (s.className!.replaceAll("\\", "/")) + "#" + (s.type === "method" ? s.name + "()." : ""),
+          kind: s.type === "class" ? "Class" : "Method",
+          displayName: s.type === "class" ? s.className!.split("\\").at(-1)! : s.name!,
+          documentation: [] as string[],
+          relationships: [] as [],
+        })),
+        ...scopes.filter((s) => s.type === "class").flatMap((s) =>
+          (s.propertyDefinitions ?? []).map((p) => ({
+            symbol: pkg + (s.className!.replaceAll("\\", "/")) + "#$" + p.name + ".",
+            kind: "Property",
+            displayName: "$" + p.name,
+            documentation: [] as string[],
+            relationships: [] as [],
+          })),
+        ),
+      ],
+      occurrences: [
+        ...scopes.filter((s) => (s.type === "class" || s.type === "method") && s.nameRange).map((s) => ({
+          symbol: pkg + (s.className!.replaceAll("\\", "/")) + "#" + (s.type === "method" ? s.name + "()." : ""),
+          symbolRoles: 1,
+          range: {
+            startLine: s.nameRange![0], startCharacter: s.nameRange![1],
+            endLine: s.nameRange![2], endCharacter: s.nameRange![3],
+          },
+        })),
+        ...scopes.filter((s) => s.type === "class").flatMap((s) =>
+          (s.propertyDefinitions ?? []).map((p) => ({
+            symbol: pkg + (s.className!.replaceAll("\\", "/")) + "#$" + p.name + ".",
+            symbolRoles: 1,
+            range: {
+              startLine: p.nameRange[0], startCharacter: p.nameRange[1],
+              endLine: p.nameRange[2], endCharacter: p.nameRange[3],
+            },
+          })),
+        ),
+      ],
+    });
+    const docs = allPaths.map((p) => makeDoc(p, fullScopes.get(p)!));
+    const fullGraph = normalizeScipGraph({
+      projectId: "j2-cli",
+      rootPath: root,
+      indexedAt: "2026-12-27T00:00:00.000Z",
+      index: { documents: docs, externalSymbols: [] },
+      phpLexicalScopes: fullScopes,
+      providerId: "scip-php",
+    });
+
+    const dropA = new Set(["src/ServiceA.php"]);
+    const deltaGraph = normalizeScipGraph({
+      projectId: "j2-cli",
+      rootPath: root,
+      indexedAt: "2026-12-27T00:00:00.000Z",
+      index: { documents: [docs[3]!], externalSymbols: [] },
+      phpLexicalScopes: incScopes,
+      baselineContext: buildScipBaselineContext(fullGraph, dropA),
+      providerId: "scip-php",
+    });
+
+    const mergedNodes = new Map(fullGraph.nodes.filter((n) => n.location?.path !== "src/ServiceA.php").map((n) => [n.id, n]));
+    for (const n of deltaGraph.nodes) {
+      if (n.location?.path && n.location.path !== "src/ServiceA.php" && mergedNodes.has(n.id)) continue;
+      mergedNodes.set(n.id, n);
+    }
+    const fullNodePath = new Map(fullGraph.nodes.filter((n) => n.location?.path).map((n) => [n.id, n.location!.path]));
+    const mergedRels = new Map(fullGraph.relations.filter((r) => fullNodePath.get(r.from) !== "src/ServiceA.php").map((r) => [r.id, r]));
+    for (const r of deltaGraph.relations) mergedRels.set(r.id, r);
+
+    assert.deepEqual([...mergedNodes.keys()].sort(), fullGraph.nodes.map((n) => n.id).sort(),
+      "J2 node IDs must match full index identically");
+    assert.deepEqual([...mergedRels.keys()].sort(), fullGraph.relations.map((r) => r.id).sort(),
+      "J2 relation IDs must match full index identically");
+
+    // Explicitly assert all 5 J2 cross-file return-type relations are present on ServiceA::handle!
+    const handleNode = fullGraph.nodes.find((n) => n.name === "handle" && n.location?.path === "src/ServiceA.php")!;
+    const labelProp = fullGraph.nodes.find((n) => n.name === "$label" && n.location?.path === "src/Row.php")!;
+    const setANode = fullGraph.nodes.find((n) => n.name === "setA")!;
+    const setBNode = fullGraph.nodes.find((n) => n.name === "setB")!;
+    const setCNode = fullGraph.nodes.find((n) => n.name === "setC")!;
+    const pingNode = fullGraph.nodes.find((n) => n.name === "ping")!;
+    const outgoing = [...mergedRels.values()].filter((r) => r.from === handleNode.id);
+    const labelRead = outgoing.find((r) => r.to === labelProp.id && r.kind === "reads");
+    assert.ok(labelRead, "static return & foreach docblock property reads must survive incremental");
+    assert.ok(labelRead.evidence?.some((e) => e.label === "PHP AST type-proven property access"),
+      "Pattern 1: $a = ServiceB::fetchRow(); $a->label");
+    assert.ok(labelRead.evidence?.some((e) => e.label === "PHP AST docblock-derived property access"),
+      "Pattern 3: foreach (ServiceB::fetchRows() as $row) $row->label");
+    assert.ok(outgoing.some((r) => r.to === labelProp.id && r.kind === "writes"),
+      "Pattern 2: $r = ServiceB::fetchRow(); $r->label = 'v'");
+    for (const chained of [setANode, setBNode, setCNode]) {
+      assert.ok(outgoing.some((r) => r.to === chained.id && r.kind === "calls"),
+        `Pattern 4: fluent static chain must preserve ${chained.name}`);
+    }
+    assert.ok(outgoing.some((r) => r.to === pingNode.id && r.kind === "calls"),
+      "Pattern 5: ServiceB::getInstance()->ping()");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("J2 (real PHP Parser 5): full vs 1-file and multi-file incremental parity for all 5 cross-file return-type patterns", async (t) => {
+  const autoload = process.env.QUESTBOARD_TEST_PHP_PARSER_AUTOLOAD;
+  if (!autoload) {
+    t.skip("Set QUESTBOARD_TEST_PHP_PARSER_AUTOLOAD to a trusted installed PHP Parser 5 autoload.php");
+    return;
+  }
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-j2-real-php-")));
+  try {
+    const root = join(temp, "project");
+    const cachePath = join(temp, "php-declarations.json");
+    const stagedA = join(temp, "php-declarations.a.tmp");
+    const stagedAB = join(temp, "php-declarations.ab.tmp");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor"), { recursive: true });
+    await writeFile(join(root, "vendor", "autoload.php"), "<?php require " + JSON.stringify(autoload) + ";\n");
+
+    const sources: Record<string, string> = {
+      "src/Row.php": "<?php\nnamespace App;\nclass Row {\n  public string $label = '';\n}\n",
+      "src/Builder.php": [
+        "<?php",
+        "namespace App;",
+        "class Builder {",
+        "  public function setA(int $x): static { return $this; }",
+        "  public function setB(int $y): static { return $this; }",
+        "  public function setC(int $z): static { return $this; }",
+        "}",
+        "",
+      ].join("\n"),
+      "src/ServiceB.php": [
+        "<?php",
+        "namespace App;",
+        "class ServiceB {",
+        "  public static function fetchRow(): Row { return new Row(); }",
+        "  /** @return Row[] */",
+        "  public static function fetchRows(): array { return []; }",
+        "  public static function getInstance(): self { return new self(); }",
+        "  public function ping(): void {}",
+        "}",
+        "",
+      ].join("\n"),
+      "src/ServiceA.php": [
+        "<?php",
+        "namespace App;",
+        "class ServiceA {",
+        "  public function handle(): void {",
+        "    $a = ServiceB::fetchRow();",
+        "    $x = $a->label;",
+        "    $r = ServiceB::fetchRow();",
+        "    $r->label = 'v';",
+        "    foreach (ServiceB::fetchRows() as $row) {",
+        "      $y = $row->label;",
+        "    }",
+        "    $obj = new Builder();",
+        "    $obj->setA(1)->setB(2)->setC(3);",
+        "    ServiceB::getInstance()->ping();",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+    };
+    for (const [rel, code] of Object.entries(sources)) await writeFile(join(root, rel), code);
+    const allPaths = Object.keys(sources);
+
+    const fullScopes = await extractPhpLexicalScopes(root, allPaths, {
+      declarationCache: { writePath: cachePath },
+    });
+    // 1-file incremental (ServiceA only):
+    const incA = await extractPhpLexicalScopes(root, ["src/ServiceA.php"], {
+      declarationCache: { readPath: cachePath, writePath: stagedA, dropPaths: ["src/ServiceA.php"] },
+    });
+    assert.deepEqual(incA.get("src/ServiceA.php"), fullScopes.get("src/ServiceA.php"),
+      "real PHP Parser 5: 1-file incremental scopes must match full index identically");
+
+    // Multi-file incremental (ServiceB + caller ServiceA, while Row & Builder stay cached):
+    const incAB = await extractPhpLexicalScopes(root, ["src/ServiceA.php", "src/ServiceB.php"], {
+      declarationCache: { readPath: stagedA, writePath: stagedAB, dropPaths: ["src/ServiceA.php", "src/ServiceB.php"] },
+    });
+    assert.deepEqual(incAB.get("src/ServiceA.php"), fullScopes.get("src/ServiceA.php"),
+      "real PHP Parser 5: multi-file incremental scopes for ServiceA must match full index identically");
+    assert.deepEqual(incAB.get("src/ServiceB.php"), fullScopes.get("src/ServiceB.php"),
+      "real PHP Parser 5: multi-file incremental scopes for ServiceB must match full index identically");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
   }
 });

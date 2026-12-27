@@ -22,8 +22,10 @@ if ($input === false || strlen($input) > 1024 * 1024) {
 }
 $paths = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
 $externalFileReturns = [];
+$declarationCache = null;
 if (is_array($paths) && !array_is_list($paths)) {
-    $externalFileReturns = $paths['fileStaticReturns'] ?? null;
+    $externalFileReturns = array_key_exists('fileStaticReturns', $paths) ? $paths['fileStaticReturns'] : [];
+    $declarationCache = array_key_exists('declarationCache', $paths) ? $paths['declarationCache'] : null;
     $paths = $paths['paths'] ?? null;
 }
 if (!is_array($paths) || !array_is_list($paths) || count($paths) > 10000) {
@@ -33,6 +35,46 @@ if (!is_array($paths) || !array_is_list($paths) || count($paths) > 10000) {
 if (!is_array($externalFileReturns) || count($externalFileReturns) > 150000) {
     fwrite(STDERR, "Invalid PHP factory return context\n");
     exit(2);
+}
+$cacheReadPath = null;
+$cacheWritePath = null;
+$cacheDropPaths = [];
+if ($declarationCache !== null) {
+    $validCachePath = static fn(mixed $value): bool =>
+        is_string($value) && $value !== '' && strlen($value) <= 4096 && !str_contains($value, "\0")
+        && (str_ends_with(strtolower($value), '.json') || str_ends_with(strtolower($value), '.tmp'));
+    if (!is_array($declarationCache) || ($declarationCache !== [] && array_is_list($declarationCache))) {
+        fwrite(STDERR, "Invalid PHP declaration cache config\n");
+        exit(2);
+    }
+    if (array_key_exists('readPath', $declarationCache) && $declarationCache['readPath'] !== null) {
+        if (!$validCachePath($declarationCache['readPath'])) {
+            fwrite(STDERR, "Invalid PHP declaration cache readPath\n");
+            exit(2);
+        }
+        $cacheReadPath = $declarationCache['readPath'];
+    }
+    if (array_key_exists('writePath', $declarationCache) && $declarationCache['writePath'] !== null) {
+        if (!$validCachePath($declarationCache['writePath'])) {
+            fwrite(STDERR, "Invalid PHP declaration cache writePath\n");
+            exit(2);
+        }
+        $cacheWritePath = $declarationCache['writePath'];
+    }
+    if (array_key_exists('dropPaths', $declarationCache) && $declarationCache['dropPaths'] !== null) {
+        if (!is_array($declarationCache['dropPaths']) || !array_is_list($declarationCache['dropPaths'])
+            || count($declarationCache['dropPaths']) > 50000) {
+            fwrite(STDERR, "Invalid PHP declaration cache dropPaths\n");
+            exit(2);
+        }
+        foreach ($declarationCache['dropPaths'] as $dropPath) {
+            if (!is_string($dropPath) || strlen($dropPath) > 1024 || str_contains($dropPath, "\0")) {
+                fwrite(STDERR, "Invalid PHP declaration cache dropPath entry\n");
+                exit(2);
+            }
+            $cacheDropPaths[$dropPath] = true;
+        }
+    }
 }
 $parser = (new PhpParser\ParserFactory())->createForNewestSupportedVersion();
 $result = [];
@@ -150,6 +192,202 @@ function qbPhpAliases(array $statements): array {
     }
     return $aliases;
 }
+function qbPhpExtractFileDeclarations(array $decls): array {
+    $functions = [];
+    $classes = [];
+    foreach ($decls as $namespaceNode) {
+        $statements = $namespaceNode instanceof PhpParser\Node\Stmt\Namespace_ ? $namespaceNode->stmts : [$namespaceNode];
+        $namespace = $namespaceNode instanceof PhpParser\Node\Stmt\Namespace_
+            ? ($namespaceNode->name?->toString() ?? '') : '';
+        $aliases = qbPhpAliases($statements);
+        foreach ($statements as $declaration) {
+            if ($declaration instanceof PhpParser\Node\Stmt\Function_) {
+                $qualified = $declaration->namespacedName ?? $declaration->getAttribute('namespacedName');
+                $functionName = $qualified instanceof PhpParser\Node\Name
+                    ? $qualified->toString()
+                    : ($namespace === '' ? '' : $namespace . '\\') . $declaration->name->toString();
+                $key = strtolower($functionName);
+                $byRef = [];
+                foreach ($declaration->getParams() as $position => $parameter) {
+                    if ($parameter->byRef && $parameter->var instanceof PhpParser\Node\Expr\Variable
+                        && is_string($parameter->var->name)) {
+                        $byRef[] = [$position, $parameter->var->name];
+                    }
+                }
+                $functions[] = $byRef ? [$key, $byRef] : [$key];
+            }
+            if (!$declaration instanceof PhpParser\Node\Stmt\ClassLike || $declaration->name === null) continue;
+            $qualified = $declaration->namespacedName ?? $declaration->getAttribute('namespacedName');
+            $class = $qualified instanceof PhpParser\Node\Name ? $qualified->toString() : $declaration->name->toString();
+            $classKey = strtolower($class);
+            $parent = ($declaration instanceof PhpParser\Node\Stmt\Class_
+                && $declaration->extends instanceof PhpParser\Node\Name)
+                ? $declaration->extends->toString() : null;
+            $parents = [];
+            if ($declaration instanceof PhpParser\Node\Stmt\Class_) {
+                if ($declaration->extends !== null) $parents[] = $declaration->extends->toString();
+                foreach ($declaration->implements as $iface) $parents[] = $iface->toString();
+            } elseif ($declaration instanceof PhpParser\Node\Stmt\Interface_) {
+                foreach ($declaration->extends as $iface) $parents[] = $iface->toString();
+            } elseif ($declaration instanceof PhpParser\Node\Stmt\Enum_) {
+                foreach ($declaration->implements as $iface) $parents[] = $iface->toString();
+            }
+            // Unknown/duplicate declarations and trait composition can hide an
+            // inherited method. Do not guess its return type.
+            $hasTrait = count(array_filter($declaration->stmts, static fn($m) => $m instanceof PhpParser\Node\Stmt\TraitUse)) > 0;
+            $props = [];
+            foreach ($declaration->stmts as $member) {
+                if (!$member instanceof PhpParser\Node\Stmt\Property) continue;
+                $propertyType = qbPhpName($member->type, $class);
+                $nullable = $member->type instanceof PhpParser\Node\NullableType;
+                $doc = $member->getDocComment()?->getText();
+                $nativeArray = $member->type instanceof PhpParser\Node\Identifier
+                    && strtolower($member->type->toString()) === 'array';
+                $element = count($member->props) === 1 && !$member->isStatic()
+                    && ($nativeArray || $member->type === null)
+                    && $doc && !preg_match('/\|\s*null\b/i', $doc)
+                    ? qbPhpDocArray($doc, 'var', $namespace, $aliases) : null;
+                foreach ($member->props as $property) {
+                    $propName = $property->name->toString();
+                    $entry = [$propName, $propertyType, $nullable ? 1 : 0, $element];
+                    while (count($entry) > 1 && ($entry[count($entry) - 1] === null || $entry[count($entry) - 1] === 0)) {
+                        array_pop($entry);
+                    }
+                    $props[] = $entry;
+                }
+            }
+            $methods = [];
+            foreach ($declaration->getMethods() as $method) {
+                $methodName = strtolower($method->name->toString());
+                $byRef = [];
+                foreach ($method->getParams() as $position => $parameter) {
+                    if ($parameter->byRef && $parameter->var instanceof PhpParser\Node\Expr\Variable
+                        && is_string($parameter->var->name)) {
+                        $byRef[] = [$position, $parameter->var->name];
+                    }
+                }
+                $return = qbPhpName($method->returnType, $class);
+                $returnNode = $method->returnType instanceof PhpParser\Node\NullableType
+                    ? $method->returnType->type : $method->returnType;
+                $kindCode = $method->isPrivate()
+                    ? 2
+                    : ($returnNode instanceof PhpParser\Node\Name && strtolower($returnNode->toString()) === 'static' ? 1 : 0);
+                // Keep the existing A2 method-return narrowing, but remember
+                // nullability separately so a closure cannot treat ?T as T.
+                $nullable = $method->returnType instanceof PhpParser\Node\NullableType;
+                // File-level X::factory()->method() may use only one native,
+                // non-nullable, non-union return class from a static method.
+                // Late static binding and duplicate signatures are ambiguous.
+                $fileReturn = $method->isStatic() && $method->isPublic() && !$method->isAbstract()
+                    && $method->returnType instanceof PhpParser\Node\Name
+                    && strtolower($method->returnType->toString()) !== 'static'
+                    && strtolower($method->returnType->toString()) !== 'parent'
+                    ? $return : null;
+                // Docblock arrays are accepted only for an array or absent native return type.
+                $nativeArray = $method->returnType instanceof PhpParser\Node\Identifier
+                    && strtolower($method->returnType->toString()) === 'array';
+                $element = ($nativeArray || $method->returnType === null)
+                    ? qbPhpDocArray($method->getDocComment()?->getText(), 'return', $namespace, $aliases) : null;
+                $entry = [$methodName, $return, $kindCode, $nullable ? 1 : 0, $fileReturn, $element, $byRef ?: null];
+                while (count($entry) > 1 && ($entry[count($entry) - 1] === null || $entry[count($entry) - 1] === 0)) {
+                    array_pop($entry);
+                }
+                $methods[] = $entry;
+            }
+            $classEntry = ['k' => $classKey];
+            if ($parent !== null) $classEntry['p'] = $parent;
+            if ($parents) $classEntry['a'] = $parents;
+            if ($hasTrait) $classEntry['t'] = 1;
+            if ($props) $classEntry['pr'] = $props;
+            if ($methods) $classEntry['m'] = $methods;
+            $classes[] = $classEntry;
+        }
+    }
+    $summary = [];
+    if ($functions) $summary['f'] = $functions;
+    if ($classes) $summary['c'] = $classes;
+    return $summary;
+}
+function qbPhpApplyFileDeclarations(
+    array $summary,
+    array &$methodReturns,
+    array &$methodReturnKinds,
+    array &$classTraitBarriers,
+    array &$methodNullableReturns,
+    array &$methodArrayElements,
+    array &$propertyTypes,
+    array &$propertyNullableTypes,
+    array &$propertyArrayElements,
+    array &$functionByRefArgs,
+    array &$methodByRefArgs,
+    array &$classParents,
+    array &$classAncestors,
+    array &$fileStaticReturns,
+): void {
+    foreach ($summary['f'] ?? [] as $fn) {
+        if (!is_array($fn) || !isset($fn[0]) || !is_string($fn[0])) continue;
+        $key = $fn[0];
+        $byRef = [];
+        foreach ($fn[1] ?? [] as $param) {
+            if (is_array($param) && isset($param[0], $param[1]) && is_int($param[0]) && is_string($param[1])) {
+                $byRef[] = ['position' => $param[0], 'name' => $param[1]];
+            }
+        }
+        $functionByRefArgs[$key] = array_key_exists($key, $functionByRefArgs) ? null : $byRef;
+    }
+    foreach ($summary['c'] ?? [] as $cls) {
+        if (!is_array($cls) || !isset($cls['k']) || !is_string($cls['k'])) continue;
+        $classKey = $cls['k'];
+        if (isset($cls['p']) && is_string($cls['p'])) {
+            $classParents[$classKey] = $cls['p'];
+        }
+        $parents = is_array($cls['a'] ?? null) ? $cls['a'] : [];
+        $hasTrait = ($cls['t'] ?? 0) === 1;
+        $classTraitBarriers[$classKey] = array_key_exists($classKey, $classTraitBarriers) || $hasTrait;
+        $classAncestors[$classKey] = array_key_exists($classKey, $classAncestors) ? [] : $parents;
+        foreach ($cls['pr'] ?? [] as $prop) {
+            if (!is_array($prop) || !isset($prop[0]) || !is_string($prop[0])) continue;
+            $propName = $prop[0];
+            $propertyType = isset($prop[1]) && is_string($prop[1]) ? $prop[1] : null;
+            $nullable = ($prop[2] ?? 0) === 1;
+            $element = isset($prop[3]) && is_string($prop[3]) ? $prop[3] : null;
+            $key = $classKey . '::' . strtolower($propName);
+            $propertyTypes[$key] = array_key_exists($key, $propertyTypes) ? null : $propertyType;
+            $propertyNullableTypes[$key] = array_key_exists($key, $propertyNullableTypes) || $nullable;
+            $propertyArrayElements[$classKey][$propName] = array_key_exists($propName, $propertyArrayElements[$classKey] ?? [])
+                ? null : $element;
+        }
+        foreach ($cls['m'] ?? [] as $method) {
+            if (!is_array($method) || !isset($method[0]) || !is_string($method[0])) continue;
+            $methodName = $method[0];
+            $return = isset($method[1]) && is_string($method[1]) ? $method[1] : null;
+            $kindCode = is_int($method[2] ?? null) ? $method[2] : 0;
+            $nullable = ($method[3] ?? 0) === 1;
+            $fileReturn = isset($method[4]) && is_string($method[4]) ? $method[4] : null;
+            $element = isset($method[5]) && is_string($method[5]) ? $method[5] : null;
+            $byRef = [];
+            foreach ($method[6] ?? [] as $param) {
+                if (is_array($param) && isset($param[0], $param[1]) && is_int($param[0]) && is_string($param[1])) {
+                    $byRef[] = ['position' => $param[0], 'name' => $param[1]];
+                }
+            }
+            $key = $classKey . '::' . $methodName;
+            $methodByRefArgs[$key] = array_key_exists($key, $methodByRefArgs) ? null : $byRef;
+            $methodReturnKinds[$key] = array_key_exists($key, $methodReturnKinds) || $kindCode === 2
+                ? 'blocked'
+                : ($kindCode === 1 ? 'static' : 'declared');
+            $methodNullableReturns[$key] = array_key_exists($key, $methodReturns) || $nullable;
+            $fileStaticReturns[$key] = array_key_exists($key, $fileStaticReturns) ? null : $fileReturn;
+            if (array_key_exists($key, $methodReturns)) {
+                $methodReturns[$key] = null;
+                $methodArrayElements[$key] = null;
+            } else {
+                $methodReturns[$key] = $return;
+                $methodArrayElements[$key] = $element;
+            }
+        }
+    }
+}
 $methodReturns = [];
 $methodReturnKinds = [];
 $classTraitBarriers = [];
@@ -163,6 +401,31 @@ $methodByRefArgs = [];
 $classParents = [];
 $classAncestors = [];
 $fileStaticReturns = [];
+$cacheEnabled = $cacheReadPath !== null || $cacheWritePath !== null;
+$cacheFiles = [];
+if ($cacheReadPath !== null) {
+    if (!is_file($cacheReadPath) || ($cacheBytes = filesize($cacheReadPath)) === false || $cacheBytes > 64 * 1024 * 1024) {
+        fwrite(STDERR, "PHP declaration cache unreadable or exceeds size limit\n");
+        exit(2);
+    }
+    $rawCache = file_get_contents($cacheReadPath);
+    if (!is_string($rawCache)) {
+        fwrite(STDERR, "PHP declaration cache read failed\n");
+        exit(2);
+    }
+    $decodedCache = json_decode($rawCache, true, 16, JSON_THROW_ON_ERROR);
+    if (!is_array($decodedCache) || ($decodedCache['schemaVersion'] ?? null) !== 1
+        || !is_array($decodedCache['files'] ?? null)) {
+        fwrite(STDERR, "Invalid PHP declaration cache schema\n");
+        exit(2);
+    }
+    $cacheFiles = $decodedCache['files'];
+    unset($rawCache, $decodedCache);
+    foreach ($cacheDropPaths as $dropPath => $_) unset($cacheFiles[$dropPath]);
+    foreach ($paths as $relative) {
+        if (is_string($relative)) unset($cacheFiles[$relative]);
+    }
+}
 foreach ($paths as $relative) {
     try {
         $parsedFile = qbPhpParsedFile($root, $relative, $parser);
@@ -181,117 +444,61 @@ foreach ($paths as $relative) {
     }
     [, $decls] = $parsedFile;
     // Traverse class declarations without keeping ASTs from other documents in memory.
-    foreach ($decls as $namespaceNode) {
-        $statements = $namespaceNode instanceof PhpParser\Node\Stmt\Namespace_ ? $namespaceNode->stmts : [$namespaceNode];
-        $namespace = $namespaceNode instanceof PhpParser\Node\Stmt\Namespace_
-            ? ($namespaceNode->name?->toString() ?? '') : '';
-        $aliases = qbPhpAliases($statements);
-        foreach ($statements as $declaration) {
-            if ($declaration instanceof PhpParser\Node\Stmt\Function_) {
-                $qualified = $declaration->namespacedName ?? $declaration->getAttribute('namespacedName');
-                $functionName = $qualified instanceof PhpParser\Node\Name
-                    ? $qualified->toString()
-                    : ($namespace === '' ? '' : $namespace . '\\') . $declaration->name->toString();
-                $key = strtolower($functionName);
-                $byRef = [];
-                foreach ($declaration->getParams() as $position => $parameter) {
-                    if ($parameter->byRef && $parameter->var instanceof PhpParser\Node\Expr\Variable
-                        && is_string($parameter->var->name))
-                        $byRef[] = ['position'=>$position, 'name'=>$parameter->var->name];
-                }
-                $functionByRefArgs[$key] = array_key_exists($key,$functionByRefArgs) ? null : $byRef;
-            }
-            if (!$declaration instanceof PhpParser\Node\Stmt\ClassLike || $declaration->name === null) continue;
-            $qualified = $declaration->namespacedName ?? $declaration->getAttribute('namespacedName');
-            $class = $qualified instanceof PhpParser\Node\Name ? $qualified->toString() : $declaration->name->toString();
-            if ($declaration instanceof PhpParser\Node\Stmt\Class_
-                && $declaration->extends instanceof PhpParser\Node\Name)
-                $classParents[strtolower($class)] = $declaration->extends->toString();
-            $parents=[];
-            if ($declaration instanceof PhpParser\Node\Stmt\Class_) {
-                if ($declaration->extends !== null) $parents[]=$declaration->extends->toString();
-                foreach ($declaration->implements as $iface) $parents[]=$iface->toString();
-            } elseif ($declaration instanceof PhpParser\Node\Stmt\Interface_) {
-                foreach ($declaration->extends as $iface) $parents[]=$iface->toString();
-            } elseif ($declaration instanceof PhpParser\Node\Stmt\Enum_) {
-                foreach ($declaration->implements as $iface) $parents[]=$iface->toString();
-            }
-            $classKey=strtolower($class);
-            // Unknown/duplicate declarations and trait composition can hide an
-            // inherited method. Do not guess its return type.
-            $classTraitBarriers[$classKey]=array_key_exists($classKey,$classTraitBarriers)
-                || count(array_filter($declaration->stmts,static fn($m)=>$m instanceof PhpParser\Node\Stmt\TraitUse))>0;
-            $classAncestors[$classKey]=array_key_exists($classKey,$classAncestors) ? [] : $parents;
-            foreach ($declaration->stmts as $member) {
-                if (!$member instanceof PhpParser\Node\Stmt\Property) continue;
-                $propertyType = qbPhpName($member->type, $class);
-                foreach ($member->props as $property) {
-                    $key = strtolower($class . '::' . $property->name->toString());
-                    $propertyTypes[$key] = array_key_exists($key, $propertyTypes)
-                        ? null : $propertyType;
-                    $propertyNullableTypes[$key] = array_key_exists($key, $propertyNullableTypes)
-                        || $member->type instanceof PhpParser\Node\NullableType;
-                    $doc=$member->getDocComment()?->getText();
-                    $nativeArray=$member->type instanceof PhpParser\Node\Identifier
-                        && strtolower($member->type->toString())==='array';
-                    $element=count($member->props)===1 && !$member->isStatic()
-                        && ($nativeArray || $member->type===null)
-                        && $doc && !preg_match('/\|\s*null\b/i',$doc)
-                        ? qbPhpDocArray($doc,'var',$namespace,$aliases) : null;
-                    $propertyName=$property->name->toString();
-                    $propertyArrayElements[$classKey][$propertyName]=array_key_exists($propertyName,$propertyArrayElements[$classKey] ?? [])
-                        ? null : $element;
-                }
-            }
-            foreach ($declaration->getMethods() as $method) {
-                $key = strtolower($class . '::' . $method->name->toString());
-                $byRef = [];
-                foreach ($method->getParams() as $position => $parameter) {
-                    if ($parameter->byRef && $parameter->var instanceof PhpParser\Node\Expr\Variable
-                        && is_string($parameter->var->name))
-                        $byRef[] = ['position'=>$position, 'name'=>$parameter->var->name];
-                }
-                $methodByRefArgs[$key] = array_key_exists($key,$methodByRefArgs) ? null : $byRef;
-                $return = qbPhpName($method->returnType, $class);
-                $returnNode=$method->returnType instanceof PhpParser\Node\NullableType
-                    ? $method->returnType->type : $method->returnType;
-                $methodReturnKinds[$key]=array_key_exists($key,$methodReturnKinds)
-                    || $method->isPrivate() ? 'blocked'
-                    : ($returnNode instanceof PhpParser\Node\Name && strtolower($returnNode->toString())==='static'
-                        ? 'static' : 'declared');
-                // Keep the existing A2 method-return narrowing, but remember
-                // nullability separately so a closure cannot treat ?T as T.
-                $methodNullableReturns[$key] = array_key_exists($key, $methodReturns)
-                    || $method->returnType instanceof PhpParser\Node\NullableType;
-                // File-level X::factory()->method() may use only one native,
-                // non-nullable, non-union return class from a static method.
-                // Late static binding and duplicate signatures are ambiguous.
-                $fileReturn = $method->isStatic() && $method->isPublic() && !$method->isAbstract()
-                    && $method->returnType instanceof PhpParser\Node\Name
-                    && strtolower($method->returnType->toString()) !== 'static'
-                    && strtolower($method->returnType->toString()) !== 'parent'
-                    ? $return : null;
-                $fileStaticReturns[$key] = array_key_exists($key, $fileStaticReturns)
-                    ? null : $fileReturn;
-                // Docblock arrays are accepted only for an array or absent native return type.
-                $nativeArray = $method->returnType instanceof PhpParser\Node\Identifier
-                    && strtolower($method->returnType->toString()) === 'array';
-                $element = ($nativeArray || $method->returnType === null)
-                    ? qbPhpDocArray($method->getDocComment()?->getText(), 'return', $namespace, $aliases) : null;
-                if (array_key_exists($key, $methodReturns)) {
-                    $methodReturns[$key] = null;
-                    $methodArrayElements[$key] = null;
-                } else {
-                    $methodReturns[$key] = $return;
-                    $methodArrayElements[$key] = $element;
-                }
-            }
+    $summary = qbPhpExtractFileDeclarations($decls);
+    if ($cacheEnabled) {
+        $cacheFiles[$relative] = $summary;
+    } else {
+        qbPhpApplyFileDeclarations(
+            $summary,
+            $methodReturns, $methodReturnKinds, $classTraitBarriers,
+            $methodNullableReturns, $methodArrayElements,
+            $propertyTypes, $propertyNullableTypes, $propertyArrayElements,
+            $functionByRefArgs, $methodByRefArgs,
+            $classParents, $classAncestors, $fileStaticReturns,
+        );
+        if (count($methodReturns) > 150000) {
+            fwrite(STDERR, "PHP method signature cap exceeded\n");
+            exit(3);
         }
     }
-    if (count($methodReturns) > 150000) {
-        fwrite(STDERR, "PHP method signature cap exceeded\n");
-        exit(3);
+}
+if ($cacheEnabled) {
+    ksort($cacheFiles, SORT_STRING);
+    foreach ($cacheFiles as $cachedSummary) {
+        if (!is_array($cachedSummary)) continue;
+        qbPhpApplyFileDeclarations(
+            $cachedSummary,
+            $methodReturns, $methodReturnKinds, $classTraitBarriers,
+            $methodNullableReturns, $methodArrayElements,
+            $propertyTypes, $propertyNullableTypes, $propertyArrayElements,
+            $functionByRefArgs, $methodByRefArgs,
+            $classParents, $classAncestors, $fileStaticReturns,
+        );
+        if (count($methodReturns) > 150000) {
+            fwrite(STDERR, "PHP method signature cap exceeded\n");
+            exit(3);
+        }
     }
+    if ($cacheWritePath !== null) {
+        if (!is_dir(dirname($cacheWritePath))) {
+            fwrite(STDERR, "PHP declaration cache output directory missing\n");
+            exit(2);
+        }
+        $outFiles = [];
+        foreach ($cacheFiles as $path => $entry) {
+            $outFiles[$path] = is_array($entry) && $entry !== [] ? $entry : (object)[];
+        }
+        $encoded = json_encode(
+            ['schemaVersion' => 1, 'files' => (object)$outFiles],
+            JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE,
+        );
+        if (file_put_contents($cacheWritePath, $encoded) === false) {
+            fwrite(STDERR, "PHP declaration cache write failed\n");
+            exit(3);
+        }
+        unset($outFiles, $encoded);
+    }
+    unset($cacheFiles);
 }
 
 // Reuse the first extraction's explicit factory returns without re-reading

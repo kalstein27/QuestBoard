@@ -1,4 +1,5 @@
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -20,6 +21,7 @@ import {
 } from "../../application/code-map-index-observability.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
+import { inspectPhpDeclarationCache, prunePhpDeclarationCache } from "./php-lexical-scopes.js";
 import { buildScipBaselineContext, normalizeScipGraph } from "./scip-normalizer.js";
 import {
   BundledScipIndexReader,
@@ -51,6 +53,10 @@ export interface ScipPhpProviderOptions {
 
 function projectLocalExecutable(rootPath: string): string {
   return join(rootPath, "vendor", "bin", process.platform === "win32" ? "scip-php.bat" : "scip-php");
+}
+
+function phpDeclarationCachePath(outputDirectory: string): string {
+  return join(outputDirectory, "php-declarations.json");
 }
 
 /** Standard project-local scip-php supports explicit native file selection. */
@@ -334,17 +340,53 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       return null;
     }
 
+    const dropPaths = new Set([...deletedPaths, ...reparsePaths]);
+    const outputDirectory = indexDirectory(this.#storageRoot, request);
+    const cachePath = phpDeclarationCachePath(outputDirectory);
+    let cacheDropPaths: string[] | undefined;
+    if (this.#graphLoader && reparsePaths.size > 0) {
+      const untouchedBaselineNativePaths = new Set<string>();
+      for (const node of baseline.nodes) {
+        const path = node.location?.path;
+        if (!path || dropPaths.has(path)) continue;
+        if (!path.toLowerCase().endsWith(".php")) continue;
+        if (!node.canonicalIdentity.startsWith("scip:")) continue;
+        untouchedBaselineNativePaths.add(path);
+      }
+      const validUntouchedPaths = new Set<string>();
+      for (const path of allPhpSet) {
+        if (!dropPaths.has(path)) validUntouchedPaths.add(path);
+      }
+      for (const path of untouchedBaselineNativePaths) {
+        validUntouchedPaths.add(path);
+      }
+      const inspection = inspectPhpDeclarationCache(cachePath, untouchedBaselineNativePaths, validUntouchedPaths);
+      if (!inspection.ok) {
+        recordCodeMapIncrementalDecision({
+          providerId: this.providerId,
+          attempted: true,
+          applied: false,
+          reason: "declaration_cache_missing",
+          changedFileCount: phpChanges.length,
+          reparseFileCount: reparsePaths.size,
+          maxReparseFiles: this.#incrementalMaxFiles,
+        });
+        return null;
+      }
+      cacheDropPaths = [...new Set([...dropPaths, ...inspection.stalePaths])].sort();
+    }
+
     await assertReadable(join(request.rootPath, "composer.json"), "composer.json");
     await assertReadable(join(request.rootPath, "composer.lock"), "composer.lock");
     await assertReadable(join(request.rootPath, "vendor", "autoload.php"), "vendor/autoload.php");
     await assertExecutable(executable);
 
-    const dropPaths = new Set([...deletedPaths, ...reparsePaths]);
     const baselineContext = reparsePaths.size > 0
       ? buildScipBaselineContext(baseline, dropPaths)
       : undefined;
 
     let deltaGraph: CodeGraphSnapshot | undefined;
+    let stagedCachePath: string | undefined;
     if (reparsePaths.size > 0) {
       const generatedIndexPath = join(request.rootPath, "index.scip");
       if (existsSync(generatedIndexPath)) {
@@ -353,7 +395,6 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
           new Error("SCIP PHP refuses to overwrite an existing project index.scip"),
         );
       }
-      const outputDirectory = indexDirectory(this.#storageRoot, request);
       const indexPath = join(outputDirectory, "index.incremental.scip");
       mkdirSync(dirname(indexPath), { recursive: true });
       let selectionDirectory: string | undefined;
@@ -414,12 +455,23 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
             root === "" || path === root || path.startsWith(root + "/"))));
         const selectionMode: PhpNativeSelectionMode = useNativeBridge ? "explicit_project_files" : "external_indexer";
         if (this.#graphLoader) {
+          stagedCachePath = join(outputDirectory, `php-declarations.${process.pid}.${randomUUID()}.tmp`);
           deltaGraph = await this.#graphLoader.load({
             indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
             eligiblePhpPaths: deltaEligible, discoveredPhpPaths: deltaDiscovered,
             phpNativeSelectionMode: selectionMode,
             ...(baselineContext ? { baselineContext } : {}),
+            phpDeclarationCache: {
+              readPath: cachePath,
+              writePath: stagedCachePath,
+              ...(cacheDropPaths?.length ? { dropPaths: cacheDropPaths } : {}),
+            },
           });
+          if (existsSync(stagedCachePath)) {
+            renameSync(stagedCachePath, cachePath);
+          } else if (cacheDropPaths?.length) {
+            prunePhpDeclarationCache(cachePath, new Set(cacheDropPaths));
+          }
         } else {
           const deltaIndex = normalizePhpScipDocumentPaths(
             await this.#indexReader.read(indexPath), request.rootPath, deltaDiscovered);
@@ -442,7 +494,10 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         throw new CodeMapSemanticIndexFailureError(this.providerId, error);
       } finally {
         rmSync(indexPath, { force: true });
+        if (stagedCachePath) rmSync(stagedCachePath, { force: true });
       }
+    } else if (this.#graphLoader && deletedPaths.size > 0) {
+      prunePhpDeclarationCache(cachePath, deletedPaths);
     }
 
     const mergedNodes = new Map<string, CodeGraphSnapshot["nodes"][number]>();
@@ -539,6 +594,7 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
       (!request.baselinePaths || request.baselinePaths.has(entry.path))
       && inferCodeLanguageFromPath(entry.path) === "php");
     if (phpFiles.length === 0) {
+      rmSync(phpDeclarationCachePath(indexDirectory(this.#storageRoot, request)), { force: true });
       return normalizeScipGraph({
         projectId: request.projectId,
         rootPath: request.rootPath,
@@ -623,10 +679,23 @@ export class ScipPhpProvider implements CodeIntelligenceProvider {
         && (!declaredRoots || declaredRoots.some((root) =>
           root === "" || path === root || path.startsWith(root + "/"))));
       if (this.#graphLoader) {
-        return await this.#graphLoader.load({
-          indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
-          eligiblePhpPaths, discoveredPhpPaths, phpNativeSelectionMode,
-        });
+        const cachePath = phpDeclarationCachePath(outputDirectory);
+        const stagedCachePath = join(outputDirectory, `php-declarations.${process.pid}.${randomUUID()}.tmp`);
+        try {
+          const graph = await this.#graphLoader.load({
+            indexPath, request, indexedAt, providerId: this.providerId, indexArtifactSha256,
+            eligiblePhpPaths, discoveredPhpPaths, phpNativeSelectionMode,
+            phpDeclarationCache: { writePath: stagedCachePath },
+          });
+          if (existsSync(stagedCachePath)) {
+            renameSync(stagedCachePath, cachePath);
+          } else {
+            rmSync(cachePath, { force: true });
+          }
+          return graph;
+        } finally {
+          rmSync(stagedCachePath, { force: true });
+        }
       }
       const index = normalizePhpScipDocumentPaths(
         await this.#indexReader.read(indexPath), request.rootPath, discoveredPhpPaths);

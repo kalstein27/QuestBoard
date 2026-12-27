@@ -15,7 +15,14 @@ import type {
 import { inferCodeLanguageFromPath } from "../../application/code-map-hierarchy.js";
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { measureCodeMapIndexStage, observeCodeMapIndexer, recordCodeMapIndexArtifact } from "../../application/code-map-index-observability.js";
-import { extractPhpLexicalScopes, phpFileStaticReturnContext, type PhpParseFailure } from "./php-lexical-scopes.js";
+import {
+  PHP_DECLARATION_CACHE_SCHEMA_VERSION,
+  extractPhpLexicalScopes,
+  phpFileStaticReturnContext,
+  phpFileStaticReturnContextFromDeclarationCache,
+  type PhpDeclarationCacheOptions,
+  type PhpParseFailure,
+} from "./php-lexical-scopes.js";
 import { FileSystemCodeFileInventory } from "./file-inventory.js";
 import {
   normalizeScipGraph,
@@ -120,6 +127,8 @@ export interface ScipGraphLoadInput {
   phpNativeSelectionMode?: PhpNativeSelectionMode;
   /** Optional untouched baseline context for incremental SCIP normalization. */
   baselineContext?: ScipBaselineContext;
+  /** Optional PHP declaration summary sidecar cache for full/incremental parity. */
+  phpDeclarationCache?: PhpDeclarationCacheOptions;
 }
 
 export interface ScipGraphLoader {
@@ -241,16 +250,49 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     onFailures: (items: readonly PhpParseFailure[]) => { for (const item of items) failures.push(item); } };
   const phpLexicalScopes = input.providerId === "scip-php"
     ? await measureCodeMapIndexStage("php_lexical_ast",
-        () => extractPhpLexicalScopes(input.request.rootPath, nativePaths, lexicalOptions))
+        () => extractPhpLexicalScopes(input.request.rootPath, nativePaths, {
+          ...lexicalOptions,
+          ...(input.phpDeclarationCache ? { declarationCache: input.phpDeclarationCache } : {}),
+        }))
     : undefined;
+  if (input.providerId === "scip-php" && nativePaths.length === 0
+    && input.phpDeclarationCache?.writePath && !input.phpDeclarationCache.readPath) {
+    writeFileSync(
+      input.phpDeclarationCache.writePath,
+      JSON.stringify({ schemaVersion: PHP_DECLARATION_CACHE_SCHEMA_VERSION, files: {} }),
+      { mode: 0o600 },
+    );
+  }
   const nativeSet = new Set(nativePaths);
+  const syntaxOnlyPaths = input.providerId === "scip-php"
+    ? (input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? []).filter((path) =>
+        path.toLowerCase().endsWith(".php") && !path.toLowerCase().endsWith(".blade.php")
+        && !nativeSet.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths))
+    : [];
+  // Reuse native factory signatures, never reparse the entire native set.
+  const fileStaticReturns = syntaxOnlyPaths.length
+    ? ((input.phpDeclarationCache?.writePath && existsSync(input.phpDeclarationCache.writePath)
+        ? phpFileStaticReturnContextFromDeclarationCache(input.phpDeclarationCache.writePath)
+        : input.phpDeclarationCache?.readPath && existsSync(input.phpDeclarationCache.readPath)
+          ? phpFileStaticReturnContextFromDeclarationCache(
+              input.phpDeclarationCache.readPath,
+              input.phpDeclarationCache.dropPaths ? new Set(input.phpDeclarationCache.dropPaths) : undefined,
+            )
+          : undefined)
+      ?? (phpLexicalScopes ? phpFileStaticReturnContext(phpLexicalScopes) : undefined))
+    : undefined;
+  const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
+    ? await measureCodeMapIndexStage("php_lexical_ast", () => extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, {
+        ...lexicalOptions, ...(fileStaticReturns ? { fileStaticReturns } : {}),
+      }))
+    : undefined;
   let phpBaselineAncestorScopes: Awaited<ReturnType<typeof extractPhpLexicalScopes>> | undefined;
-  if (input.providerId === "scip-php" && input.baselineContext && phpLexicalScopes) {
+  if (input.providerId === "scip-php" && input.baselineContext && (phpLexicalScopes || phpSyntaxOnlyScopes)) {
     const { classPathByKey, ancestorsByClassKey, virtualDocClassKeys } = phpBaselineClassIndex(input.baselineContext);
     const visitedClasses = new Set<string>();
     const ancestorPaths = new Set<string>();
     let frontier: string[] = [];
-    for (const scopes of phpLexicalScopes.values()) {
+    for (const scopes of phpLexicalScopes?.values() ?? []) {
       for (const scope of scopes) {
         for (const ancestor of scope.ancestors ?? []) {
           frontier.push(ancestor.className.toLowerCase());
@@ -260,6 +302,15 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
             const key = call.className.replace(/^\\+/, "").toLowerCase();
             if (virtualDocClassKeys.has(key)) frontier.push(key);
           }
+        }
+      }
+    }
+    for (const scopes of phpSyntaxOnlyScopes?.values() ?? []) {
+      for (const scope of scopes) {
+        if (scope.type !== "file") continue;
+        for (const call of scope.calls ?? []) {
+          const key = call.className.replace(/^\\+/, "").toLowerCase();
+          if (classPathByKey.has(key)) frontier.push(key);
         }
       }
     }
@@ -284,19 +335,6 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
         () => extractPhpLexicalScopes(input.request.rootPath, [...ancestorPaths].sort(), { strict: false }));
     }
   }
-  const syntaxOnlyPaths = input.providerId === "scip-php"
-    ? (input.discoveredPhpPaths ?? input.eligiblePhpPaths ?? []).filter((path) =>
-        path.toLowerCase().endsWith(".php") && !path.toLowerCase().endsWith(".blade.php")
-        && !nativeSet.has(path) && !isCodeMapPathExcluded(path, input.request.excludedPaths))
-    : [];
-  // Reuse native factory signatures, never reparse the entire native set.
-  const fileStaticReturns = phpLexicalScopes && syntaxOnlyPaths.length
-    ? phpFileStaticReturnContext(phpLexicalScopes) : undefined;
-  const phpSyntaxOnlyScopes = syntaxOnlyPaths.length
-    ? await measureCodeMapIndexStage("php_lexical_ast", () => extractPhpLexicalScopes(input.request.rootPath, syntaxOnlyPaths, {
-        ...lexicalOptions, ...(fileStaticReturns ? { fileStaticReturns } : {}),
-      }))
-    : undefined;
   if (failures.length) {
     const failed = new Set(failures.map(item => item.path));
     // Do not publish definitions or call evidence originating in failed documents.

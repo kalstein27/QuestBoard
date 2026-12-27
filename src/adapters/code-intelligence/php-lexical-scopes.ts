@@ -1,8 +1,18 @@
 import { spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ScipPhpLexicalScope, ScipPhpTypedMethodCall } from "./scip-normalizer.js";
+
+export const PHP_DECLARATION_CACHE_SCHEMA_VERSION = 1;
+const MAX_DECLARATION_CACHE_BYTES = 64 * 1024 * 1024;
+
+export interface PhpDeclarationCacheOptions {
+  readPath?: string;
+  writePath?: string;
+  dropPaths?: readonly string[];
+}
 
 const MAX_INPUT_BYTES = 1024 * 1024;
 const MAX_RESULT_BYTES = 32 * 1024 * 1024;
@@ -370,10 +380,124 @@ export function phpFileStaticReturnContext(scopes: ReadonlyMap<string, readonly 
   return Object.fromEntries([...returns].filter((entry): entry is [string, string] => entry[1] !== null));
 }
 
+interface StoredPhpDeclarationCache {
+  schemaVersion: number;
+  files: Record<string, unknown>;
+}
+
+function readStoredPhpDeclarationCache(cachePath: string): StoredPhpDeclarationCache | undefined {
+  try {
+    if (!existsSync(cachePath)) return undefined;
+    const stat = statSync(cachePath);
+    if (!stat.isFile() || stat.size > MAX_DECLARATION_CACHE_BYTES) return undefined;
+    const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schemaVersion !== PHP_DECLARATION_CACHE_SCHEMA_VERSION) return undefined;
+    if (!obj.files || typeof obj.files !== "object" || Array.isArray(obj.files)) return undefined;
+    return {
+      schemaVersion: PHP_DECLARATION_CACHE_SCHEMA_VERSION,
+      files: obj.files as Record<string, unknown>,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Validates that a persisted PHP declaration cache covers all untouched baseline native files. */
+export function inspectPhpDeclarationCache(
+  cachePath: string,
+  requiredPaths: ReadonlySet<string>,
+  validUntouchedPaths: ReadonlySet<string>,
+): { ok: true; stalePaths: string[] } | { ok: false; reason: "missing_or_invalid" | "incomplete" } {
+  const cache = readStoredPhpDeclarationCache(cachePath);
+  if (!cache) return { ok: false, reason: "missing_or_invalid" };
+  for (const required of requiredPaths) {
+    if (!Object.hasOwn(cache.files, required)) {
+      return { ok: false, reason: "incomplete" };
+    }
+  }
+  const stalePaths: string[] = [];
+  for (const cachedPath of Object.keys(cache.files)) {
+    if (!validUntouchedPaths.has(cachedPath)) {
+      stalePaths.push(cachedPath);
+    }
+  }
+  return { ok: true, stalePaths };
+}
+
+/** Removes deleted/stale paths from php-declarations.json atomically when no native files were reparsed. */
+export function prunePhpDeclarationCache(cachePath: string, dropPaths: ReadonlySet<string>): void {
+  if (dropPaths.size === 0 || !existsSync(cachePath)) return;
+  const cache = readStoredPhpDeclarationCache(cachePath);
+  if (!cache) {
+    rmSync(cachePath, { force: true });
+    return;
+  }
+  let changed = false;
+  for (const path of dropPaths) {
+    if (Object.hasOwn(cache.files, path)) {
+      delete cache.files[path];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  const tempPath = `${cachePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tempPath, JSON.stringify(cache), { flag: "wx", mode: 0o600 });
+    renameSync(tempPath, cachePath);
+  } catch {
+    rmSync(tempPath, { force: true });
+    rmSync(cachePath, { force: true });
+  }
+}
+
+/** Extracts unique static factory return signatures from a declaration cache for syntax-only PHP files. */
+export function phpFileStaticReturnContextFromDeclarationCache(
+  cachePath: string,
+  dropPaths?: ReadonlySet<string>,
+): Record<string, string> | undefined {
+  const cache = readStoredPhpDeclarationCache(cachePath);
+  if (!cache) return undefined;
+  const classes = new Map<string, number>();
+  const returns = new Map<string, string | null>();
+  for (const [path, rawEntry] of Object.entries(cache.files)) {
+    if (dropPaths?.has(path)) continue;
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+    const classesList = (rawEntry as { c?: unknown }).c;
+    if (!Array.isArray(classesList)) continue;
+    for (const rawCls of classesList) {
+      if (!rawCls || typeof rawCls !== "object" || Array.isArray(rawCls)) continue;
+      const cls = rawCls as { k?: unknown };
+      if (typeof cls.k !== "string" || !cls.k) continue;
+      classes.set(cls.k, (classes.get(cls.k) ?? 0) + 1);
+    }
+  }
+  for (const [path, rawEntry] of Object.entries(cache.files)) {
+    if (dropPaths?.has(path)) continue;
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+    const classesList = (rawEntry as { c?: unknown }).c;
+    if (!Array.isArray(classesList)) continue;
+    for (const rawCls of classesList) {
+      if (!rawCls || typeof rawCls !== "object" || Array.isArray(rawCls)) continue;
+      const cls = rawCls as { k?: unknown; m?: unknown };
+      if (typeof cls.k !== "string" || !cls.k || classes.get(cls.k) !== 1 || !Array.isArray(cls.m)) continue;
+      for (const rawMethod of cls.m) {
+        if (!Array.isArray(rawMethod) || typeof rawMethod[0] !== "string") continue;
+        const key = `${cls.k}::${rawMethod[0]}`;
+        const fileReturn = typeof rawMethod[4] === "string" && rawMethod[4] ? rawMethod[4] : null;
+        returns.set(key, returns.has(key) ? null : fileReturn);
+      }
+    }
+  }
+  return Object.fromEntries([...returns].filter((entry): entry is [string, string] => entry[1] !== null));
+}
+
 interface PhpLexicalOptions {
   phpExecutable?: string;
   timeoutMs?: number;
   fileStaticReturns?: Readonly<Record<string, string>>;
+  declarationCache?: PhpDeclarationCacheOptions;
   strict?: boolean;
   onFailures?: (failures: readonly PhpParseFailure[]) => void;
 }
@@ -390,11 +514,23 @@ export async function extractPhpLexicalScopes(
   const paths = [...new Set(documentPaths.filter((path) => path.toLowerCase().endsWith(".php")))];
   if (!paths.length) return new Map();
   if (paths.length > 10000) throw new Error("SCIP PHP lexical document count exceeds cap");
-  const originalPayload = JSON.stringify(paths);
-  const contextPayload = options.fileStaticReturns && Object.keys(options.fileStaticReturns).length
-    ? JSON.stringify({ paths, fileStaticReturns: options.fileStaticReturns }) : originalPayload;
-  // Optional factory context must not invalidate an otherwise supported index.
-  const payload = Buffer.byteLength(contextPayload) <= MAX_INPUT_BYTES ? contextPayload : originalPayload;
+  const hasFileStaticReturns = Boolean(options.fileStaticReturns && Object.keys(options.fileStaticReturns).length);
+  const hasDeclarationCache = Boolean(
+    options.declarationCache && (options.declarationCache.readPath || options.declarationCache.writePath),
+  );
+  const basePayload = hasDeclarationCache
+    ? JSON.stringify({ paths, declarationCache: options.declarationCache })
+    : JSON.stringify(paths);
+  const contextPayload = hasFileStaticReturns
+    ? JSON.stringify({
+        paths,
+        fileStaticReturns: options.fileStaticReturns,
+        ...(hasDeclarationCache ? { declarationCache: options.declarationCache } : {}),
+      })
+    : basePayload;
+  // Optional factory context must not invalidate an otherwise supported index,
+  // but an explicit declaration cache is required for incremental parity.
+  const payload = Buffer.byteLength(contextPayload) <= MAX_INPUT_BYTES ? contextPayload : basePayload;
   if (Buffer.byteLength(payload) > MAX_INPUT_BYTES) throw new Error("SCIP PHP lexical input exceeds cap");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 180_000) {

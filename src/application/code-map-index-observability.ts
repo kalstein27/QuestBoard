@@ -31,6 +31,7 @@ export type CodeMapIncrementalDecisionReason =
   | "external_executable_without_selection"
   | "reparse_limit_exceeded"
   | "incremental_indexer_failed"
+  | "declaration_cache_missing"
   | "provider_not_supported"
   | "file_limit_exceeded";
 
