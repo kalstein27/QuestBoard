@@ -5,7 +5,7 @@
 - AGENTS.md, docs/QUESTBOARD-PROJECT-PLAN.ko.md, docs/architecture/FOUNDATION.md, docs/AGENT-ONBOARDING.md 준수. 불필요한 작업을 만들지 말고 실제 반례와 측정으로 판단.
 - 다음 채팅에서 @C2CT agent_bootstrap(projectId: questboard) 후 현재 저장소 상태/QuestBoard resume 재확인. 작업 범위에 맞는 새 lane 획득, 종료 시 정확한 lease 해제. 기존 변경 절대 초기화/덮어쓰기 금지.
 - 커밋·푸시·배포·운영 재색인은 별도 사용자 승인 없이는 금지. 실제 calls와 가능한 dispatch 후보를 분리. 검증된 raw calls 정확성 보존.
-- QuestBoard managed MCP: kalstein27-questboard-6d63c537be; 보드 projectId e8177421-e1d9-4552-9569-4819a0ac981d; master task a89f2d93-2be3-4533-b375-db029475a421. 확인한 resume revision 25. checkpoint에 now/next/근거와 미검증 사항 기록. 기존 완료 작업 반복 금지.
+- QuestBoard managed MCP: `<QUESTBOARD_MANAGED_MCP_ID>`; 보드 projectId `<PROJECT_ID>`; master task `<TASK_ID>`. 확인한 resume revision 25. checkpoint에 now/next/근거와 미검증 사항 기록. 기존 완료 작업 반복 금지.
 
 ## 실제 최신 작업 상태 (인수인계 작성 시 확인)
 - 로컬 QuestBoard 저장소 기준 HEAD/origin/main 일치, ahead 0 behind 0, staged 0. 마지막 확인된 managed 배포도 동일 커밋, health HTTP 200.

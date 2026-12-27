@@ -51,7 +51,7 @@ export const DEFAULT_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS = 20_000;
 export const MIN_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS = 1_000;
 export const MAX_SOURCEKIT_LOCAL_DEF_TIMEOUT_MS = 300_000;
 const PROVENANCE = [{ providerId: PROVIDER_ID, fidelity: "semantic-call" as const, freshness: "fresh" as const }];
-// TouchPilot's ContentView.swift exceeds 512 KiB while remaining under 768 KiB.
+// Large SwiftUI view files can exceed 512 KiB while remaining under 768 KiB.
 const DEFAULT_MAX_SWIFT_FILE_BYTES = DEFAULT_SOURCEKIT_MAX_FILE_KIB * 1024;
 type SwiftSource = { lines: string[]; declarations: readonly { name: string; line: number; column: number }[] };
 

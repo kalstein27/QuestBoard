@@ -33,4 +33,4 @@ For each hot operation, trace input → state/owner → compute/DB/IO → serial
 3. MCP/SQLite Task Resume and graph retrieval/payload under concurrency.
 4. Code Map isolated indexing, snapshot/IPC memory and fallback behavior.
 
-Order may change if concrete evidence shows a higher-impact blocker. TouchPilot-specific BLE/video/FPS/radio and MainActor rules do not transfer literally; the equivalent QuestBoard owner is the browser main thread, Node daemon event loop, database transaction or isolated Code Map worker.
+Order may change if concrete evidence shows a higher-impact blocker. External app-specific mobile/UI-thread rules do not transfer literally; the equivalent QuestBoard owner is the browser main thread, Node daemon event loop, database transaction or isolated Code Map worker.

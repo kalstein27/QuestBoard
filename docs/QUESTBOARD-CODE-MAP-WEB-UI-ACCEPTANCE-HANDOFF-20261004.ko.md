@@ -4,8 +4,8 @@
 날짜: 2026-10-04
 기준 branch: `main`
 기준 HEAD: `0efe7050b22be2d56cfd90771ae7ef3e7e97de96`
-QuestBoard project id: `350d266c-a8f6-4235-926f-e403f4c125b3`
-Managed MCP: `kalstein27-questboard-6d63c537be`
+QuestBoard project id: `<PROJECT_ID>`
+Managed MCP: `<QUESTBOARD_MANAGED_MCP_ID>`
 
 ## Goal
 

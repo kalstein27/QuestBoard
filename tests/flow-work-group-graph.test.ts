@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AddressInfo } from "node:net";
-import { DatabaseSync, backup } from "node:sqlite";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   createQuestBoardHttpServer,
   createQuestBoardMcpHandler,
@@ -134,61 +130,5 @@ test("oversized group graphs fail explicitly on service, MCP, and HTTP without p
   } finally {
     if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     repo.close();
-  }
-});
-
-const liveDbPath = process.env.QUESTBOARD_FLOW_GROUP_LIVE_DB;
-test("opt-in live TouchPilot group: snapshot read-only DB and verify MCP/HTTP equivalence", {
-  skip: !liveDbPath,
-}, async () => {
-  if (!liveDbPath) return;
-  const dir = await mkdtemp(join(tmpdir(), "questboard-flow-verify-"));
-  const source = new DatabaseSync(liveDbPath, { readOnly: true });
-  try {
-    // All migrations and test connections run against the isolated backup, not the live DB.
-    await backup(source, join(dir, "snapshot.sqlite"));
-    const repo = new SqliteQuestBoardRepository(join(dir, "snapshot.sqlite"));
-    const service = new QuestBoardService(repo);
-    const server = createQuestBoardHttpServer(service);
-    try {
-      const groupId = "2d0b6fb5-fa5b-450b-bf76-b49adef9248f";
-      const before = service.getFlowWorkGroup(groupId);
-      const handler = createQuestBoardMcpHandler(service);
-      const mcp = handler.handle({
-        jsonrpc: "2.0", id: 10, method: "tools/call",
-        params: { name: toolName, arguments: { groupId } },
-      }) as { result: { isError?: boolean; structuredContent: FlowWorkGroupGraph } };
-      assert.equal(mcp.result.isError, undefined);
-      const graph = mcp.result.structuredContent;
-      assert.equal(graph.group.id, groupId);
-      assert.equal(graph.nodes.length, 7);
-      assert.equal(graph.items.length, 8);
-      assert.equal(graph.itemLinks.length, 7);
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/flow-work-groups/${groupId}/graph`);
-      assert.equal(response.status, 200);
-      assert.deepEqual(await response.json(), graph);
-      assert.deepEqual(service.getFlowWorkGroup(groupId), before);
-      const itemById = new Map(graph.items.map((item) => [item.id, item]));
-      const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
-      const edges = graph.itemLinks.map((link) => {
-        const item = itemById.get(link.fromItemId);
-        assert.ok(item, "Every outgoing link must retain its source Item");
-        const from = nodeById.get(item.nodeId)?.title;
-        const to = nodeById.get(link.toNodeId)?.title;
-        assert.ok(from && to, "All 7 real TouchPilot links must resolve inside the group");
-        return { from, via: item.title, to, label: link.label, kind: link.kind };
-      });
-      assert.ok(edges.some((edge) => edge.from.startsWith("Mac") && edge.to.startsWith("③")));
-      assert.ok(edges.some((edge) => edge.label.startsWith("WA 성공") && edge.to.startsWith("⑤")));
-      assert.ok(edges.some((edge) => edge.label.startsWith("WA 실패") && edge.to.startsWith("⑤")));
-      console.log("TOUCHPILOT_FLOW_EDGES " + JSON.stringify({ group: graph.group.title, goal: graph.group.goal, edges }));
-    } finally {
-      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
-      repo.close();
-    }
-  } finally {
-    source.close();
-    await rm(dir, { recursive: true, force: true });
   }
 });

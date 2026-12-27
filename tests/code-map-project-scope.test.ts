@@ -104,7 +104,7 @@ test("agent may save project scope without implicitly running a refresh", async 
   const repo = new SqliteQuestBoardRepository();
   try {
     const service = new QuestBoardService(repo);
-    const project = service.createProject({ name: "TouchPilot" }, actor);
+    const project = service.createProject({ name: "SampleApp" }, actor);
     const result = executeQuestBoardAgentTool({ service },
       "questboard_set_code_map_excluded_paths", {
         projectId: project.id, excludedPaths: ["Labs/**", "docs/evidence/**"], actor,
