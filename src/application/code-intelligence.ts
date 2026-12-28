@@ -265,6 +265,32 @@ export interface CodeIntelligenceCapabilities {
   callTrace: boolean;
 }
 
+export interface CodeMapBucketIncrementalBaseline {
+  readonly storageRoot: string;
+  readonly generation: number;
+  readonly schemaVersion: CodeGraphSnapshot["schemaVersion"];
+  readonly coverage?: CodeGraphCoverage;
+  readonly providerRuns?: readonly CodeProviderRunEvidence[];
+  readonly findReverseCallerPaths: (targetPaths: readonly string[]) => string[];
+  readonly listUntouchedNativePhpPaths: (dropPaths: ReadonlySet<string>) => Set<string>;
+}
+
+export interface CodeMapBucketIncrementalResult {
+  readonly dropPaths: readonly string[];
+  readonly updatedBuckets: readonly {
+    readonly path: string;
+    readonly nodes: readonly CodeNode[];
+    readonly relations: readonly CodeRelation[];
+  }[];
+  readonly externalNodesAddOrReplace?: readonly CodeNode[];
+  readonly externalNodesRemoveIds?: readonly string[];
+  readonly indexedAt: string;
+  readonly coverage?: CodeGraphCoverage;
+  readonly providerRuns?: readonly CodeProviderRunEvidence[];
+  readonly unresolvedPhpMethodCalls?: readonly { name: string; count: number }[];
+  readonly providerId?: string;
+}
+
 /**
  * Vendor-neutral application port for code intelligence backends.
  *
@@ -286,6 +312,12 @@ export interface CodeIntelligenceProvider {
     baseline: CodeGraphSnapshot,
     changes: readonly CodeFileChange[],
   ): Promise<CodeGraphSnapshot | null>;
+  /** Optional O(changed files) bucket-delta incremental pass without loading full snapshot.json. */
+  indexIncrementalBucketDelta?(
+    request: CodeIndexRequest,
+    baseline: CodeMapBucketIncrementalBaseline,
+    changes: readonly CodeFileChange[],
+  ): Promise<CodeMapBucketIncrementalResult | null>;
   /** Optional cheap readiness summary for get_code_map_status (no external process spawns). */
   describeIncrementalReadiness?(rootPath: string): { ready: boolean; reason: string };
 }

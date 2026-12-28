@@ -813,4 +813,29 @@ export class CompositeCodeIntelligenceProvider implements CodeIntelligenceProvid
     if (this.#providers.length !== 1 || !this.#providers[0]?.indexIncremental) return null;
     return this.#providers[0].indexIncremental(request, baseline, changes);
   }
+
+  async indexIncrementalBucketDelta(
+    request: CodeIndexRequest,
+    baseline: import("./code-intelligence.js").CodeMapBucketIncrementalBaseline,
+    changes: readonly import("./code-intelligence.js").CodeFileChange[],
+  ): Promise<import("./code-intelligence.js").CodeMapBucketIncrementalResult | null> {
+    if (changes.length === 0) return null;
+    if (changes.some(({ path }) => path.split("/").pop()?.toLowerCase() === "questboard-code-map.json")) {
+      return null;
+    }
+    // Find the single provider whose language owns every changed file and implements bucket-delta.
+    const changedLanguages = new Set(changes.map((c) => inferCodeLanguageFromPath(c.path)?.toLowerCase() ?? "unknown"));
+    if (changedLanguages.size !== 1) return null;
+    const onlyLanguage = [...changedLanguages][0]!;
+    const matchingProviders = this.#providers.filter((p) => p.languages?.includes(onlyLanguage));
+    if (matchingProviders.length !== 1) return null;
+    const provider = matchingProviders[0]!;
+    const providerId = provider.providerId?.trim() || "";
+    if (!provider.indexIncrementalBucketDelta || isProviderGlobalConfigChange(providerId, changes)) {
+      return null;
+    }
+    const prevProv = baseline.coverage?.providers.find((entry) => entry.providerId === providerId);
+    if (!prevProv || prevProv.status !== "fresh") return null;
+    return provider.indexIncrementalBucketDelta(request, baseline, changes);
+  }
 }

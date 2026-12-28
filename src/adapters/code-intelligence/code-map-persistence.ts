@@ -16,6 +16,9 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
+  CodeMapBucketDeltaCommitResult,
+  CodeMapBucketDeltaInput,
+  CodeMapBucketSnapshotMeta,
   CodeMapPersistedSnapshotStore,
   CodeMapRefreshJobReceipt,
   CodeMapSourceStateProvider,
@@ -31,6 +34,14 @@ import {
 import { isCodeMapPathExcluded } from "../../application/code-map-path-scope.js";
 import { snapshotSizeError } from "../../application/code-map-resource-error.js";
 import type { CodeMapSnapshotSize } from "../../application/code-map-persistence.js";
+import {
+  SqliteCodeMapBucketStore,
+  discardStagedCodeMapBucketDelta,
+  projectSnapshotSqlitePath,
+  publishStagedCodeMapBucketDelta,
+  stagedBucketDeltaPath,
+  stagedBucketSqlitePath,
+} from "./code-map-sqlite-store.js";
 
 // Bounded configurable limit for large code snapshots.
 function maxSnapshotBytes(): number {
@@ -134,15 +145,29 @@ export function stageCodeMapSnapshot(storageRoot: string, projectId: string, tok
       stagedSnapshotMetaPath(storageRoot, projectId, token),
       buildSnapshotMetadata(snapshot, stagedToken),
     );
+    try {
+      const stagedSqlite = stagedBucketSqlitePath(storageRoot, projectId, token);
+      new SqliteCodeMapBucketStore(storageRoot).saveFullToPath(stagedSqlite, projectId, snapshot, stagedToken, true);
+    } catch {
+      // Bucket SQLite mirror is an accelerator; snapshot.json remains authoritative.
+    }
   }
 }
 
 /** Called synchronously by the parent only after the trusted root/scope fence. */
 export function publishStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
+  const deltaPath = stagedBucketDeltaPath(storageRoot, projectId, token);
+  if (existsSync(deltaPath)) {
+    publishStagedCodeMapBucketDelta(storageRoot, projectId, token);
+    rmSync(projectSnapshotMetaPath(storageRoot, projectId), { force: true });
+    return;
+  }
   const stagedPath = stagedSnapshotPath(storageRoot, projectId, token);
   const livePath = projectSnapshotPath(storageRoot, projectId);
   const stagedMetaPath = stagedSnapshotMetaPath(storageRoot, projectId, token);
   const liveMetaPath = projectSnapshotMetaPath(storageRoot, projectId);
+  const stagedSqlite = stagedBucketSqlitePath(storageRoot, projectId, token);
+  const liveSqlite = projectSnapshotSqlitePath(storageRoot, projectId);
   renameSync(stagedPath, livePath);
   const liveToken = fileRevisionToken(livePath);
   if (liveToken && existsSync(stagedMetaPath)) {
@@ -158,11 +183,29 @@ export function publishStagedCodeMapSnapshot(storageRoot: string, projectId: str
     rmSync(stagedMetaPath, { force: true });
     rmSync(liveMetaPath, { force: true });
   }
+  if (liveToken && existsSync(stagedSqlite)) {
+    try {
+      mkdirSync(dirname(liveSqlite), { recursive: true });
+      rmSync(`${liveSqlite}-wal`, { force: true });
+      rmSync(`${liveSqlite}-shm`, { force: true });
+      renameSync(stagedSqlite, liveSqlite);
+      new SqliteCodeMapBucketStore(storageRoot).updateLegacyJsonRevisionToken(projectId, liveToken);
+    } catch {
+      rmSync(stagedSqlite, { force: true });
+      rmSync(`${stagedSqlite}-wal`, { force: true });
+      rmSync(`${stagedSqlite}-shm`, { force: true });
+    }
+  } else {
+    rmSync(stagedSqlite, { force: true });
+    rmSync(`${stagedSqlite}-wal`, { force: true });
+    rmSync(`${stagedSqlite}-shm`, { force: true });
+  }
 }
 
 export function discardStagedCodeMapSnapshot(storageRoot: string, projectId: string, token: string): void {
   const path = stagedSnapshotPath(storageRoot, projectId, token);
   const metaPath = stagedSnapshotMetaPath(storageRoot, projectId, token);
+  const stagedSqlite = stagedBucketSqlitePath(storageRoot, projectId, token);
   // The isolated parent retries discard on child close, including after a
   // timeout. Both names belong exclusively to this publication token.
   try {
@@ -170,6 +213,10 @@ export function discardStagedCodeMapSnapshot(storageRoot: string, projectId: str
   } finally {
     rmSync(path + ".tmp", { force: true });
     rmSync(metaPath, { force: true });
+    rmSync(stagedSqlite, { force: true });
+    rmSync(`${stagedSqlite}-wal`, { force: true });
+    rmSync(`${stagedSqlite}-shm`, { force: true });
+    discardStagedCodeMapBucketDelta(storageRoot, projectId, token);
   }
 }
 
@@ -280,27 +327,70 @@ export function assertCodeMapStorageRootOutsideProject(storageRoot: string, proj
 }
 
 export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersistedSnapshotStore {
+  readonly storageRoot: string;
   readonly #storageRoot: string;
+  readonly #buckets: SqliteCodeMapBucketStore;
 
   constructor(storageRoot: string) {
     if (!storageRoot.trim()) throw new TypeError("Code Map snapshot storage root must not be empty");
     this.#storageRoot = resolve(storageRoot);
+    this.storageRoot = this.#storageRoot;
+    this.#buckets = new SqliteCodeMapBucketStore(this.#storageRoot);
+  }
+
+  readBucketMeta(projectId: string): CodeMapBucketSnapshotMeta | undefined {
+    if (!this.#isSqliteAuthoritative(projectId)) return undefined;
+    return this.#buckets.readMeta(projectId);
+  }
+
+  findReverseCallerPaths(projectId: string, targetPaths: readonly string[]): string[] {
+    if (!this.#isSqliteAuthoritative(projectId)) return [];
+    return this.#buckets.findReverseCallerPaths(projectId, targetPaths);
+  }
+
+  listUntouchedNativePhpPaths(projectId: string, dropPaths: ReadonlySet<string>): Set<string> {
+    if (!this.#isSqliteAuthoritative(projectId)) return new Set();
+    return this.#buckets.listUntouchedNativePhpPaths(projectId, dropPaths);
+  }
+
+  commitBucketDelta(projectId: string, delta: CodeMapBucketDeltaInput): CodeMapBucketDeltaCommitResult {
+    const result = this.#buckets.applyBucketDelta(projectId, delta);
+    rmSync(projectSnapshotMetaPath(this.#storageRoot, projectId), { force: true });
+    return result;
+  }
+
+  #isSqliteAuthoritative(projectId: string): boolean {
+    const meta = this.#buckets.readMeta(projectId);
+    if (!meta) return false;
+    const liveJsonToken = fileRevisionToken(projectSnapshotPath(this.#storageRoot, projectId));
+    // If legacy snapshot.json exists and was modified out-of-band after sqlite recorded its token,
+    // snapshot.json takes precedence (preserves tamper/oversize tests and external recovery).
+    if (liveJsonToken && meta.legacyJsonRevisionToken !== liveJsonToken) return false;
+    return true;
   }
 
   revisionToken(projectId: string): string | undefined {
+    if (this.#isSqliteAuthoritative(projectId)) {
+      const sqliteToken = this.#buckets.revisionToken(projectId);
+      if (sqliteToken) return sqliteToken;
+    }
     return fileRevisionToken(projectSnapshotPath(this.#storageRoot, projectId));
   }
 
   loadMetadata(projectId: string): PersistedCodeMapSnapshotMetadata | undefined {
-    const liveToken = this.revisionToken(projectId);
-    if (!liveToken) return undefined;
+    const liveJsonToken = fileRevisionToken(projectSnapshotPath(this.#storageRoot, projectId));
+    if (this.#isSqliteAuthoritative(projectId)) {
+      const sqliteMeta = this.#buckets.loadMetadata(projectId, liveJsonToken);
+      if (sqliteMeta) return sqliteMeta;
+    }
+    if (!liveJsonToken) return undefined;
     const metaPath = projectSnapshotMetaPath(this.#storageRoot, projectId);
     try {
       if (!existsSync(metaPath)) return undefined;
       const stat = statSync(metaPath);
       if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return undefined;
       const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<PersistedCodeMapSnapshotMetadata> | null;
-      if (!parsed || typeof parsed !== "object" || parsed.snapshotRevisionToken !== liveToken) {
+      if (!parsed || typeof parsed !== "object" || parsed.snapshotRevisionToken !== liveJsonToken) {
         return undefined;
       }
       return parsed as PersistedCodeMapSnapshotMetadata;
@@ -311,6 +401,14 @@ export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersisted
 
   load(projectId: string): unknown | undefined {
     const path = projectSnapshotPath(this.#storageRoot, projectId);
+    if (this.#isSqliteAuthoritative(projectId)) {
+      const meta = this.#buckets.readMeta(projectId);
+      // When SQLite holds a newer incremental generation (merkle-v1) or snapshot.json is absent,
+      // reconstruct the exact envelope from SQLite buckets.
+      if (meta && (meta.digestAlgorithm === "merkle-v1" || !existsSync(path))) {
+        return this.#buckets.loadFullEnvelope(projectId);
+      }
+    }
     if (!existsSync(path)) return undefined;
     const metadata = statSync(path);
     if (!metadata.isFile()) throw new Error("Persisted Code Map snapshot is not a regular file");
@@ -377,6 +475,11 @@ export class FileSystemCodeMapPersistedSnapshotStore implements CodeMapPersisted
         projectSnapshotMetaPath(this.#storageRoot, projectId),
         buildSnapshotMetadata(snapshot, liveToken),
       );
+      try {
+        this.#buckets.saveFull(projectId, snapshot, liveToken);
+      } catch {
+        // Bucket SQLite mirror is an accelerator; snapshot.json remains authoritative on mirror failure.
+      }
     }
   }
 }

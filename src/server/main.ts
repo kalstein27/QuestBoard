@@ -16,7 +16,11 @@ import { SqliteQuestBoardRepository } from "../storage/sqlite/sqlite-quest-board
 import { createConfiguredCodeMapRuntime, withManagedServiceCodeMapDefault } from "./code-map-config.js";
 import { pinQuestBoardDaemonIdentity, QUESTBOARD_DAEMON_PROTOCOL } from "./daemon-identity.js";
 import { createIsolatedCodeMapReadExecutor } from "./code-map-isolated-read.js";
-import { createIsolatedCodeMapRefreshExecutor } from "./code-map-isolated-refresh.js";
+import {
+  createIsolatedCodeMapRefreshExecutor,
+  resolveIsolatedRefreshIdleTimeoutMs,
+  stopIsolatedCodeMapRefreshWorkers,
+} from "./code-map-isolated-refresh.js";
 import { startQuestBoardHttpRuntime } from "./runtime.js";
 import { attachSupervisorChild, SupervisorRequestGate } from "./daemon-supervised-child.js";
 import { rejectOrdinaryDaemonDuringUpdate, verifyExistingUpdateDatabase } from "./daemon-update-storage.js";
@@ -73,7 +77,9 @@ if (autoCodeMap) service.setProjectChangeListener(project => autoCodeMap.project
 // APIs unchanged and allow an explicit opt-out during phased rollout.
 if (codeMapRuntime.service && codeMapEnv.QUESTBOARD_CODE_MAP_ISOLATED_REFRESH !== "0") {
   codeMapRuntime.service.setIsolatedRefreshExecutor(
-    createIsolatedCodeMapRefreshExecutor(codeMapEnv),
+    createIsolatedCodeMapRefreshExecutor(codeMapEnv, {
+      idleTimeoutMs: resolveIsolatedRefreshIdleTimeoutMs(codeMapEnv, 180_000),
+    }),
   );
 }
 if (codeMapRuntime.service && codeMapEnv.QUESTBOARD_CODE_MAP_ISOLATED_READ !== "0") {
@@ -169,6 +175,7 @@ async function shutdown(): Promise<void> {
     if (managedHealthRuntime) await managedHealthRuntime.close();
   } finally {
     await httpRuntime.close();
+    stopIsolatedCodeMapRefreshWorkers();
     stopIsolatedCodeMapReadWorkers();
     repository.close();
   }

@@ -68,15 +68,55 @@ Calling `questboard_refresh_code_map` (or `POST /projects/:id/code-map/refresh`)
    - Set `QUESTBOARD_PHP_EXECUTABLE` in the daemon environment if `php` is not on the default `PATH` (for QuestBoard's read-only PHP Parser 5 lexical AST extraction). Enabling CLI OPcache (`opcache.enable_cli=1` with `opcache.file_cache`) on that PHP binary reduces PHP startup overhead.
    - For the project-local `vendor/bin/scip-php` (`.bat` on Windows), QuestBoard's native bridge (`scripts/questboard-php-scip-native.php`) enables incremental `indexOnly` selection automatically.
    - For a custom external wrapper (`QUESTBOARD_SCIP_PHP_EXECUTABLE`), set `QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION=1` in the daemon launch environment so QuestBoard passes `<files.json>` (`{ "paths": [...], "indexOnly": [...] }`) on incremental refreshes while keeping full refreshes argument-less. Tune `QUESTBOARD_SCIP_PHP_INCREMENTAL_MAX_FILES` (1–2000, default `50`) and `QUESTBOARD_CODE_MAP_MAX_SNAPSHOT_MIB` (16–2048, default `128`) as needed for large repositories.
-2. **QuestBoard-side incremental caches (automatic)**:
-   - On full refresh, QuestBoard atomically persists a per-file PHP declaration summary cache (`php-declarations.json`) alongside the SCIP index and a lightweight `snapshot-meta/<hash>.json` sidecar pinned to `snapshot.json`'s live revision token.
+2. **QuestBoard-side low-latency incremental pipeline (automatic)**:
+   - **SQLite file-bucket store + Merkle identity (`snapshot-buckets/<hash>.sqlite`)**: full refreshes automatically mirror the snapshot into a per-file SQLite bucket database (`node:sqlite`, WAL mode) alongside `snapshot.json` and `php-declarations.json`. Subsequent PHP incremental refreshes look up 1-hop reverse callers (`cross_refs`), resolve untouched baseline symbols (`symbol_lookup` / `class_hierarchy`), and commit only the changed file buckets + Merkle `merkle-v1` digest (~10 ms on an 81k-node / 344k-relation repo) without reading or rewriting `snapshot.json`. Any out-of-band edit to `snapshot.json` automatically supersedes `snapshot.sqlite`, and tampered buckets fail closed with `identity_invalid`.
+   - **Persistent isolated refresh worker & OS file watcher**: the daemon retains a warm `--keep-alive` refresh worker per project (`QUESTBOARD_CODE_MAP_REFRESH_WORKER_IDLE_MS`, default `180000`, set `0` to force one-shot fork per refresh) and automatically retires heavy full-refresh workers to keep idle RSS low. Inside resident workers, `DirtyManifestTracker` uses native recursive `fs.watch` (`QUESTBOARD_CODE_MAP_FILE_WATCHER=1|0`, auto-enabled on Windows via `ReadDirectoryChangesW`) to skip full `git ls-files` + `lstat` scans on unchanged or small edits, failing closed to a full scan on `.git`/config changes, new directories, or event overflow.
+   - **Resident PHP AST daemon**: inside isolated workers, `scripts/questboard-php-scip-lexical-scopes.php --daemon` keeps `vendor/autoload.php`, `PhpParser`, and `php-declarations.json` resident in memory for incremental batches (`<= 200` files; override with `QUESTBOARD_CODE_MAP_PHP_AST_DAEMON=1|0`).
    - Unchanged refreshes short-circuit to zero-load `cache-hit` without parsing `snapshot.json`. If `php-declarations.json` is missing (for example, right after upgrading from an older version), the next incremental refresh fails closed before spawning the external indexer (`reason: "declaration_cache_missing"`) and runs one clean full refresh to populate the cache; subsequent refreshes run incrementally with full cross-file return-type and symbol parity.
-3. **External `scip-php` wrapper performance guidelines** (recommended for multi-thousand-file PHP repos):
-   - **Cache `ScipPhp\Types\Types` per file**: in `scip-php`, `DocIndexer` only runs on `indexOnly` files (tens of milliseconds), while `Types::collect(...$projectFiles)` reparses the entire repository on every run unless cached. Store each file's collected `$defs` and `$uppers` entries keyed by `(relativePath, mtime, size)` (invalidating the whole cache when `composer.lock`, exclusions, or the `scip-php` version changes), merge untouched cached entries in sorted path order to preserve duplicate-symbol semantics, and run `Types::collect()` only on added/modified files.
-   - **Avoid per-refresh container cold start and bind-mount I/O**: when `scip-php` can run on the host's native PHP CLI (`php` / `php.exe`), running natively eliminates container startup/teardown, host-to-container file visibility waits, and bind-mount filesystem overhead. If Docker is required, prefer reusing a long-lived container (`docker exec`) over launching `docker run --rm` on every refresh.
-   - **Skip multi-shard orchestration on `indexOnly`**: when `<files.json>` requests an incremental subset, run a single worker without diagnostic sub-shells or a separate merge process and write `index.scip` atomically via temp-file rename.
-4. **Verification**:
-   - Confirm `incrementalIndexing.ready === true` via `questboard_get_code_map_status`.
+3. **Windows Docker-free native PHP setup (eliminating Docker overhead)**:
+   - QuestBoard itself never uses Docker, and `davidrjenni/scip-php` is pure PHP (`nikic/php-parser`). Using native Windows PHP 8.4 instead of Docker eliminates container startup and bind-mount latency completely.
+   - **Enable OPcache + JIT + file cache on Windows PHP CLI**:
+     In `php.ini` (or via CLI flags in a small `.cmd`/`.ps1` wrapper):
+     ```ini
+     zend_extension=php_opcache.dll
+     opcache.enable=1
+     opcache.enable_cli=1
+     opcache.jit=tracing
+     opcache.jit_buffer_size=128M
+     opcache.file_cache=C:\Users\<user>\AppData\Local\Temp\php-opcache
+     opcache.file_cache_only=0
+     opcache.validate_timestamps=1
+     ```
+     Confirm it is active with `php -d opcache.enable_cli=1 -i | findstr /I "opcache.enable_cli jit"`.
+   - **Verify semantic parity against Docker (not raw `index.scip` SHA-256)**:
+     Host Windows PHP and Linux Docker can emit slightly different `index.scip` SHA-256 hashes (for example due to `Metadata.project_root` URI format, path separators, or document ordering) while representing the exact same semantic graph. QuestBoard normalizes Windows backslashes and relative paths automatically (`normalizePhpScipDocumentPaths`). Validate host native PHP by comparing QuestBoard's resulting `nodeCount`, `relationCount`, and sorted node/relation IDs against the Docker baseline rather than comparing raw `index.scip` hashes.
+   - **One-shot native wrapper tips** (when using `QUESTBOARD_SCIP_PHP_EXECUTABLE` + `QUESTBOARD_SCIP_PHP_EXECUTABLE_ACCEPTS_SELECTION=1`):
+     - **Cache `ScipPhp\Types\Types` per file**: in `scip-php`, `DocIndexer` only runs on `indexOnly` files (tens of milliseconds), while `Types::collect(...$projectFiles)` reparses the entire repository unless cached. Store each file's collected `$defs` and `$uppers` entries keyed by `(relativePath, mtime, size)` (invalidating the whole cache when `composer.json`, `composer.lock`, `vendor/composer/installed.php`, exclusions, PHP version, or `scip-php` files change), merge untouched cached entries in sorted path order, and run `Types::collect()` only on added/modified/`indexOnly` files.
+     - **Skip diagnostic sub-shells on `indexOnly`**: when `<files.json>` requests an incremental subset, run a single worker and skip startup commands (`php -v`, `php -r`, etc.).
+     - If you still use Docker bind mounts on Windows, redirect container logs to stderr/log file and stream `index.scip` bytes over stdout so the host wrapper writes `<project>/index.scip` directly without 0.5–1.0s bind-mount visibility lag.
+4. **Sub-100ms incremental mode: optional loopback persistent SCIP PHP RPC worker**:
+   - To eliminate per-refresh `php.exe` startup and `Types` cache deserialization (~1–2.5s) altogether, you can run a local persistent PHP SCIP HTTP worker on loopback and point QuestBoard at it:
+     ```powershell
+     $env:QUESTBOARD_SCIP_PHP_DAEMON_URL = "http://127.0.0.1:4329/index"
+     $env:QUESTBOARD_SCIP_PHP_DAEMON_TOKEN = "<optional-random-shared-secret>"
+     ```
+   - **Security boundary**: QuestBoard strictly enforces `http://` on loopback (`127.0.0.1`, `localhost`, or `[::1]`) with no URL credentials, and sends `Authorization: Bearer <token>` when `QUESTBOARD_SCIP_PHP_DAEMON_TOKEN` is set. If the daemon is unreachable or returns a non-200 response and a fallback `QUESTBOARD_SCIP_PHP_EXECUTABLE` (or project-local `scip-php`) is configured, QuestBoard falls back automatically.
+   - **Worker HTTP contract (`POST /index`)**:
+     - Request (`Content-Type: application/json`):
+       ```json
+       {
+         "projectId": "<questboard-project-id>",
+         "rootPath": "C:\\path\\to\\repo",
+         "mode": "incremental",
+         "paths": ["src/A.php", "src/B.php"],
+         "indexOnly": ["src/A.php"]
+       }
+       ```
+       (`indexOnly` is omitted on `"mode": "full"`.)
+     - Worker behavior: keep `Composer` metadata and per-file `Types` (`$defs`/`$uppers`) warm in RAM (invalidating on `composer.lock`/`installed.php` mtime change); on `"incremental"`, drop deleted paths, re-collect `Types` only for changed/`indexOnly` files, run `DocIndexer` only on `indexOnly` (in-memory protobuf serialization, never touching `<rootPath>/index.scip`), and return the raw protobuf bytes with `200 OK` and `Content-Type: application/octet-stream` (<= 128 MiB).
+     - Combined with QuestBoard's SQLite bucket delta (~10 ms), warm refresh worker (0 ms fork), Windows `fs.watch` dirty tracker (~1 ms), and resident PHP AST daemon (~10 ms), a 1-file PHP incremental refresh executes end-to-end in **~50–100 ms**.
+5. **Verification**:
+   - Confirm `incrementalIndexing.ready === true` via `questboard_get_code_map_status` (reason `"scip_php_daemon_rpc"`, `"project_local_native_bridge"`, or `"external_executable_selection_enabled"`).
    - Run one full refresh and one single-file incremental refresh, then inspect `questboard_get_code_map_refresh_status` (`mode`, `nodeCount`, `relationCount`, `diagnostics.stages`, and `incremental`) to verify exact node/relation count parity and stage latency.
 
 ### Swift semantic indexing: activate, then verify

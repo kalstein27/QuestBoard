@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -499,7 +499,200 @@ interface PhpLexicalOptions {
   fileStaticReturns?: Readonly<Record<string, string>>;
   declarationCache?: PhpDeclarationCacheOptions;
   strict?: boolean;
+  /** Force resident PHP AST daemon on/off (default: auto inside isolated child for <=200 files). */
+  useDaemon?: boolean;
   onFailures?: (failures: readonly PhpParseFailure[]) => void;
+}
+
+const PHP_AST_DAEMON_IDLE_MS = 180_000;
+const MAX_PHP_AST_DAEMONS = 2;
+
+interface ResidentPhpAstDaemon {
+  key: string;
+  child: ChildProcess;
+  busy: boolean;
+  closed: boolean;
+  stderr: string;
+  lineBuffer: string;
+  idleTimer?: ReturnType<typeof setTimeout> | undefined;
+  queue: Array<() => void>;
+}
+
+const activePhpDaemons = new Map<string, ResidentPhpAstDaemon>();
+let phpDaemonExitRegistered = false;
+
+export function stopPhpLexicalScopeDaemons(): void {
+  for (const daemon of activePhpDaemons.values()) {
+    destroyPhpAstDaemon(daemon);
+  }
+  activePhpDaemons.clear();
+}
+
+function destroyPhpAstDaemon(daemon: ResidentPhpAstDaemon): void {
+  daemon.closed = true;
+  clearTimeout(daemon.idleTimer);
+  daemon.idleTimer = undefined;
+  if (activePhpDaemons.get(daemon.key) === daemon) {
+    activePhpDaemons.delete(daemon.key);
+  }
+  try { daemon.child.stdin?.end(); } catch { /* ignore */ }
+  try { if (daemon.child.exitCode === null && !daemon.child.killed) daemon.child.kill("SIGKILL"); } catch { /* ignore */ }
+}
+
+function schedulePhpDaemonIdle(daemon: ResidentPhpAstDaemon): void {
+  clearTimeout(daemon.idleTimer);
+  daemon.child.unref();
+  daemon.idleTimer = setTimeout(() => {
+    if (!daemon.busy) destroyPhpAstDaemon(daemon);
+  }, PHP_AST_DAEMON_IDLE_MS);
+  daemon.idleTimer.unref();
+}
+
+function acquirePhpAstDaemon(executable: string, script: string, canonicalRoot: string): ResidentPhpAstDaemon {
+  const key = JSON.stringify([executable, script, canonicalRoot]);
+  const existing = activePhpDaemons.get(key);
+  if (existing && !existing.closed && existing.child.exitCode === null && !existing.child.killed) {
+    clearTimeout(existing.idleTimer);
+    existing.idleTimer = undefined;
+    existing.child.ref();
+    return existing;
+  }
+  if (existing) destroyPhpAstDaemon(existing);
+  while (activePhpDaemons.size >= MAX_PHP_AST_DAEMONS) {
+    const oldestKey = activePhpDaemons.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = activePhpDaemons.get(oldestKey)!;
+    if (oldest.busy) break;
+    destroyPhpAstDaemon(oldest);
+  }
+  const child = spawn(executable, ["-d", "memory_limit=512M", script, canonicalRoot, "--daemon"], {
+    cwd: canonicalRoot,
+    env: process.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const daemon: ResidentPhpAstDaemon = {
+    key,
+    child,
+    busy: false,
+    closed: false,
+    stderr: "",
+    lineBuffer: "",
+    queue: [],
+  };
+  child.stderr?.on("data", (chunk: Buffer) => {
+    daemon.stderr += chunk.toString("utf8");
+    if (daemon.stderr.length > 2048) daemon.stderr = daemon.stderr.slice(-2048);
+  });
+  child.once("close", () => {
+    daemon.closed = true;
+    clearTimeout(daemon.idleTimer);
+    if (activePhpDaemons.get(key) === daemon) activePhpDaemons.delete(key);
+  });
+  child.stdin?.on("error", () => { /* handled by active request / close */ });
+  activePhpDaemons.set(key, daemon);
+  if (!phpDaemonExitRegistered) {
+    phpDaemonExitRegistered = true;
+    process.once("exit", () => stopPhpLexicalScopeDaemons());
+  }
+  return daemon;
+}
+
+async function runViaPhpAstDaemon(
+  executable: string,
+  script: string,
+  canonicalRoot: string,
+  payload: string,
+  timeoutMs: number,
+): Promise<{ ok: true; result: unknown } | { ok: false; error: string; transportError: boolean }> {
+  const daemon = acquirePhpAstDaemon(executable, script, canonicalRoot);
+  if (daemon.busy) {
+    await new Promise<void>((resolveWait) => daemon.queue.push(resolveWait));
+  }
+  if (daemon.closed || daemon.child.exitCode !== null || daemon.child.killed) {
+    return { ok: false, error: "PHP AST daemon exited before request", transportError: true };
+  }
+  daemon.busy = true;
+  daemon.stderr = "";
+  const release = () => {
+    daemon.busy = false;
+    const next = daemon.queue.shift();
+    if (next) {
+      next();
+    } else if (!daemon.closed && daemon.child.exitCode === null) {
+      schedulePhpDaemonIdle(daemon);
+    }
+  };
+  return await new Promise((resolvePromise) => {
+    let settled = false;
+    let outputBytes = 0;
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: "SCIP PHP AST lexical extraction failed: timeout", transportError: true }, true);
+    }, timeoutMs);
+    timer.unref();
+    const finish = (
+      outcome: { ok: true; result: unknown } | { ok: false; error: string; transportError: boolean },
+      killDaemon = false,
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      daemon.child.stdout?.off("data", onData);
+      daemon.child.off("error", onError);
+      daemon.child.off("close", onClose);
+      if (killDaemon) destroyPhpAstDaemon(daemon);
+      release();
+      resolvePromise(outcome);
+    };
+    const onData = (chunk: Buffer) => {
+      outputBytes += chunk.length;
+      if (outputBytes > MAX_RESULT_BYTES) {
+        finish({ ok: false, error: "SCIP PHP AST lexical extraction failed: output exceeded 32MiB cap", transportError: false }, true);
+        return;
+      }
+      daemon.lineBuffer += chunk.toString("utf8");
+      const newline = daemon.lineBuffer.indexOf("\n");
+      if (newline < 0) return;
+      const line = daemon.lineBuffer.slice(0, newline).trim();
+      daemon.lineBuffer = daemon.lineBuffer.slice(newline + 1);
+      if (!line) return;
+      try {
+        const parsed = JSON.parse(line) as { ok?: boolean; result?: unknown; error?: string };
+        if (parsed.ok === true && parsed.result !== undefined) {
+          finish({ ok: true, result: parsed.result });
+        } else {
+          finish({ ok: false, error: typeof parsed.error === "string" ? parsed.error : "Invalid PHP AST daemon reply", transportError: false });
+        }
+      } catch {
+        finish({ ok: false, error: "Malformed PHP AST daemon JSON frame", transportError: true }, true);
+      }
+    };
+    const onError = (error: Error) => {
+      finish({ ok: false, error: error.message, transportError: true }, true);
+    };
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      finish({
+        ok: false,
+        error: `PHP AST daemon exited (${signal ? `signal ${signal}` : `code ${code}`})${daemon.stderr ? `: ${daemon.stderr.slice(-200)}` : ""}`,
+        transportError: true,
+      }, true);
+    };
+    daemon.child.stdout?.on("data", onData);
+    daemon.child.once("error", onError);
+    daemon.child.once("close", onClose);
+    const wire = payload.replace(/[\r\n]+/g, " ") + "\n";
+    daemon.child.stdin?.write(wire, (error) => {
+      if (error) finish({ ok: false, error: error.message, transportError: true }, true);
+    });
+  });
+}
+
+function shouldUsePhpAstDaemon(options: PhpLexicalOptions, pathCount: number): boolean {
+  if (options.useDaemon !== undefined) return options.useDaemon;
+  const raw = process.env.QUESTBOARD_CODE_MAP_PHP_AST_DAEMON?.trim();
+  if (raw === "1") return true;
+  if (raw === "0") return false;
+  return process.env.QUESTBOARD_CODE_MAP_ISOLATED_CHILD === "1" && pathCount <= 200;
 }
 
 /** Read-only PHP Parser 5 lexical extents. Only explicit, accounted file parse failures can be tolerated. */
@@ -538,6 +731,17 @@ export async function extractPhpLexicalScopes(
   }
   const script = lexicalParserPath();
   const executable = options.phpExecutable ?? process.env.QUESTBOARD_PHP_EXECUTABLE?.trim() ?? "php";
+
+  if (shouldUsePhpAstDaemon(options, paths.length)) {
+    const reply = await runViaPhpAstDaemon(executable, script, canonicalRoot, payload, timeoutMs);
+    if (reply.ok) {
+      return parseResponse(reply.result, new Set(paths), options);
+    }
+    if (!reply.transportError) {
+      throw new Error(`SCIP PHP AST lexical extraction failed: ${reply.error}`);
+    }
+    // Transport/spawn failure in resident mode: fall back cleanly to one-shot invocation.
+  }
 
   return await new Promise((resolvePromise, reject) => {
     const child = spawn(executable, ["-d", "memory_limit=512M", script, canonicalRoot], {

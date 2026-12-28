@@ -1,5 +1,6 @@
 import { accessSync, constants } from "node:fs";
 import { stageCodeMapSnapshot } from "../adapters/code-intelligence/code-map-persistence.js";
+import { stageCodeMapBucketDelta } from "../adapters/code-intelligence/code-map-sqlite-store.js";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { CodeFidelityLevel, CodeGraphSnapshot, CodeIntelligenceProvider } from "../application/code-intelligence.js";
@@ -7,6 +8,7 @@ import { CodeMapProviderRegistry, codeProviderExecutableLabel, type CodeProvider
 import { CompositeCodeIntelligenceProvider } from "../application/composite-code-intelligence-provider.js";
 import { CodeMapService } from "../application/code-map-service.js";
 import type { CodeMapManualRelationReader } from "../application/code-map-augmentation.js";
+import type { CodeMapSourceStateProvider } from "../application/code-map-persistence.js";
 import { FileSystemCodeFileInventory } from "../adapters/code-intelligence/file-inventory.js";
 import {
   DEFAULT_SCIP_PHP_INCREMENTAL_MAX_FILES,
@@ -92,6 +94,12 @@ function withProviderMetadata(
       indexIncremental: (request, baseline, changes) => {
         if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
         return provider.indexIncremental!(request, baseline, changes);
+      },
+    } : {}),
+    ...(provider.indexIncrementalBucketDelta ? {
+      indexIncrementalBucketDelta: (request, baseline, changes) => {
+        if (storageRoot) assertCodeMapStorageRootOutsideProject(storageRoot, request.rootPath);
+        return provider.indexIncrementalBucketDelta!(request, baseline, changes);
       },
     } : {}),
     ...(provider.describeIncrementalReadiness ? {
@@ -540,6 +548,12 @@ function createConfiguredSemanticProvider(
     ...(env.QUESTBOARD_SCIP_PHP_EXECUTABLE?.trim()
       ? { indexerExecutable: env.QUESTBOARD_SCIP_PHP_EXECUTABLE.trim() }
       : {}),
+    ...(env.QUESTBOARD_SCIP_PHP_DAEMON_URL?.trim()
+      ? { daemonUrl: env.QUESTBOARD_SCIP_PHP_DAEMON_URL.trim() }
+      : {}),
+    ...(env.QUESTBOARD_SCIP_PHP_DAEMON_TOKEN?.trim()
+      ? { daemonToken: env.QUESTBOARD_SCIP_PHP_DAEMON_TOKEN.trim() }
+      : {}),
   });
   return withProviderMetadata(provider, providerMetadata(providerId), storageRoot);
 }
@@ -594,7 +608,8 @@ export function findQuestBoardCodeMapExecutable(
 export function createConfiguredCodeMapRuntime(
   env: NodeJS.ProcessEnv = process.env,
   manualRelations?: CodeMapManualRelationReader,
-  publicationToken?: string,
+  publicationToken?: string | (() => string),
+  options?: { sourceStateOverride?: CodeMapSourceStateProvider },
 ): QuestBoardCodeMapRuntime {
   const config = resolveQuestBoardCodeMapConfig(env);
   if (!config) {
@@ -609,11 +624,24 @@ export function createConfiguredCodeMapRuntime(
   }
 
   const persistence = configuredCodeMapPersistence(config, manualRelations);
+  if (options?.sourceStateOverride) {
+    persistence.sourceState = options.sourceStateOverride;
+  }
   if (publicationToken !== undefined) {
+    const resolveToken = typeof publicationToken === "function" ? publicationToken : () => publicationToken;
     const baseStore = persistence.store;
     persistence.store = {
+      storageRoot: config.storageRoot,
       load: projectId => baseStore.load(projectId),
-      save: (projectId, snapshot) => stageCodeMapSnapshot(config.storageRoot, projectId, publicationToken, snapshot),
+      ...(baseStore.loadMetadata ? { loadMetadata: projectId => baseStore.loadMetadata!(projectId) } : {}),
+      ...(baseStore.revisionToken ? { revisionToken: projectId => baseStore.revisionToken!(projectId) } : {}),
+      ...(baseStore.readBucketMeta ? { readBucketMeta: projectId => baseStore.readBucketMeta!(projectId) } : {}),
+      ...(baseStore.findReverseCallerPaths
+        ? { findReverseCallerPaths: (projectId, targets) => baseStore.findReverseCallerPaths!(projectId, targets) } : {}),
+      ...(baseStore.listUntouchedNativePhpPaths
+        ? { listUntouchedNativePhpPaths: (projectId, drop) => baseStore.listUntouchedNativePhpPaths!(projectId, drop) } : {}),
+      commitBucketDelta: (projectId, delta) => stageCodeMapBucketDelta(config.storageRoot, projectId, resolveToken(), delta),
+      save: (projectId, snapshot) => stageCodeMapSnapshot(config.storageRoot, projectId, resolveToken(), snapshot),
     };
   }
 
@@ -622,7 +650,8 @@ export function createConfiguredCodeMapRuntime(
   const resolvedProviders = configuredProviders.map((provider) => {
     const requestedExecutable = providerExecutable(provider, env, process.cwd());
     const executable = findQuestBoardCodeMapExecutable(requestedExecutable, env);
-    const projectLocal = provider === "scip-php" && !env.QUESTBOARD_SCIP_PHP_EXECUTABLE?.trim();
+    const projectLocal = provider === "scip-php"
+      && (!env.QUESTBOARD_SCIP_PHP_EXECUTABLE?.trim() || Boolean(env.QUESTBOARD_SCIP_PHP_DAEMON_URL?.trim()));
     return { provider, requestedExecutable, executable, projectLocal };
   });
   const missingExecutables = resolvedProviders

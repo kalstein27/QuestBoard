@@ -7,11 +7,18 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createConfiguredCodeMapRuntime } from "../src/server/code-map-config.js";
+import {
+  FileSystemCodeMapPersistedSnapshotStore,
+  FileSystemCodeMapSourceStateProvider,
+} from "../src/adapters/code-intelligence/code-map-persistence.js";
+import { DirtyManifestTracker } from "../src/adapters/code-intelligence/code-map-file-watcher.js";
 import { isolatedCodeMapEnv, isolatedWorkerExit } from "../src/server/code-map-isolated-env.js";
 import {
   resolveIsolatedRefreshTimeoutMs,
   resolveIsolatedRefreshConcurrency,
+  resolveIsolatedRefreshIdleTimeoutMs,
   createIsolatedCodeMapRefreshExecutor,
+  stopIsolatedCodeMapRefreshWorkers,
 } from "../src/server/code-map-isolated-refresh.js";
 import type { CodeMapManualRelationReader } from "../src/application/code-map-augmentation.js";
 import type { QuestBoardRepository } from "../src/application/quest-board-repository.js";
@@ -290,15 +297,21 @@ test("isolated Code Map executes a real TypeScript SCIP indexer in the child", {
     assert.ok(restored.graph.relations.some((edge) => edge.kind === "calls"));
     assert.ok(restored.graph.providerRuns?.some((run) => run.providerId === "scip-typescript"));
 
-    // Immediate no-op isolated refresh must short-circuit to 0-write cache-hit.
+    // Immediate no-op isolated refresh must short-circuit via snapshot-meta to a 0-load, 0-write cache-hit.
+    const meta = new FileSystemCodeMapPersistedSnapshotStore(storage).loadMetadata(projectId);
+    assert.ok(meta, "published isolated snapshot must persist revision-pinned snapshot-meta sidecar");
     const revBeforeCacheHit = service.snapshotRevisionToken(projectId);
     service.startRefresh({ projectId, rootPath: canonicalRoot });
     const hit = await terminal(service, projectId);
     assert.equal(hit?.state, "succeeded", JSON.stringify(hit?.error));
     assert.equal(hit?.mode, "cache-hit");
     assert.equal(hit?.changedCodeNodeCount, 0);
+    assert.equal(hit?.incremental?.reason, "cache_hit");
     assert.equal(hit?.diagnostics?.stages.some(stage => stage.stage === "snapshot_save") ?? false, false,
       "0-write cache-hit must skip snapshot_save");
+    const hitInventoryStage = hit?.diagnostics?.stages.find(stage => stage.stage === "file_inventory");
+    assert.equal(hitInventoryStage?.samples, 1,
+      "0-load metadata cache-hit must run only the single manifest check without loading snapshot.json or re-listing inventory");
     assert.equal(service.snapshotRevisionToken(projectId), revBeforeCacheHit,
       "0-write cache-hit must preserve exact on-disk snapshot inode and mtime");
   } finally {
@@ -380,5 +393,131 @@ test("isolated refresh supports bounded cross-project concurrency and accurate q
     rmSync(rootA, { recursive: true, force: true });
     rmSync(rootB, { recursive: true, force: true });
     rmSync(storage, { recursive: true, force: true });
+  }
+});
+
+test("Phase B: persistent isolated refresh worker (--keep-alive) reuses PID across refreshes and respawns cleanly after kill", { timeout: TEST_TIMEOUT_MS }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "qb-phase-b-keepalive-"));
+  const storage = mkdtempSync(join(tmpdir(), "qb-phase-b-storage-"));
+  try {
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "src", "A.ts"), "export const a = 1;\n");
+    const canonicalRoot = realpathSync.native(root);
+    const projectId = "proj-keepalive";
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      QUESTBOARD_CODE_MAP: "1",
+      QUESTBOARD_CODE_MAP_PROVIDERS: "scip-php",
+      QUESTBOARD_CODE_MAP_STORAGE_ROOT: storage,
+      QUESTBOARD_CODE_MAP_REFRESH_WORKER_IDLE_MS: "30000",
+    };
+    assert.equal(resolveIsolatedRefreshIdleTimeoutMs(env, 0), 30_000);
+    assert.throws(() => resolveIsolatedRefreshIdleTimeoutMs({ QUESTBOARD_CODE_MAP_REFRESH_WORKER_IDLE_MS: "-1" }), RangeError);
+
+    const projectReader = {
+      listCodeMapManualRelations: () => [],
+      getProject: (id: string) => id === projectId ? { id, rootPath: canonicalRoot } : undefined,
+    } as unknown as CodeMapManualRelationReader & Pick<QuestBoardRepository, "getProject">;
+    const service = createConfiguredCodeMapRuntime(env, projectReader).service!;
+    const startedWorkers: Array<{ pid: number; keepAlive: boolean }> = [];
+    service.setIsolatedRefreshExecutor(createIsolatedCodeMapRefreshExecutor(env, {
+      timeoutMs: 20_000,
+      idleTimeoutMs: 30_000,
+      onWorkerStarted: (info) => startedWorkers.push({ pid: info.pid, keepAlive: info.keepAlive }),
+    }));
+
+    // 1. Initial refresh spawns 1 keep-alive worker.
+    service.startRefresh({ projectId, rootPath: canonicalRoot });
+    const first = await terminal(service, projectId);
+    assert.equal(first?.state, "succeeded", JSON.stringify(first?.error));
+    assert.equal(startedWorkers.length, 1);
+    assert.equal(startedWorkers[0]?.keepAlive, true);
+
+    // 2. Unchanged refresh reuses exact same resident worker PID (zero fork overhead).
+    service.startRefresh({ projectId, rootPath: canonicalRoot });
+    const second = await terminal(service, projectId);
+    assert.equal(second?.state, "succeeded", JSON.stringify(second?.error));
+    assert.equal(second?.mode, "cache-hit");
+    assert.equal(startedWorkers.length, 1, "cache-hit must reuse resident worker without forking");
+
+    // 3. File edit reuses exact same resident worker PID and publishes updated snapshot.
+    writeFileSync(join(root, "src", "B.ts"), "export const b = 2;\n");
+    service.startRefresh({ projectId, rootPath: canonicalRoot });
+    const third = await terminal(service, projectId);
+    assert.equal(third?.state, "succeeded", JSON.stringify(third?.error));
+    assert.equal(startedWorkers.length, 1, "subsequent refresh must reuse resident worker without forking");
+    assert.ok((third?.nodeCount ?? 0) > (first?.nodeCount ?? 0));
+
+    // 4. Killing the resident worker causes the next refresh to respawn cleanly.
+    const oldPid = startedWorkers[0]!.pid;
+    try { process.kill(oldPid, "SIGKILL"); } catch { /* ignore */ }
+    await sleep(50);
+    service.startRefresh({ projectId, rootPath: canonicalRoot });
+    const fourth = await terminal(service, projectId);
+    assert.equal(fourth?.state, "succeeded", JSON.stringify(fourth?.error));
+    assert.equal(startedWorkers.length, 2, "must spawn fresh worker after unexpected exit");
+    assert.notEqual(startedWorkers[1]?.pid, oldPid);
+  } finally {
+    stopIsolatedCodeMapRefreshWorkers();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(storage, { recursive: true, force: true });
+  }
+});
+
+test("Phase B: DirtyManifestTracker avoids full scans on unchanged/single-file edits and fails closed on directory creation or invalidation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "qb-phase-b-watcher-"));
+  const fallback = new FileSystemCodeMapSourceStateProvider();
+  const tracker = new DirtyManifestTracker({ fallback });
+  try {
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "src", "One.php"), "<?php class One {}\n");
+    writeFileSync(join(root, "src", "Two.php"), "<?php class Two {}\n");
+    const canonicalRoot = realpathSync.native(root);
+
+    // 1. Initial scan hydrates entryMap and attaches watcher.
+    const m1 = tracker.sourceManifest(canonicalRoot, []);
+    assert.equal(tracker.stats.fullScans, 1);
+    assert.equal(tracker.stats.fastScans, 0);
+    assert.deepEqual(m1, fallback.sourceManifest(canonicalRoot, []));
+
+    // 2. Second scan with no edits hits fast path with 0 full rescans.
+    const m2 = tracker.sourceManifest(canonicalRoot, []);
+    assert.equal(tracker.stats.fullScans, 1);
+    assert.equal(tracker.stats.fastScans, 1);
+    assert.equal(m2.fingerprint, m1.fingerprint);
+
+    // 3. Modifying One.php (hinted via markDirty to avoid OS FSEvents coalescing flakiness) updates exact manifest in fast path!
+    writeFileSync(join(root, "src", "One.php"), "<?php class One { public int $x = 1; }\n");
+    tracker.markDirty(canonicalRoot, ["src/One.php"]);
+    const m3 = tracker.sourceManifest(canonicalRoot, []);
+    assert.equal(tracker.stats.fullScans, 1, "single-file edit must not trigger a full directory scan");
+    assert.equal(tracker.stats.fastScans, 2);
+    assert.notEqual(m3.fingerprint, m1.fingerprint);
+    assert.deepEqual(m3, fallback.sourceManifest(canonicalRoot, []), "fast manifest must match full fallback byte-for-byte");
+
+    // 4. Deleting Two.php updates exact manifest in fast path!
+    rmSync(join(root, "src", "Two.php"));
+    tracker.markDirty(canonicalRoot, ["src/Two.php"]);
+    const m4 = tracker.sourceManifest(canonicalRoot, []);
+    assert.equal(tracker.stats.fullScans, 1);
+    assert.deepEqual(m4, fallback.sourceManifest(canonicalRoot, []));
+
+    // 5. Creating a new subdirectory fails closed to full rescan so nested files are never missed!
+    mkdirSync(join(root, "src", "Nested"));
+    writeFileSync(join(root, "src", "Nested", "Three.php"), "<?php class Three {}\n");
+    tracker.markDirty(canonicalRoot, ["src/Nested"]);
+    const m5 = tracker.sourceManifest(canonicalRoot, []);
+    assert.equal(tracker.stats.fullScans, 2, "new directory must fail closed to a full rescan");
+    assert.deepEqual(m5, fallback.sourceManifest(canonicalRoot, []));
+
+    // 6. Explicit invalidate() fails closed to full rescan.
+    tracker.invalidate(canonicalRoot);
+    const m6 = tracker.sourceManifest(canonicalRoot, []);
+    assert.equal(tracker.stats.fullScans, 3);
+    assert.equal(m6.fingerprint, m5.fingerprint);
+  } finally {
+    tracker.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

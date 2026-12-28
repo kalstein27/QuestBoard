@@ -3,7 +3,11 @@ import { createCodeMapIndexObserver, indexDiagnosticsFromError, measureCodeMapIn
   recordCodeMapIncrementalDecision, type CodeMapIndexDiagnostics } from "./code-map-index-observability.js";
 import { findCodeMapResourceError } from "./code-map-resource-error.js";
 import type { CodeMapSnapshotSize } from "./code-map-persistence.js";
-import { computeCodeMapSnapshotIdentity, type CodeMapSnapshotIdentity } from "./code-map-snapshot-identity.js";
+import {
+  computeCodeMapSnapshotIdentity,
+  computeMerkleCodeMapSnapshotIdentity,
+  type CodeMapSnapshotIdentity,
+} from "./code-map-snapshot-identity.js";
 import {
   assertValidCodeGraphSnapshot,
   type CodeGraphSnapshot,
@@ -1267,6 +1271,13 @@ export class CodeMapService {
       }
     }
 
+    if (persistence && !request.changes?.length && before && !beforeTruncated && beforeManifest && !beforeManifest.truncated) {
+      const bucketReceipt = await this.#tryBucketDeltaIncrementalRefresh(request, beforeManifest, before);
+      if (bucketReceipt) {
+        return { receipt: bucketReceipt, reusedExistingSnapshot: false };
+      }
+    }
+
     const result = await this.#refreshInternal(request, {
       manifest: beforeManifest,
       fingerprint: before,
@@ -1288,6 +1299,151 @@ export class CodeMapService {
         ...(result.midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
       },
       reusedExistingSnapshot: result.mode === "cache-hit",
+    };
+  }
+
+  async #tryBucketDeltaIncrementalRefresh(
+    request: CodeIndexRequest,
+    beforeManifest: CodeMapSourceManifest,
+    before: string,
+  ): Promise<CodeMapIsolatedRefreshReceipt | undefined> {
+    const persistence = this.#persistence;
+    if (!persistence || !this.#provider.indexIncrementalBucketDelta) return undefined;
+    const store = persistence.store;
+    if (!store.storageRoot || !store.readBucketMeta || !store.findReverseCallerPaths
+      || !store.listUntouchedNativePhpPaths || !store.commitBucketDelta) {
+      return undefined;
+    }
+    const bucketMeta = store.readBucketMeta(request.projectId);
+    const currentRoot = this.#currentRootIdentity(request.rootPath);
+    if (!bucketMeta
+      || bucketMeta.formatVersion !== CODE_MAP_PERSISTED_SNAPSHOT_FORMAT_VERSION
+      || bucketMeta.graphSchemaVersion !== CODE_GRAPH_SCHEMA_VERSION
+      || bucketMeta.projectId !== request.projectId
+      || currentRoot === undefined || bucketMeta.rootIdentity !== currentRoot
+      || bucketMeta.providerConfigFingerprint !== persistence.providerConfigFingerprint
+      || JSON.stringify(normalizeCodeMapExcludedPaths(bucketMeta.indexedExcludedPaths ?? []))
+        !== JSON.stringify(request.excludedPaths ?? [])
+      || !bucketMeta.sourceManifest || bucketMeta.sourceManifest.truncated) {
+      return undefined;
+    }
+    const manifestDelta = diffCodeMapManifestEntries(bucketMeta.sourceManifest, beforeManifest);
+    if (manifestDelta.changes.length === 0) return undefined;
+
+    const assertCurrent = this.#refreshFence(request);
+    const baselinePaths = new Set<string>();
+    const inventoryFiles: Array<{ path: string; language?: string }> = [];
+    for (const entry of beforeManifest.entries) {
+      const idx = entry.indexOf("\0");
+      const path = idx > 0 ? entry.slice(0, idx) : entry;
+      baselinePaths.add(path);
+      inventoryFiles.push({ path });
+    }
+    const providerRequest: CodeIndexRequest = {
+      ...request,
+      baselinePaths,
+      inventoryFiles,
+    };
+    const deltaResult = await this.#provider.indexIncrementalBucketDelta(
+      providerRequest,
+      {
+        storageRoot: store.storageRoot,
+        generation: bucketMeta.generation,
+        schemaVersion: bucketMeta.graphSchemaVersion,
+        ...(bucketMeta.coverage ? { coverage: bucketMeta.coverage } : {}),
+        ...(bucketMeta.providerRuns ? { providerRuns: bucketMeta.providerRuns } : {}),
+        findReverseCallerPaths: (targets) => store.findReverseCallerPaths!(request.projectId, targets),
+        listUntouchedNativePhpPaths: (drop) => store.listUntouchedNativePhpPaths!(request.projectId, drop),
+      },
+      manifestDelta.changes,
+    );
+    if (!deltaResult) return undefined;
+
+    // Verify whether indexed source/config files changed while indexing ran.
+    let midIndexSourceChanged = false;
+    let persistedManifest: CodeMapSourceManifest = beforeManifest;
+    let persistedFingerprint = before;
+    let state: CodeMapSnapshotLifecycleState = {
+      snapshotSource: "fresh-index",
+      freshness: "current",
+    };
+    try {
+      const afterManifest = measureCodeMapIndexStage("file_inventory",
+        () => persistence.sourceState.sourceManifest?.(request.rootPath, request.excludedPaths));
+      const after = afterManifest?.fingerprint
+        ?? measureCodeMapIndexStage("file_inventory",
+          () => persistence.sourceState.sourceManifestFingerprint(request.rootPath, request.excludedPaths));
+      if (after && after !== before) {
+        if (afterManifest && !afterManifest.truncated) {
+          const midDelta = diffCodeMapManifestEntries(beforeManifest, afterManifest);
+          midIndexSourceChanged = [...midDelta.added, ...midDelta.modified, ...midDelta.deleted]
+            .some(isIndexedSourceOrConfigPath);
+          persistedManifest = beforeManifest;
+          persistedFingerprint = before;
+          state = { snapshotSource: "fresh-index", freshness: "stale", staleReason: "source_changed" };
+        } else {
+          throw new CodeMapQueryError("code_map_snapshot_changed", "Source changed during indexing; previous snapshot preserved, retry refresh");
+        }
+      }
+    } catch (error) {
+      if (error instanceof CodeMapQueryError) throw error;
+      state = { snapshotSource: "fresh-index", freshness: "unknown", staleReason: "source_check_failed" };
+    }
+
+    assertCurrent();
+    const persistedAt = persistence.now?.() ?? new Date().toISOString();
+    const commit = measureCodeMapIndexStage("snapshot_save", () => store.commitBucketDelta!(request.projectId, {
+      projectId: request.projectId,
+      expectedGeneration: bucketMeta.generation,
+      dropPaths: deltaResult.dropPaths,
+      updatedBuckets: deltaResult.updatedBuckets,
+      ...(deltaResult.externalNodesAddOrReplace ? { externalNodesAddOrReplace: deltaResult.externalNodesAddOrReplace } : {}),
+      ...(deltaResult.externalNodesRemoveIds ? { externalNodesRemoveIds: deltaResult.externalNodesRemoveIds } : {}),
+      indexedAt: deltaResult.indexedAt,
+      persistedAt,
+      rootPath: request.rootPath,
+      rootIdentity: currentRoot,
+      providerConfigFingerprint: persistence.providerConfigFingerprint,
+      sourceManifestFingerprint: persistedFingerprint,
+      sourceManifest: persistedManifest,
+      indexedExcludedPaths: request.excludedPaths ?? [],
+      ...(deltaResult.coverage ? { coverage: deltaResult.coverage } : {}),
+      ...(deltaResult.providerRuns ? { providerRuns: deltaResult.providerRuns } : {}),
+      ...(deltaResult.unresolvedPhpMethodCalls ? { unresolvedPhpMethodCalls: deltaResult.unresolvedPhpMethodCalls } : {}),
+      ...(deltaResult.providerId ? { providerId: deltaResult.providerId } : {}),
+    }));
+
+    // Keep in-process metadata consistent without hydrating the full graph.
+    this.#cache.delete(request.projectId);
+    this.#hydrationAttempted.delete(request.projectId);
+    this.#hydrationDiagnostics.delete(request.projectId);
+    this.#indexedRootIdentities.set(request.projectId, currentRoot);
+    this.#sourceManifestFingerprints.set(request.projectId, persistedFingerprint);
+    this.#sourceManifests.set(request.projectId, persistedManifest);
+    this.#indexedExcludedPaths.set(request.projectId, request.excludedPaths ?? []);
+    this.#snapshotStates.set(request.projectId, state);
+    this.#snapshotIdentities.set(request.projectId, {
+      graphDigest: commit.graphDigest,
+      snapshotId: commit.snapshotId,
+    });
+
+    const affectedModules = new Set<string>();
+    if (commit.changedCodeNodeCount > 0) {
+      for (const path of [...deltaResult.dropPaths, ...deltaResult.updatedBuckets.map((b) => b.path)]) {
+        const slash = path.indexOf("/");
+        affectedModules.add(slash > 0 ? path.slice(0, slash) : ".");
+      }
+    }
+    return {
+      projectId: request.projectId,
+      indexedAt: deltaResult.indexedAt,
+      snapshotId: commit.snapshotId,
+      mode: "incremental",
+      nodeCount: commit.nodeCount,
+      relationCount: commit.relationCount,
+      changedCodeNodeCount: commit.changedCodeNodeCount,
+      changedArchitectureNodeCount: affectedModules.size,
+      ...(midIndexSourceChanged ? { midIndexSourceChanged: true } : {}),
     };
   }
 
@@ -1866,12 +2022,19 @@ export class CodeMapService {
     if (envelope.graphDigest !== undefined || envelope.snapshotId !== undefined
       || envelope.providerRunFingerprint !== undefined) {
       try {
-        const identity = computeCodeMapSnapshotIdentity({
-          projectId, rootIdentity,
-          providerConfigFingerprint: persistence.providerConfigFingerprint,
-          sourceManifestFingerprint: envelope.sourceManifestFingerprint,
-          graph,
-        });
+        const identity = envelope.digestAlgorithm === "merkle-v1"
+          ? computeMerkleCodeMapSnapshotIdentity({
+              projectId, rootIdentity,
+              providerConfigFingerprint: persistence.providerConfigFingerprint,
+              sourceManifestFingerprint: envelope.sourceManifestFingerprint,
+              graph,
+            })
+          : computeCodeMapSnapshotIdentity({
+              projectId, rootIdentity,
+              providerConfigFingerprint: persistence.providerConfigFingerprint,
+              sourceManifestFingerprint: envelope.sourceManifestFingerprint,
+              graph,
+            });
         if (envelope.graphDigest !== identity.graphDigest || envelope.snapshotId !== identity.snapshotId
           || envelope.providerRunFingerprint !== identity.providerRunFingerprint) {
           throw new Error("Persisted identity does not match the graph or provider runs");

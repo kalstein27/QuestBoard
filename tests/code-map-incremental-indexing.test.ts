@@ -17,16 +17,25 @@ import { FileSystemCodeFileInventory } from "../src/adapters/code-intelligence/f
 import {
   FileSystemCodeMapPersistedSnapshotStore,
   FileSystemCodeMapSourceStateProvider,
+  discardStagedCodeMapSnapshot,
+  publishStagedCodeMapSnapshot,
+  stageCodeMapSnapshot,
 } from "../src/adapters/code-intelligence/code-map-persistence.js";
+import {
+  SqliteCodeMapBucketStore,
+  projectSnapshotSqlitePath,
+  stageCodeMapBucketDelta,
+} from "../src/adapters/code-intelligence/code-map-sqlite-store.js";
 import { SourceKitLspProvider } from "../src/adapters/code-intelligence/sourcekit-lsp-provider.js";
 import { ScipTypeScriptCodeIntelligenceProvider, indexDirectory, type ScipGraphLoadInput } from "../src/adapters/code-intelligence/scip-provider.js";
-import { ScipPhpProvider } from "../src/adapters/code-intelligence/scip-php-provider.js";
+import { ScipPhpProvider, validateLoopbackScipPhpDaemonUrl } from "../src/adapters/code-intelligence/scip-php-provider.js";
 import {
   PHP_DECLARATION_CACHE_SCHEMA_VERSION,
   extractPhpLexicalScopes,
   inspectPhpDeclarationCache,
   phpFileStaticReturnContextFromDeclarationCache,
   prunePhpDeclarationCache,
+  stopPhpLexicalScopeDaemons,
 } from "../src/adapters/code-intelligence/php-lexical-scopes.js";
 import { createCodeMapIndexObserver } from "../src/application/code-map-index-observability.js";
 import {
@@ -2753,7 +2762,8 @@ test("Track 1 performance: zero-load metadata cache-hit skips snapshot.json pars
 
     // 2. Fresh service (like isolated child) with unchanged files must hit cache-hit with ZERO store.load() calls!
     let loadCalls = 0;
-    const spyingStore = Object.assign(Object.create(Object.getPrototypeOf(realStore)), realStore, {
+    const spyingStore = {
+      storageRoot: realStore.storageRoot,
       load(projectId: string) {
         loadCalls++;
         return realStore.load(projectId);
@@ -2767,7 +2777,7 @@ test("Track 1 performance: zero-load metadata cache-hit skips snapshot.json pars
       save(projectId: string, snapshot: Parameters<typeof realStore.save>[1]) {
         return realStore.save(projectId, snapshot);
       },
-    }) as FileSystemCodeMapPersistedSnapshotStore;
+    } as unknown as FileSystemCodeMapPersistedSnapshotStore;
 
     const svc2 = makeService(spyingStore);
     const hit = await svc2.refreshForIsolatedReceipt({ projectId: "p-meta", rootPath: root });
@@ -2786,6 +2796,523 @@ test("Track 1 performance: zero-load metadata cache-hit skips snapshot.json pars
     const fallbackHit = await svc3.refreshForIsolatedReceipt({ projectId: "p-meta", rootPath: root });
     assert.equal(fallbackHit.receipt.mode, "cache-hit");
     assert.equal(loadCalls, 1, "when metadata is stale, must fall back cleanly to loading snapshot.json");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Phase A: SQLite file-bucket incremental PHP refresh achieves zero snapshot.json I/O, 100% node/relation parity, and Merkle tamper rejection", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-phase-a-buckets-")));
+  try {
+    const root = join(temp, "project");
+    const storeDir = join(temp, "storage");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor"), { recursive: true });
+    await writeFile(join(root, "composer.json"), JSON.stringify({ autoload: { "psr-4": { "App\\": "src/" } } }));
+    await writeFile(join(root, "composer.lock"), JSON.stringify({ packages: [] }));
+    await writeFile(join(root, "vendor", "autoload.php"), "<?php\n");
+    await writeFile(join(root, "src", "Callee.php"), "<?php\nnamespace App;\nclass Callee { public function work(): int { return 1; } }\n");
+    await writeFile(join(root, "src", "Caller.php"), "<?php\nnamespace App;\nclass Caller { public function run(Callee $c): int { return $c->work(); } }\n");
+    await writeFile(join(root, "src", "Unrelated.php"), "<?php\nnamespace App;\nclass Unrelated { public function idle(): int { return 0; } }\n");
+    const fakeIndexer = join(temp, "fake-scip-php.sh");
+    await writeFile(fakeIndexer, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const pkg = "scip-php composer acme/app 1.0.0 ";
+    const buildDocsFor = (paths: readonly string[]): ScipJsonIndex => {
+      const set = new Set(paths);
+      const documents: ScipJsonIndex["documents"] = [];
+      if (set.has("src/Callee.php")) {
+        documents.push({
+          relativePath: "src/Callee.php",
+          language: "php",
+          symbols: [
+            { symbol: `${pkg}App/Callee#`, kind: "Class", displayName: "Callee", documentation: [], relationships: [] },
+            { symbol: `${pkg}App/Callee#work().`, kind: "Method", displayName: "work", enclosingSymbol: `${pkg}App/Callee#`, documentation: [], relationships: [] },
+          ],
+          occurrences: [
+            { symbol: `${pkg}App/Callee#`, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 12 } },
+            { symbol: `${pkg}App/Callee#work().`, symbolRoles: 1, range: { startLine: 2, startCharacter: 31, endLine: 2, endCharacter: 35 } },
+          ],
+        });
+      }
+      if (set.has("src/Caller.php")) {
+        documents.push({
+          relativePath: "src/Caller.php",
+          language: "php",
+          symbols: [
+            { symbol: `${pkg}App/Caller#`, kind: "Class", displayName: "Caller", documentation: [], relationships: [] },
+            { symbol: `${pkg}App/Caller#run().`, kind: "Method", displayName: "run", enclosingSymbol: `${pkg}App/Caller#`, documentation: [], relationships: [] },
+          ],
+          occurrences: [
+            { symbol: `${pkg}App/Caller#`, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 12 }, enclosingRange: { startLine: 2, startCharacter: 0, endLine: 2, endCharacter: 78 } },
+            { symbol: `${pkg}App/Caller#run().`, symbolRoles: 1, range: { startLine: 2, startCharacter: 31, endLine: 2, endCharacter: 34 }, enclosingRange: { startLine: 2, startCharacter: 15, endLine: 2, endCharacter: 76 } },
+            { symbol: `${pkg}App/Callee#work().`, symbolRoles: 0, range: { startLine: 2, startCharacter: 66, endLine: 2, endCharacter: 70 } },
+          ],
+        });
+      }
+      if (set.has("src/Unrelated.php")) {
+        documents.push({
+          relativePath: "src/Unrelated.php",
+          language: "php",
+          symbols: [
+            { symbol: `${pkg}App/Unrelated#`, kind: "Class", displayName: "Unrelated", documentation: [], relationships: [] },
+            { symbol: `${pkg}App/Unrelated#idle().`, kind: "Method", displayName: "idle", enclosingSymbol: `${pkg}App/Unrelated#`, documentation: [], relationships: [] },
+          ],
+          occurrences: [
+            { symbol: `${pkg}App/Unrelated#`, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 15 } },
+            { symbol: `${pkg}App/Unrelated#idle().`, symbolRoles: 1, range: { startLine: 2, startCharacter: 34, endLine: 2, endCharacter: 38 } },
+          ],
+        });
+      }
+      if (set.has("src/Added.php")) {
+        documents.push({
+          relativePath: "src/Added.php",
+          language: "php",
+          symbols: [
+            { symbol: `${pkg}App/Added#`, kind: "Class", displayName: "Added", documentation: [], relationships: [] },
+            { symbol: `${pkg}App/Added#ping().`, kind: "Method", displayName: "ping", enclosingSymbol: `${pkg}App/Added#`, documentation: [], relationships: [] },
+          ],
+          occurrences: [
+            { symbol: `${pkg}App/Added#`, symbolRoles: 1, range: { startLine: 2, startCharacter: 6, endLine: 2, endCharacter: 11 }, enclosingRange: { startLine: 2, startCharacter: 0, endLine: 2, endCharacter: 76 } },
+            { symbol: `${pkg}App/Added#ping().`, symbolRoles: 1, range: { startLine: 2, startCharacter: 30, endLine: 2, endCharacter: 34 }, enclosingRange: { startLine: 2, startCharacter: 14, endLine: 2, endCharacter: 74 } },
+            { symbol: `${pkg}App/Unrelated#idle().`, symbolRoles: 0, range: { startLine: 2, startCharacter: 64, endLine: 2, endCharacter: 68 } },
+          ],
+        });
+      }
+      return { documents, externalSymbols: [] };
+    };
+
+    const indexedInvocations: string[][] = [];
+    const runner = {
+      async run(_executable: string, args: readonly string[], options: { cwd: string }) {
+        let selected: string[] = ["src/Callee.php", "src/Caller.php", "src/Unrelated.php"];
+        if (args[0] && existsSync(args[0])) {
+          const parsed = JSON.parse(await readFile(args[0], "utf8")) as { indexOnly?: string[]; paths?: string[] };
+          selected = parsed.indexOnly ?? parsed.paths ?? selected;
+        } else {
+          selected = ["src/Callee.php", "src/Caller.php", "src/Unrelated.php", ...(existsSync(join(options.cwd, "src/Added.php")) ? ["src/Added.php"] : [])];
+        }
+        indexedInvocations.push([...selected].sort());
+        await writeFile(join(options.cwd, "index.scip"), JSON.stringify(buildDocsFor(selected)));
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    };
+    const indexReader = {
+      async read(indexPath: string): Promise<ScipJsonIndex> {
+        return JSON.parse(await readFile(indexPath, "utf8")) as ScipJsonIndex;
+      },
+    };
+
+    const makeProvider = (dir: string) => new ScipPhpProvider(runner, {
+      storageRoot: dir,
+      indexerExecutable: fakeIndexer,
+      externalExecutableAcceptsSelection: true,
+      indexReader,
+      now: () => "2026-12-28T00:00:00.000Z",
+    });
+    const inventory = new FileSystemCodeFileInventory();
+    const realStore = new FileSystemCodeMapPersistedSnapshotStore(storeDir);
+    const makeService = (store: typeof realStore, dir = storeDir) => new CodeMapService(
+      new CompositeCodeIntelligenceProvider([makeProvider(dir)], inventory, { now: () => "2026-12-28T00:00:00.000Z" }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        store,
+        sourceState: new FileSystemCodeMapSourceStateProvider(),
+        providerConfigFingerprint: "fp-phase-a",
+        rootPathForProject: () => root,
+        now: () => "2026-12-28T00:00:00.000Z",
+      },
+      inventory,
+    );
+
+    // 1. Initial full refresh seeds both snapshot.json and snapshot.sqlite.
+    const svcFull = makeService(realStore);
+    const first = await svcFull.refreshForIsolatedReceipt({ projectId: "p-bucket", rootPath: root });
+    assert.equal(first.receipt.mode, "full");
+    assert.equal(existsSync(projectSnapshotSqlitePath(storeDir, "p-bucket")), true);
+
+    // 2. Wrap store to forbid load() and save() (zero snapshot.json I/O!), allowing only bucket methods.
+    let jsonLoads = 0;
+    let jsonSaves = 0;
+    let bucketCommits = 0;
+    const zeroJsonStore = {
+      storageRoot: realStore.storageRoot,
+      load(projectId: string) { jsonLoads++; return realStore.load(projectId); },
+      loadMetadata(projectId: string) { return realStore.loadMetadata(projectId); },
+      revisionToken(projectId: string) { return realStore.revisionToken(projectId); },
+      readBucketMeta(projectId: string) { return realStore.readBucketMeta(projectId); },
+      findReverseCallerPaths(projectId: string, targets: readonly string[]) { return realStore.findReverseCallerPaths(projectId, targets); },
+      listUntouchedNativePhpPaths(projectId: string, drop: ReadonlySet<string>) { return realStore.listUntouchedNativePhpPaths(projectId, drop); },
+      commitBucketDelta(projectId: string, delta: Parameters<typeof realStore.commitBucketDelta>[1]) {
+        bucketCommits++;
+        return realStore.commitBucketDelta(projectId, delta);
+      },
+      save(projectId: string, snapshot: Parameters<typeof realStore.save>[1]) { jsonSaves++; return realStore.save(projectId, snapshot); },
+    } as unknown as FileSystemCodeMapPersistedSnapshotStore;
+
+    // 3. Modify Callee.php -> bucket-delta expands 1-hop caller Caller.php via SQLite cross_refs, ignores Unrelated.php!
+    await writeFile(join(root, "src", "Callee.php"), "<?php\nnamespace App;\nclass Callee { public function work(): int { return 42; } }\n");
+    const svcInc1 = makeService(zeroJsonStore);
+    const inc1 = await svcInc1.refreshForIsolatedReceipt({ projectId: "p-bucket", rootPath: root });
+    assert.equal(inc1.receipt.mode, "incremental");
+    assert.equal(jsonLoads, 0, "bucket-delta incremental refresh must never call store.load()");
+    assert.equal(jsonSaves, 0, "bucket-delta incremental refresh must never rewrite snapshot.json via store.save()");
+    assert.equal(bucketCommits, 1, "bucket-delta must commit via SQLite commitBucketDelta");
+    assert.deepEqual(indexedInvocations.at(-1), ["src/Callee.php", "src/Caller.php"]);
+
+    // 4. Add Added.php referencing untouched Unrelated#idle() -> SQLite symbol_lookup resolves Unrelated without externalizing!
+    await writeFile(join(root, "src", "Added.php"), "<?php\nnamespace App;\nclass Added { public function ping(Unrelated $u): int { return $u->idle(); } }\n");
+    const svcInc2 = makeService(zeroJsonStore);
+    const inc2 = await svcInc2.refreshForIsolatedReceipt({ projectId: "p-bucket", rootPath: root });
+    assert.equal(inc2.receipt.mode, "incremental");
+    assert.equal(jsonLoads, 0);
+    assert.equal(jsonSaves, 0);
+    assert.equal(bucketCommits, 2);
+    assert.deepEqual(indexedInvocations.at(-1), ["src/Added.php"]);
+
+    // 5. Verify 100% node & relation ID parity against a fresh full index in a separate storage dir!
+    const controlDir = join(temp, "storage-control");
+    const controlStore = new FileSystemCodeMapPersistedSnapshotStore(controlDir);
+    const controlSvc = makeService(controlStore, controlDir);
+    const controlFull = await controlSvc.refresh({ projectId: "p-bucket", rootPath: root });
+
+    // Hydrate from SQLite bucket store (merkle-v1) into a brand new CodeMapService!
+    const hydratedSvc = makeService(realStore);
+    const hydrated = hydratedSvc.getCached("p-bucket");
+    assert.ok(hydrated, "CodeMapService.#hydrate() must accept merkle-v1 envelope reconstructed from snapshot.sqlite");
+    assert.equal(hydratedSvc.hydrationDiagnostic("p-bucket"), undefined);
+    assert.equal(hydratedSvc.snapshotIdentity("p-bucket")?.snapshotId, inc2.receipt.snapshotId);
+
+    const incNodeIds = hydrated.graph.nodes.map((n) => n.id).sort();
+    const fullNodeIds = controlFull.graph.nodes.map((n) => n.id).sort();
+    assert.deepEqual(incNodeIds, fullNodeIds, "Bucket-delta incremental node IDs must match fresh full index 100%");
+    const incRelIds = hydrated.graph.relations.map((r) => r.id).sort();
+    const fullRelIds = controlFull.graph.relations.map((r) => r.id).sort();
+    assert.deepEqual(incRelIds, fullRelIds, "Bucket-delta incremental relation IDs must match fresh full index 100%");
+    assert.equal(
+      hydrated.graph.nodes.some((n) => n.canonicalIdentity.startsWith("scip-external:")),
+      false,
+      "Added.php call to untouched Unrelated::idle must resolve against SQLite baseline without externalizing",
+    );
+
+    // 6. A9 Tamper rejection: corrupt 1 byte inside SQLite file_buckets -> #hydrate() must reject with identity_invalid!
+    const { DatabaseSync } = await import("node:sqlite");
+    const tamperDb = new DatabaseSync(projectSnapshotSqlitePath(storeDir, "p-bucket"));
+    try {
+      const row = tamperDb.prepare("SELECT nodes_json FROM file_buckets WHERE path = ?").get("src/Added.php") as { nodes_json: string };
+      tamperDb.prepare("UPDATE file_buckets SET nodes_json = ? WHERE path = ?")
+        .run(row.nodes_json.replace('"Added"', '"Tampered"'), "src/Added.php");
+    } finally {
+      tamperDb.close();
+    }
+    const tamperedSvc = makeService(realStore);
+    assert.equal(tamperedSvc.getCached("p-bucket"), undefined, "Tampered SQLite bucket must be rejected on hydrate");
+    assert.equal(tamperedSvc.hydrationDiagnostic("p-bucket")?.hydrationRejectReason, "identity_invalid");
+
+    // 7. Out-of-band snapshot.json replacement overrides stale/tampered SQLite cleanly!
+    const snapPath = join(storeDir, "snapshots",
+      (await import("node:crypto")).createHash("sha256").update("p-bucket").digest("hex"), "snapshot.json");
+    const future = new Date(Date.now() + 120_000);
+    await utimes(snapPath, future, future);
+    assert.equal(realStore.readBucketMeta("p-bucket"), undefined, "Out-of-band snapshot.json edit must supersede snapshot.sqlite");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Phase A: staged isolated full + bucket-delta publish and discard keep snapshot.sqlite atomic", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-phase-a-staged-")));
+  try {
+    const storeDir = join(temp, "storage");
+    const store = new FileSystemCodeMapPersistedSnapshotStore(storeDir);
+    const token1 = "11111111-1111-4111-8111-111111111111";
+    const token2 = "22222222-2222-4222-8222-222222222222";
+    const token3 = "33333333-3333-4333-8333-333333333333";
+
+    const envelope = {
+      formatVersion: 1 as const,
+      graphSchemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+      projectId: "p-staged",
+      rootIdentity: "root-id",
+      providerConfigFingerprint: "fp-staged",
+      persistedAt: "2026-12-28T00:00:00.000Z",
+      graph: {
+        schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
+        projectId: "p-staged",
+        rootPath: temp,
+        indexedAt: "2026-12-28T00:00:00.000Z",
+        nodes: [{
+          id: "code:node:file-a",
+          kind: "file" as const,
+          name: "A.php",
+          canonicalIdentity: "file:src/A.php",
+          language: "php",
+          location: { path: "src/A.php" },
+        }],
+        relations: [],
+      },
+    };
+
+    // 1. Stage full snapshot -> sqlite not published yet until parent calls publishStagedCodeMapSnapshot.
+    stageCodeMapSnapshot(storeDir, "p-staged", token1, envelope);
+    assert.equal(store.readBucketMeta("p-staged"), undefined);
+    publishStagedCodeMapSnapshot(storeDir, "p-staged", token1);
+    const meta1 = store.readBucketMeta("p-staged");
+    assert.ok(meta1, "Published staged full snapshot must populate authoritative snapshot.sqlite");
+    assert.equal(meta1.generation, 1);
+
+    // 2. Stage a bucket delta -> live generation remains 1 until publish; preview returns exact generation 2 snapshotId!
+    const delta = {
+      projectId: "p-staged",
+      expectedGeneration: 1,
+      dropPaths: ["src/A.php"],
+      updatedBuckets: [{
+        path: "src/A.php",
+        nodes: [{
+          id: "code:node:file-a",
+          kind: "file" as const,
+          name: "A.php",
+          canonicalIdentity: "file:src/A.php",
+          language: "php",
+          location: { path: "src/A.php" },
+        }, {
+          id: "code:node:fn-b",
+          kind: "function" as const,
+          name: "b",
+          canonicalIdentity: "scip:src/A.php:b().",
+          language: "php",
+          location: { path: "src/A.php", startLine: 1, startColumn: 1, endLine: 1, endColumn: 10 },
+        }],
+        relations: [],
+      }],
+      indexedAt: "2026-12-28T00:01:00.000Z",
+      persistedAt: "2026-12-28T00:01:00.000Z",
+      rootPath: temp,
+      rootIdentity: "root-id",
+      providerConfigFingerprint: "fp-staged",
+      indexedExcludedPaths: [],
+    };
+    const preview = stageCodeMapBucketDelta(storeDir, "p-staged", token2, delta);
+    assert.equal(preview.generation, 2);
+    assert.equal(preview.nodeCount, 2);
+    assert.equal(store.readBucketMeta("p-staged")?.generation, 1, "staging delta must not mutate live sqlite");
+
+    // 3. Discarding a staged delta leaves live sqlite untouched.
+    stageCodeMapBucketDelta(storeDir, "p-staged", token3, delta);
+    discardStagedCodeMapSnapshot(storeDir, "p-staged", token3);
+    assert.equal(store.readBucketMeta("p-staged")?.generation, 1);
+
+    // 4. Publishing token2 commits exact previewed snapshotId atomically!
+    publishStagedCodeMapSnapshot(storeDir, "p-staged", token2);
+    const meta2 = store.readBucketMeta("p-staged");
+    assert.ok(meta2);
+    assert.equal(meta2.generation, 2);
+    assert.equal(meta2.nodeCount, 2);
+    assert.equal(meta2.snapshotId, preview.snapshotId, "Published snapshotId must match child-previewed snapshotId identically");
+    assert.equal(new SqliteCodeMapBucketStore(storeDir).loadFullEnvelope("p-staged")?.graph.nodes.length, 2);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Phase C: PHP AST --daemon resident worker preserves 100% parity with one-shot extraction across repeated calls and declaration cache updates", async (t) => {
+  const phpExecutable = process.env.QUESTBOARD_PHP_EXECUTABLE?.trim() || "php";
+  if (spawnSync(phpExecutable, ["-v"], { encoding: "utf8" }).status !== 0) {
+    t.skip("PHP CLI is unavailable");
+    return;
+  }
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-phase-c-php-daemon-")));
+  try {
+    const root = join(temp, "project");
+    const cachePath = join(temp, "php-declarations.json");
+    const stagedPath = join(temp, "php-declarations.tmp");
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "vendor"), { recursive: true });
+    await writeFile(join(root, "src", "Alpha.php"), "<?php\nnamespace App;\nclass Alpha {\n  public function greet(): void {}\n}\n");
+    await writeFile(join(root, "src", "Beta.php"), "<?php\nnamespace App;\nclass Beta {\n  public function run(): void {}\n}\n");
+    await writeFile(join(root, "vendor", "autoload.php"), `<?php
+namespace PhpParser {
+  class Error extends \\RuntimeException { public function getStartLine(): int { return 1; } public function getRawMessage(): string { return $this->getMessage(); } }
+  interface Parser { public function parse(string $code): ?array; }
+  class ParserFactory { public function createForNewestSupportedVersion(): Parser { return new class implements Parser {
+    public function parse(string $code): ?array {
+      $lines = explode("\\n", $code);
+      $clsName = 'Unknown';
+      $methodName = 'fn';
+      foreach ($lines as $idx => $line) {
+        if (preg_match('/class\\s+([A-Za-z_][A-Za-z0-9_]*)/', $line, $m)) $clsName = $m[1];
+        if (preg_match('/function\\s+([A-Za-z_][A-Za-z0-9_]*)/', $line, $m)) $methodName = $m[1];
+      }
+      $clsPos = strpos($code, $clsName);
+      $fnPos = strpos($code, $methodName);
+      $method = new Node\\Stmt\\ClassMethod($methodName, ['startLine'=>4,'endLine'=>4,'startFilePos'=>$fnPos,'endFilePos'=>$fnPos+strlen($methodName)-1]);
+      $cls = new Node\\Stmt\\Class_($clsName, [$method], ['startLine'=>3,'endLine'=>5,'startFilePos'=>strpos($code,'class '),'endFilePos'=>strlen($code)-1], 'App\\\\'.$clsName, $clsPos);
+      return [$cls];
+    }
+  }; } }
+  abstract class NodeVisitorAbstract { public function enterNode(Node $n): ?int { return null; } public function leaveNode(Node $n): ?int { return null; } }
+  class NodeFinder { public function find(array $nodes, callable $filter): array { return []; } }
+  class NodeTraverser {
+    private array $v = [];
+    public function addVisitor($v): void { $this->v[] = $v; }
+    public function traverse(array $nodes): array {
+      foreach ($nodes as $n) {
+        foreach ($this->v as $v) $v->enterNode($n);
+        if (property_exists($n, 'stmts') && is_array($n->stmts)) $this->traverse($n->stmts);
+        foreach ($this->v as $v) $v->leaveNode($n);
+      }
+      return $nodes;
+    }
+  }
+}
+namespace PhpParser\\NodeVisitor { class NameResolver extends \\PhpParser\\NodeVisitorAbstract {} }
+namespace PhpParser {
+  class Node {
+    public function __construct(public array $attrs = []) {}
+    public function getStartLine(): int { return $this->attrs['startLine'] ?? 1; }
+    public function getEndLine(): int { return $this->attrs['endLine'] ?? 1; }
+    public function getStartFilePos(): int { return $this->attrs['startFilePos'] ?? 0; }
+    public function getEndFilePos(): int { return $this->attrs['endFilePos'] ?? 0; }
+    public function getDocComment() { return null; }
+    public function getAttribute(string $k) { return null; }
+    public function getSubNodeNames(): array { return []; }
+  }
+}
+namespace PhpParser\\Node {
+  class Name extends \\PhpParser\\Node {
+    public function __construct(private string $s, array $a = []) { parent::__construct($a); }
+    public function toString(): string { return $this->s; }
+    public function getLast(): string { return $this->s; }
+  }
+  class Identifier extends \\PhpParser\\Node {
+    public function __construct(private string $s, array $a = []) { parent::__construct($a); }
+    public function toString(): string { return $this->s; }
+  }
+  class NullableType extends \\PhpParser\\Node { public $type = null; }
+  class UnionType extends \\PhpParser\\Node { public array $types = []; }
+  class IntersectionType extends \\PhpParser\\Node { public array $types = []; }
+  class Param extends \\PhpParser\\Node { public $var; public $type = null; public bool $byRef = false; }
+  class Arg extends \\PhpParser\\Node { public $value; public $name = null; public bool $unpack = false; }
+}
+namespace PhpParser\\Node\\Expr {
+  class Variable extends \\PhpParser\\Node { public $name; }
+  class Assign extends \\PhpParser\\Node { public $var; public $expr; }
+  class AssignOp extends \\PhpParser\\Node { public $var; }
+  class AssignRef extends \\PhpParser\\Node {}
+  class New_ extends \\PhpParser\\Node { public $class; }
+  class MethodCall extends \\PhpParser\\Node { public $var; public $name; public array $args = []; public function isFirstClassCallable(): bool { return false; } }
+  class NullsafeMethodCall extends MethodCall {}
+  class StaticCall extends \\PhpParser\\Node { public $class; public $name; public array $args = []; public function isFirstClassCallable(): bool { return false; } }
+  class FuncCall extends \\PhpParser\\Node { public $name; public array $args = []; }
+  class PropertyFetch extends \\PhpParser\\Node { public $var; public $name; }
+  class NullsafePropertyFetch extends PropertyFetch {}
+  class StaticPropertyFetch extends \\PhpParser\\Node { public $class; public $name; }
+  class ClassConstFetch extends \\PhpParser\\Node { public $class; public $name; }
+  class ConstFetch extends \\PhpParser\\Node { public $name; }
+  class ArrayDimFetch extends \\PhpParser\\Node { public $var; }
+  class Closure extends \\PhpParser\\Node { public array $uses = []; public array $params = []; public array $stmts = []; }
+  class ArrowFunction extends \\PhpParser\\Node { public array $params = []; public $expr; }
+  class Include_ extends \\PhpParser\\Node {}
+  class Eval_ extends \\PhpParser\\Node {}
+  class Ternary extends \\PhpParser\\Node {}
+  class BinaryOp extends \\PhpParser\\Node {}
+  class Clone_ extends \\PhpParser\\Node {}
+  class Match_ extends \\PhpParser\\Node {}
+  class Instanceof_ extends \\PhpParser\\Node {}
+}
+namespace PhpParser\\Node\\Stmt {
+  class Namespace_ extends \\PhpParser\\Node { public $name = null; public array $stmts = []; }
+  class Use_ extends \\PhpParser\\Node {}
+  class GroupUse extends \\PhpParser\\Node {}
+  class ClassLike extends \\PhpParser\\Node {
+    public $name; public $namespacedName; public array $stmts = [];
+    public function getMethods(): array { return array_values(array_filter($this->stmts, fn($s) => $s instanceof ClassMethod)); }
+  }
+  class Class_ extends ClassLike {
+    public $extends = null; public array $implements = [];
+    public function __construct(string $n, array $stmts, array $a, string $fqn, int $namePos) {
+      parent::__construct($a);
+      $this->name = new \\PhpParser\\Node\\Identifier($n, ['startLine'=>3,'endLine'=>3,'startFilePos'=>$namePos,'endFilePos'=>$namePos+strlen($n)-1]);
+      $this->namespacedName = new \\PhpParser\\Node\\Name($fqn, $a);
+      $this->stmts = $stmts;
+    }
+  }
+  class Interface_ extends ClassLike { public array $extends = []; }
+  class Trait_ extends ClassLike {}
+  class Enum_ extends ClassLike { public array $implements = []; }
+  class TraitUse extends \\PhpParser\\Node { public array $traits = []; }
+  class Property extends \\PhpParser\\Node { public $type = null; public array $props = []; }
+  class ClassConst extends \\PhpParser\\Node { public array $consts = []; }
+  class EnumCase extends \\PhpParser\\Node { public $name; public $expr = null; }
+  class ClassMethod extends \\PhpParser\\Node {
+    public $name; public array $params = []; public $returnType = null; public array $stmts = [];
+    public function __construct(string $n, array $a) { parent::__construct($a); $this->name = new \\PhpParser\\Node\\Identifier($n, $a); }
+    public function getParams(): array { return $this->params; }
+    public function getStmts(): array { return $this->stmts; }
+    public function isStatic(): bool { return false; }
+    public function isPrivate(): bool { return false; }
+    public function isProtected(): bool { return false; }
+    public function isPublic(): bool { return true; }
+    public function isAbstract(): bool { return false; }
+  }
+  class Function_ extends \\PhpParser\\Node { public $name; public array $params = []; public $returnType = null; public array $stmts = []; }
+  class If_ extends \\PhpParser\\Node {}
+  class For_ extends \\PhpParser\\Node {}
+  class Foreach_ extends \\PhpParser\\Node {}
+  class While_ extends \\PhpParser\\Node {}
+  class Do_ extends \\PhpParser\\Node {}
+  class Switch_ extends \\PhpParser\\Node {}
+  class TryCatch extends \\PhpParser\\Node {}
+  class Return_ extends \\PhpParser\\Node {}
+  class Unset_ extends \\PhpParser\\Node {}
+  class Global_ extends \\PhpParser\\Node {}
+}
+`);
+
+    const oneShot = await extractPhpLexicalScopes(root, ["src/Alpha.php", "src/Beta.php"], {
+      phpExecutable,
+      useDaemon: false,
+      declarationCache: { writePath: cachePath },
+    });
+    const daemon1 = await extractPhpLexicalScopes(root, ["src/Alpha.php"], {
+      phpExecutable,
+      useDaemon: true,
+      declarationCache: { readPath: cachePath, writePath: stagedPath, dropPaths: ["src/Alpha.php"] },
+    });
+    assert.deepEqual(daemon1.get("src/Alpha.php"), oneShot.get("src/Alpha.php"));
+
+    // Second request on the SAME warm resident PHP AST daemon picks up edited file immediately!
+    await writeFile(join(root, "src", "Beta.php"), "<?php\nnamespace App;\nclass Beta {\n  public function updated(): void {}\n}\n");
+    const daemon2 = await extractPhpLexicalScopes(root, ["src/Beta.php"], {
+      phpExecutable,
+      useDaemon: true,
+      declarationCache: { readPath: cachePath, writePath: stagedPath, dropPaths: ["src/Beta.php"] },
+    });
+    const methodNames = daemon2.get("src/Beta.php")?.filter((s) => s.type === "method").map((s) => s.name);
+    assert.deepEqual(methodNames, ["updated"]);
+  } finally {
+    stopPhpLexicalScopeDaemons();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("Phase C: SCIP PHP daemon URL enforces strict loopback-only boundary and reports rpc readiness", async () => {
+  assert.equal(validateLoopbackScipPhpDaemonUrl("http://127.0.0.1:4329/index"), "http://127.0.0.1:4329/index");
+  assert.equal(validateLoopbackScipPhpDaemonUrl("http://localhost:4329/index"), "http://localhost:4329/index");
+  assert.equal(validateLoopbackScipPhpDaemonUrl("http://[::1]:4329/index"), "http://[::1]:4329/index");
+  assert.throws(() => validateLoopbackScipPhpDaemonUrl("http://10.0.0.5:4329/index"), TypeError);
+  assert.throws(() => validateLoopbackScipPhpDaemonUrl("https://127.0.0.1:4329/index"), TypeError);
+  assert.throws(() => validateLoopbackScipPhpDaemonUrl("http://user:pass@127.0.0.1:4329/index"), TypeError);
+
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "qb-phase-c-rpc-")));
+  try {
+    const provider = new ScipPhpProvider(
+      { async run() { return { stdout: "", stderr: "", exitCode: 0 }; } },
+      { storageRoot: temp, daemonUrl: "http://127.0.0.1:4329/index", daemonToken: "secret-token" },
+    );
+    assert.deepEqual(provider.describeIncrementalReadiness(temp), { ready: true, reason: "scip_php_daemon_rpc" });
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

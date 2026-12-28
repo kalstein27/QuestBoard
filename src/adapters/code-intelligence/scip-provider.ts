@@ -31,6 +31,7 @@ import {
   type ScipBaselineContext,
   type ScipJsonIndex,
 } from "./scip-normalizer.js";
+import { SqliteCodeMapBucketStore } from "./code-map-sqlite-store.js";
 
 export interface ScipProcessRunOptions {
   cwd: string;
@@ -127,6 +128,12 @@ export interface ScipGraphLoadInput {
   phpNativeSelectionMode?: PhpNativeSelectionMode;
   /** Optional untouched baseline context for incremental SCIP normalization. */
   baselineContext?: ScipBaselineContext;
+  /** Optional SQLite bucket store lookup for O(changed files) incremental baseline resolution. */
+  sqliteBucketBaseline?: {
+    storageRoot: string;
+    projectId: string;
+    dropPaths: readonly string[];
+  };
   /** Optional PHP declaration summary sidecar cache for full/incremental parity. */
   phpDeclarationCache?: PhpDeclarationCacheOptions;
 }
@@ -286,9 +293,49 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
         ...lexicalOptions, ...(fileStaticReturns ? { fileStaticReturns } : {}),
       }))
     : undefined;
+  let resolvedBaselineContext = input.baselineContext;
+  if (!resolvedBaselineContext && input.sqliteBucketBaseline) {
+    const referencedSymbols = new Set<string>();
+    for (const doc of index.documents) {
+      for (const occ of doc.occurrences) {
+        if (occ.symbol) referencedSymbols.add(occ.symbol);
+      }
+      for (const sym of doc.symbols) {
+        if (sym.symbol) referencedSymbols.add(sym.symbol);
+        if (sym.enclosingSymbol) referencedSymbols.add(sym.enclosingSymbol);
+        for (const rel of sym.relationships) {
+          if (rel.symbol) referencedSymbols.add(rel.symbol);
+        }
+      }
+    }
+    for (const ext of index.externalSymbols) {
+      if (ext.symbol) referencedSymbols.add(ext.symbol);
+    }
+    for (const map of [phpLexicalScopes, phpSyntaxOnlyScopes]) {
+      for (const scopes of map?.values() ?? []) {
+        for (const scope of scopes) {
+          if (scope.className) referencedSymbols.add(scope.className.replace(/^\\+/, ""));
+          for (const anc of scope.ancestors ?? []) {
+            if (anc.className) referencedSymbols.add(anc.className.replace(/^\\+/, ""));
+          }
+          for (const call of scope.calls ?? []) {
+            if (call.className) referencedSymbols.add(call.className.replace(/^\\+/, ""));
+          }
+        }
+      }
+    }
+    if (referencedSymbols.size > 0) {
+      const store = new SqliteCodeMapBucketStore(input.sqliteBucketBaseline.storageRoot);
+      resolvedBaselineContext = store.loadBaselineContextForDelta(
+        input.sqliteBucketBaseline.projectId,
+        [...referencedSymbols],
+        new Set(input.sqliteBucketBaseline.dropPaths),
+      );
+    }
+  }
   let phpBaselineAncestorScopes: Awaited<ReturnType<typeof extractPhpLexicalScopes>> | undefined;
-  if (input.providerId === "scip-php" && input.baselineContext && (phpLexicalScopes || phpSyntaxOnlyScopes)) {
-    const { classPathByKey, ancestorsByClassKey, virtualDocClassKeys } = phpBaselineClassIndex(input.baselineContext);
+  if (input.providerId === "scip-php" && resolvedBaselineContext && (phpLexicalScopes || phpSyntaxOnlyScopes)) {
+    const { classPathByKey, ancestorsByClassKey, virtualDocClassKeys } = phpBaselineClassIndex(resolvedBaselineContext);
     const visitedClasses = new Set<string>();
     const ancestorPaths = new Set<string>();
     let frontier: string[] = [];
@@ -366,7 +413,7 @@ export async function loadScipGraphInProcess(input: ScipGraphLoadInput): Promise
     ...(phpBaselineAncestorScopes ? { phpBaselineAncestorScopes } : {}),
     ...(phpSyntaxOnlyScopes ? { phpSyntaxOnlyScopes } : {}),
     ...(failures.length ? { phpParseFailures: failures } : {}),
-    ...(input.baselineContext ? { baselineContext: input.baselineContext } : {}),
+    ...(resolvedBaselineContext ? { baselineContext: resolvedBaselineContext } : {}),
     providerId: input.providerId,
     indexArtifactSha256: input.indexArtifactSha256,
   }));

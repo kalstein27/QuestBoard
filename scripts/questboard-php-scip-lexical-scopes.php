@@ -5,84 +5,24 @@ declare(strict_types=1);
 // Input (stdin): JSON path list, or document paths plus verified factory returns.
 // Output (stdout): lexical scopes and bounded, type-proven method call sites; never code text.
 // Keep all untrusted project files within the caller's canonical project root.
-if (count($argv) !== 2 || !is_dir($argv[1])) {
+if ((count($argv) !== 2 && !(count($argv) === 3 && $argv[2] === '--daemon')) || !is_dir($argv[1])) {
     fwrite(STDERR, "Missing canonical PHP project root\n");
     exit(2);
 }
+$daemonMode = count($argv) === 3 && $argv[2] === '--daemon';
 $root = realpath($argv[1]);
 if ($root === false || $root !== $argv[1]) {
     fwrite(STDERR, "Noncanonical PHP project root\n");
     exit(2);
 }
 require $root . '/vendor/autoload.php';
-$input = stream_get_contents(STDIN, 1024 * 1024 + 1);
-if ($input === false || strlen($input) > 1024 * 1024) {
-    fwrite(STDERR, "PHP scope input too large\n");
-    exit(2);
-}
-$paths = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
-$externalFileReturns = [];
-$declarationCache = null;
-if (is_array($paths) && !array_is_list($paths)) {
-    $externalFileReturns = array_key_exists('fileStaticReturns', $paths) ? $paths['fileStaticReturns'] : [];
-    $declarationCache = array_key_exists('declarationCache', $paths) ? $paths['declarationCache'] : null;
-    $paths = $paths['paths'] ?? null;
-}
-if (!is_array($paths) || !array_is_list($paths) || count($paths) > 10000) {
-    fwrite(STDERR, "Invalid PHP scope document list\n");
-    exit(2);
-}
-if (!is_array($externalFileReturns) || count($externalFileReturns) > 150000) {
-    fwrite(STDERR, "Invalid PHP factory return context\n");
-    exit(2);
-}
-$cacheReadPath = null;
-$cacheWritePath = null;
-$cacheDropPaths = [];
-if ($declarationCache !== null) {
-    $validCachePath = static fn(mixed $value): bool =>
-        is_string($value) && $value !== '' && strlen($value) <= 4096 && !str_contains($value, "\0")
-        && (str_ends_with(strtolower($value), '.json') || str_ends_with(strtolower($value), '.tmp'));
-    if (!is_array($declarationCache) || ($declarationCache !== [] && array_is_list($declarationCache))) {
-        fwrite(STDERR, "Invalid PHP declaration cache config\n");
-        exit(2);
-    }
-    if (array_key_exists('readPath', $declarationCache) && $declarationCache['readPath'] !== null) {
-        if (!$validCachePath($declarationCache['readPath'])) {
-            fwrite(STDERR, "Invalid PHP declaration cache readPath\n");
-            exit(2);
-        }
-        $cacheReadPath = $declarationCache['readPath'];
-    }
-    if (array_key_exists('writePath', $declarationCache) && $declarationCache['writePath'] !== null) {
-        if (!$validCachePath($declarationCache['writePath'])) {
-            fwrite(STDERR, "Invalid PHP declaration cache writePath\n");
-            exit(2);
-        }
-        $cacheWritePath = $declarationCache['writePath'];
-    }
-    if (array_key_exists('dropPaths', $declarationCache) && $declarationCache['dropPaths'] !== null) {
-        if (!is_array($declarationCache['dropPaths']) || !array_is_list($declarationCache['dropPaths'])
-            || count($declarationCache['dropPaths']) > 50000) {
-            fwrite(STDERR, "Invalid PHP declaration cache dropPaths\n");
-            exit(2);
-        }
-        foreach ($declarationCache['dropPaths'] as $dropPath) {
-            if (!is_string($dropPath) || strlen($dropPath) > 1024 || str_contains($dropPath, "\0")) {
-                fwrite(STDERR, "Invalid PHP declaration cache dropPath entry\n");
-                exit(2);
-            }
-            $cacheDropPaths[$dropPath] = true;
-        }
-    }
-}
 $parser = (new PhpParser\ParserFactory())->createForNewestSupportedVersion();
-$result = [];
-$failures = [];
-$parsed = 0;
-$globalScopes = 0;
-$globalCallReferenceSites = 0;
-$maxCallReferenceSites = 250000;
+
+class QbPhpScopeError extends RuntimeException {
+    public function __construct(string $message, public readonly int $exitCode = 2) {
+        parent::__construct($message);
+    }
+}
 
 // Read declarations first. Return types can live in any other indexed file.
 function qbPhpParsedFile(string $root, mixed $relative, PhpParser\Parser $parser): ?array {
@@ -388,156 +328,252 @@ function qbPhpApplyFileDeclarations(
         }
     }
 }
-$methodReturns = [];
-$methodReturnKinds = [];
-$classTraitBarriers = [];
-$methodNullableReturns = [];
-$methodArrayElements = [];
-$propertyTypes = [];
-$propertyNullableTypes = [];
-$propertyArrayElements = [];
-$functionByRefArgs = [];
-$methodByRefArgs = [];
-$classParents = [];
-$classAncestors = [];
-$fileStaticReturns = [];
-$cacheEnabled = $cacheReadPath !== null || $cacheWritePath !== null;
-$cacheFiles = [];
-if ($cacheReadPath !== null) {
-    if (!is_file($cacheReadPath) || ($cacheBytes = filesize($cacheReadPath)) === false || $cacheBytes > 64 * 1024 * 1024) {
-        fwrite(STDERR, "PHP declaration cache unreadable or exceeds size limit\n");
-        exit(2);
+function qbPhpExecuteRequest(
+    string $root,
+    PhpParser\Parser $parser,
+    string $input,
+    array &$residentDeclCache,
+): array {
+    if (strlen($input) > 1024 * 1024) {
+        throw new QbPhpScopeError("PHP scope input too large", 2);
     }
-    $rawCache = file_get_contents($cacheReadPath);
-    if (!is_string($rawCache)) {
-        fwrite(STDERR, "PHP declaration cache read failed\n");
-        exit(2);
+    $paths = json_decode($input, true, 32, JSON_THROW_ON_ERROR);
+    $externalFileReturns = [];
+    $declarationCache = null;
+    if (is_array($paths) && !array_is_list($paths)) {
+        $externalFileReturns = array_key_exists('fileStaticReturns', $paths) ? $paths['fileStaticReturns'] : [];
+        $declarationCache = array_key_exists('declarationCache', $paths) ? $paths['declarationCache'] : null;
+        $paths = $paths['paths'] ?? null;
     }
-    $decodedCache = json_decode($rawCache, true, 16, JSON_THROW_ON_ERROR);
-    if (!is_array($decodedCache) || ($decodedCache['schemaVersion'] ?? null) !== 1
-        || !is_array($decodedCache['files'] ?? null)) {
-        fwrite(STDERR, "Invalid PHP declaration cache schema\n");
-        exit(2);
+    if (!is_array($paths) || !array_is_list($paths) || count($paths) > 10000) {
+        throw new QbPhpScopeError("Invalid PHP scope document list", 2);
     }
-    $cacheFiles = $decodedCache['files'];
-    unset($rawCache, $decodedCache);
-    foreach ($cacheDropPaths as $dropPath => $_) unset($cacheFiles[$dropPath]);
-    foreach ($paths as $relative) {
-        if (is_string($relative)) unset($cacheFiles[$relative]);
+    if (!is_array($externalFileReturns) || count($externalFileReturns) > 150000) {
+        throw new QbPhpScopeError("Invalid PHP factory return context", 2);
     }
-}
-foreach ($paths as $relative) {
-    try {
-        $parsedFile = qbPhpParsedFile($root, $relative, $parser);
-    } catch (PhpParser\Error $error) {
-        // No declaration from a failed file may enter shared type context.
-        $failures[$relative] = [
-            'path' => $relative,
-            'line' => max(1, $error->getStartLine()),
-            'message' => substr(preg_replace('/[\x00-\x1f\x7f]/', ' ', $error->getRawMessage()), 0, 300),
-        ];
-        continue;
-    }
-    if ($parsedFile === null) {
-        fwrite(STDERR, "PHP AST input unreadable, outside root, or exceeds file limit\n");
-        exit(2);
-    }
-    [, $decls] = $parsedFile;
-    // Traverse class declarations without keeping ASTs from other documents in memory.
-    $summary = qbPhpExtractFileDeclarations($decls);
-    if ($cacheEnabled) {
-        $cacheFiles[$relative] = $summary;
-    } else {
-        qbPhpApplyFileDeclarations(
-            $summary,
-            $methodReturns, $methodReturnKinds, $classTraitBarriers,
-            $methodNullableReturns, $methodArrayElements,
-            $propertyTypes, $propertyNullableTypes, $propertyArrayElements,
-            $functionByRefArgs, $methodByRefArgs,
-            $classParents, $classAncestors, $fileStaticReturns,
-        );
-        if (count($methodReturns) > 150000) {
-            fwrite(STDERR, "PHP method signature cap exceeded\n");
-            exit(3);
+    $cacheReadPath = null;
+    $cacheWritePath = null;
+    $cacheDropPaths = [];
+    if ($declarationCache !== null) {
+        $validCachePath = static fn(mixed $value): bool =>
+            is_string($value) && $value !== '' && strlen($value) <= 4096 && !str_contains($value, "\0")
+            && (str_ends_with(strtolower($value), '.json') || str_ends_with(strtolower($value), '.tmp'));
+        if (!is_array($declarationCache) || ($declarationCache !== [] && array_is_list($declarationCache))) {
+            throw new QbPhpScopeError("Invalid PHP declaration cache config", 2);
+        }
+        if (array_key_exists('readPath', $declarationCache) && $declarationCache['readPath'] !== null) {
+            if (!$validCachePath($declarationCache['readPath'])) {
+                throw new QbPhpScopeError("Invalid PHP declaration cache readPath", 2);
+            }
+            $cacheReadPath = $declarationCache['readPath'];
+        }
+        if (array_key_exists('writePath', $declarationCache) && $declarationCache['writePath'] !== null) {
+            if (!$validCachePath($declarationCache['writePath'])) {
+                throw new QbPhpScopeError("Invalid PHP declaration cache writePath", 2);
+            }
+            $cacheWritePath = $declarationCache['writePath'];
+        }
+        if (array_key_exists('dropPaths', $declarationCache) && $declarationCache['dropPaths'] !== null) {
+            if (!is_array($declarationCache['dropPaths']) || !array_is_list($declarationCache['dropPaths'])
+                || count($declarationCache['dropPaths']) > 50000) {
+                throw new QbPhpScopeError("Invalid PHP declaration cache dropPaths", 2);
+            }
+            foreach ($declarationCache['dropPaths'] as $dropPath) {
+                if (!is_string($dropPath) || strlen($dropPath) > 1024 || str_contains($dropPath, "\0")) {
+                    throw new QbPhpScopeError("Invalid PHP declaration cache dropPath entry", 2);
+                }
+                $cacheDropPaths[$dropPath] = true;
+            }
         }
     }
-}
-if ($cacheEnabled) {
-    ksort($cacheFiles, SORT_STRING);
-    foreach ($cacheFiles as $cachedSummary) {
-        if (!is_array($cachedSummary)) continue;
-        qbPhpApplyFileDeclarations(
-            $cachedSummary,
-            $methodReturns, $methodReturnKinds, $classTraitBarriers,
-            $methodNullableReturns, $methodArrayElements,
-            $propertyTypes, $propertyNullableTypes, $propertyArrayElements,
-            $functionByRefArgs, $methodByRefArgs,
-            $classParents, $classAncestors, $fileStaticReturns,
-        );
-        if (count($methodReturns) > 150000) {
-            fwrite(STDERR, "PHP method signature cap exceeded\n");
-            exit(3);
-        }
-    }
-    if ($cacheWritePath !== null) {
-        if (!is_dir(dirname($cacheWritePath))) {
-            fwrite(STDERR, "PHP declaration cache output directory missing\n");
-            exit(2);
-        }
-        $outFiles = [];
-        foreach ($cacheFiles as $path => $entry) {
-            $outFiles[$path] = is_array($entry) && $entry !== [] ? $entry : (object)[];
-        }
-        $encoded = json_encode(
-            ['schemaVersion' => 1, 'files' => (object)$outFiles],
-            JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE,
-        );
-        if (file_put_contents($cacheWritePath, $encoded) === false) {
-            fwrite(STDERR, "PHP declaration cache write failed\n");
-            exit(3);
-        }
-        unset($outFiles, $encoded);
-    }
-    unset($cacheFiles);
-}
 
-// Reuse the first extraction's explicit factory returns without re-reading
-// every native document. Local declarations cannot shadow external facts.
-foreach ($externalFileReturns as $key => $return) {
-    if (!is_string($key) || !is_string($return) || $return === ''
-        || strlen($key) > 1280 || strlen($return) > 1024 || !str_contains($key, '::')) {
-        fwrite(STDERR, "Invalid PHP factory return entry\n");
-        exit(2);
+    $result = [];
+    $failures = [];
+    $parsed = 0;
+    $globalScopes = 0;
+    $globalCallReferenceSites = 0;
+    $maxCallReferenceSites = 250000;
+    $methodReturns = [];
+    $methodReturnKinds = [];
+    $classTraitBarriers = [];
+    $methodNullableReturns = [];
+    $methodArrayElements = [];
+    $propertyTypes = [];
+    $propertyNullableTypes = [];
+    $propertyArrayElements = [];
+    $functionByRefArgs = [];
+    $methodByRefArgs = [];
+    $classParents = [];
+    $classAncestors = [];
+    $fileStaticReturns = [];
+    $cacheEnabled = $cacheReadPath !== null || $cacheWritePath !== null;
+    $cacheFiles = [];
+    if ($cacheReadPath !== null) {
+        clearstatcache(true, $cacheReadPath);
+        if (!is_file($cacheReadPath) || ($cacheBytes = filesize($cacheReadPath)) === false || $cacheBytes > 64 * 1024 * 1024) {
+            throw new QbPhpScopeError("PHP declaration cache unreadable or exceeds size limit", 2);
+        }
+        $cacheMtime = filemtime($cacheReadPath);
+        $cacheHit = ($residentDeclCache['path'] ?? null) === $cacheReadPath
+            && ($residentDeclCache['size'] ?? null) === $cacheBytes
+            && ($residentDeclCache['mtime'] ?? null) === $cacheMtime
+            && is_array($residentDeclCache['files'] ?? null);
+        if ($cacheHit) {
+            $cacheFiles = $residentDeclCache['files'];
+        } else {
+            $rawCache = file_get_contents($cacheReadPath);
+            if (!is_string($rawCache)) {
+                throw new QbPhpScopeError("PHP declaration cache read failed", 2);
+            }
+            $decodedCache = json_decode($rawCache, true, 16, JSON_THROW_ON_ERROR);
+            if (!is_array($decodedCache) || ($decodedCache['schemaVersion'] ?? null) !== 1
+                || !is_array($decodedCache['files'] ?? null)) {
+                throw new QbPhpScopeError("Invalid PHP declaration cache schema", 2);
+            }
+            $cacheFiles = $decodedCache['files'];
+            $residentDeclCache = [
+                'path' => $cacheReadPath,
+                'size' => $cacheBytes,
+                'mtime' => $cacheMtime,
+                'files' => $cacheFiles,
+            ];
+            unset($rawCache, $decodedCache);
+        }
+        foreach ($cacheDropPaths as $dropPath => $_) unset($cacheFiles[$dropPath]);
+        foreach ($paths as $relative) {
+            if (is_string($relative)) unset($cacheFiles[$relative]);
+        }
     }
-    $classKey = explode('::', $key, 2)[0];
-    $fileStaticReturns[$key] = array_key_exists($classKey, $classAncestors)
-        || array_key_exists($key, $fileStaticReturns) ? null : $return;
-}
-foreach ($paths as $relative) {
-    if (isset($failures[$relative])) continue;
-    if (!is_string($relative) || strlen($relative) > 1024
-        || str_contains($relative, "\0")
-        || !str_ends_with(strtolower($relative), '.php')) {
-        continue;
+    // Keep parsed ASTs in memory for small incremental batches to avoid parsing every file twice.
+    $reuseParsedAst = count($paths) <= 64;
+    $parsedAstCache = [];
+    foreach ($paths as $relative) {
+        try {
+            $parsedFile = qbPhpParsedFile($root, $relative, $parser);
+        } catch (PhpParser\Error $error) {
+            // No declaration from a failed file may enter shared type context.
+            $failures[$relative] = [
+                'path' => $relative,
+                'line' => max(1, $error->getStartLine()),
+                'message' => substr(preg_replace('/[\x00-\x1f\x7f]/', ' ', $error->getRawMessage()), 0, 300),
+            ];
+            continue;
+        }
+        if ($parsedFile === null) {
+            throw new QbPhpScopeError("PHP AST input unreadable, outside root, or exceeds file limit", 2);
+        }
+        [, $decls] = $parsedFile;
+        if ($reuseParsedAst) {
+            $parsedAstCache[$relative] = $parsedFile;
+        }
+        // Traverse class declarations without keeping ASTs from other documents in memory.
+        $summary = qbPhpExtractFileDeclarations($decls);
+        if ($cacheEnabled) {
+            $cacheFiles[$relative] = $summary;
+        } else {
+            qbPhpApplyFileDeclarations(
+                $summary,
+                $methodReturns, $methodReturnKinds, $classTraitBarriers,
+                $methodNullableReturns, $methodArrayElements,
+                $propertyTypes, $propertyNullableTypes, $propertyArrayElements,
+                $functionByRefArgs, $methodByRefArgs,
+                $classParents, $classAncestors, $fileStaticReturns,
+            );
+            if (count($methodReturns) > 150000) {
+                throw new QbPhpScopeError("PHP method signature cap exceeded", 3);
+            }
+        }
     }
-    $fullPath = realpath($root . '/' . $relative);
-    if ($fullPath === false || !str_starts_with($fullPath, $root . DIRECTORY_SEPARATOR)
-        || !is_file($fullPath) || filesize($fullPath) > 3_000_000) {
-        continue;
+    if ($cacheEnabled) {
+        ksort($cacheFiles, SORT_STRING);
+        foreach ($cacheFiles as $cachedSummary) {
+            if (!is_array($cachedSummary)) continue;
+            qbPhpApplyFileDeclarations(
+                $cachedSummary,
+                $methodReturns, $methodReturnKinds, $classTraitBarriers,
+                $methodNullableReturns, $methodArrayElements,
+                $propertyTypes, $propertyNullableTypes, $propertyArrayElements,
+                $functionByRefArgs, $methodByRefArgs,
+                $classParents, $classAncestors, $fileStaticReturns,
+            );
+            if (count($methodReturns) > 150000) {
+                throw new QbPhpScopeError("PHP method signature cap exceeded", 3);
+            }
+        }
+        if ($cacheWritePath !== null) {
+            if (!is_dir(dirname($cacheWritePath))) {
+                throw new QbPhpScopeError("PHP declaration cache output directory missing", 2);
+            }
+            $outFiles = [];
+            foreach ($cacheFiles as $path => $entry) {
+                $outFiles[$path] = is_array($entry) && $entry !== [] ? $entry : (object)[];
+            }
+            $encoded = json_encode(
+                ['schemaVersion' => 1, 'files' => (object)$outFiles],
+                JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE,
+            );
+            if (file_put_contents($cacheWritePath, $encoded) === false) {
+                throw new QbPhpScopeError("PHP declaration cache write failed", 3);
+            }
+            clearstatcache(true, $cacheWritePath);
+            if ($cacheReadPath !== null) {
+                // Pre-warm resident declaration cache for the renamed live cache path (rename preserves size & mtime).
+                $residentDeclCache = [
+                    'path' => $cacheReadPath,
+                    'size' => strlen($encoded),
+                    'mtime' => filemtime($cacheWritePath),
+                    'files' => $cacheFiles,
+                ];
+            }
+            unset($outFiles, $encoded);
+        }
+        unset($cacheFiles);
     }
-    $source = file_get_contents($fullPath);
-    if (!is_string($source) || strlen($source) > 3_000_000) continue;
-    // A new error after the declaration pass may mean the source changed.
-    // Fail the whole operation rather than retain inconsistent type evidence.
-    $ast = $parser->parse($source);
-    if ($ast === null) continue;
-    $parsed++;
-    $lineStarts = [0];
-    $offset = -1;
-    while (($offset = strpos($source, "\n", $offset + 1)) !== false) {
-        $lineStarts[] = $offset + 1;
+
+    // Reuse the first extraction's explicit factory returns without re-reading
+    // every native document. Local declarations cannot shadow external facts.
+    foreach ($externalFileReturns as $key => $return) {
+        if (!is_string($key) || !is_string($return) || $return === ''
+            || strlen($key) > 1280 || strlen($return) > 1024 || !str_contains($key, '::')) {
+            throw new QbPhpScopeError("Invalid PHP factory return entry", 2);
+        }
+        $classKey = explode('::', $key, 2)[0];
+        $fileStaticReturns[$key] = array_key_exists($classKey, $classAncestors)
+            || array_key_exists($key, $fileStaticReturns) ? null : $return;
     }
-    $visitor = new class($source, $lineStarts, $methodReturns, $methodNullableReturns, $methodArrayElements, $propertyTypes, $propertyNullableTypes, $functionByRefArgs, $methodByRefArgs, $classParents, $fileStaticReturns, $classAncestors, $propertyArrayElements, $methodReturnKinds, $classTraitBarriers) extends PhpParser\NodeVisitorAbstract {
+    foreach ($paths as $relative) {
+        if (isset($failures[$relative])) continue;
+        if (!is_string($relative) || strlen($relative) > 1024
+            || str_contains($relative, "\0")
+            || !str_ends_with(strtolower($relative), '.php')) {
+            continue;
+        }
+        if (isset($parsedAstCache[$relative])) {
+            [$source, $resolved] = $parsedAstCache[$relative];
+            unset($parsedAstCache[$relative]);
+        } else {
+            $fullPath = realpath($root . '/' . $relative);
+            if ($fullPath === false || !str_starts_with($fullPath, $root . DIRECTORY_SEPARATOR)
+                || !is_file($fullPath) || filesize($fullPath) > 3_000_000) {
+                continue;
+            }
+            $source = file_get_contents($fullPath);
+            if (!is_string($source) || strlen($source) > 3_000_000) continue;
+            // A new error after the declaration pass may mean the source changed.
+            // Fail the whole operation rather than retain inconsistent type evidence.
+            $ast = $parser->parse($source);
+            if ($ast === null) continue;
+            $resolver = new PhpParser\NodeTraverser();
+            $resolver->addVisitor(new PhpParser\NodeVisitor\NameResolver());
+            $resolved = $resolver->traverse($ast);
+        }
+        $parsed++;
+        $lineStarts = [0];
+        $offset = -1;
+        while (($offset = strpos($source, "\n", $offset + 1)) !== false) {
+            $lineStarts[] = $offset + 1;
+        }
+        $visitor = new class($source, $lineStarts, $methodReturns, $methodNullableReturns, $methodArrayElements, $propertyTypes, $propertyNullableTypes, $functionByRefArgs, $methodByRefArgs, $classParents, $fileStaticReturns, $classAncestors, $propertyArrayElements, $methodReturnKinds, $classTraitBarriers) extends PhpParser\NodeVisitorAbstract {
         public array $scopes = [];
         public int $callCount = 0;
         public int $unresolvedCount = 0;
@@ -1927,12 +1963,7 @@ foreach ($paths as $relative) {
             return null;
         }
     };
-    // Resolve all names before collecting method-local facts: when NameResolver
-    // and the collector share a pass, the method body's new/typed-property nodes
-    // have not been visited yet at the method's enterNode callback.
-    $resolver = new PhpParser\NodeTraverser();
-    $resolver->addVisitor(new PhpParser\NodeVisitor\NameResolver());
-    $resolved = $resolver->traverse($ast);
+    // Names are already resolved before collecting method-local facts.
     $traverser = new PhpParser\NodeTraverser();
     $traverser->addVisitor($visitor);
     $traverser->traverse($resolved);
@@ -1954,11 +1985,45 @@ foreach ($paths as $relative) {
             + count($scope['propertyAccesses'] ?? []) + count($scope['instantiations'] ?? []) + count($scope['fileConstantReads'] ?? []);
     }
     if ($globalScopes > 150000 || $globalCallReferenceSites > $maxCallReferenceSites) {
-        fwrite(STDERR, "PHP scope or call/reference site count exceeds bounded contract\n");
-        exit(3);
+        throw new QbPhpScopeError("PHP scope or call/reference site count exceeds bounded contract", 3);
     }
     $result[$relative] = $visitor->scopes;
 }
-echo json_encode(['documents' => (object)$result, 'parsed' => $parsed,
-    'errors' => count($failures), 'failures' => array_values($failures)],
-    JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
+    return [
+        'documents' => (object)$result,
+        'parsed' => $parsed,
+        'errors' => count($failures),
+        'failures' => array_values($failures),
+    ];
+}
+
+$residentDeclCache = [];
+if ($daemonMode) {
+    while (($line = fgets(STDIN)) !== false) {
+        $trimmed = trim($line);
+        if ($trimmed === '') continue;
+        try {
+            $response = qbPhpExecuteRequest($root, $parser, $trimmed, $residentDeclCache);
+            fwrite(STDOUT, json_encode(['ok' => true, 'result' => $response],
+                JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
+        } catch (Throwable $error) {
+            fwrite(STDOUT, json_encode(['ok' => false, 'error' => $error->getMessage()],
+                JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
+        }
+        fflush(STDOUT);
+    }
+    exit(0);
+}
+
+$input = stream_get_contents(STDIN, 1024 * 1024 + 1);
+if ($input === false || strlen($input) > 1024 * 1024) {
+    fwrite(STDERR, "PHP scope input too large\n");
+    exit(2);
+}
+try {
+    $response = qbPhpExecuteRequest($root, $parser, $input, $residentDeclCache);
+} catch (QbPhpScopeError $error) {
+    fwrite(STDERR, $error->getMessage() . "\n");
+    exit($error->exitCode);
+}
+echo json_encode($response, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);

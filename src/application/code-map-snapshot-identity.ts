@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { CodeGraphSnapshot } from "./code-intelligence.js";
+import type { CodeGraphCoverage, CodeGraphSnapshot, CodeNode, CodeRelation } from "./code-intelligence.js";
 import { CodeMapQueryError } from "./code-map-query.js";
 
 interface CachedKeyOrder {
@@ -158,6 +158,148 @@ export function computeCodeMapSnapshotIdentity(input: {
     sourceIndexedAt: input.graph.indexedAt,
     graphDigest,
     providerRunFingerprint: providerRunFingerprint ?? null,
+  });
+  return {
+    graphDigest,
+    snapshotId,
+    ...(providerRunFingerprint ? { providerRunFingerprint } : {}),
+  };
+}
+
+export const CODE_MAP_EXTERNAL_BUCKET_PATH = "__external__";
+
+function sha256Text(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** Deterministic SHA-256 for one file bucket (Merkle leaf). */
+export function computeCodeMapBucketSha256(
+  path: string,
+  nodes: readonly CodeNode[],
+  relations: readonly CodeRelation[],
+): string {
+  const sortedNodes = nodes.length <= 1 ? nodes : [...nodes].sort((a, b) => a.id.localeCompare(b.id));
+  const sortedRelations = relations.length <= 1 ? relations : [...relations].sort((a, b) => a.id.localeCompare(b.id));
+  return sha256Text(JSON.stringify([path, sortedNodes, sortedRelations]));
+}
+
+/** Merkle root digest over sorted (path, bucketSha256) entries. */
+export function computeMerkleCodeMapGraphDigest(
+  bucketHashes: readonly { path: string; bucketSha256: string }[],
+  metadata: {
+    schemaVersion: number;
+    projectId: string;
+    rootPath: string;
+    indexedAt: string;
+    coverage?: CodeGraphCoverage;
+    providerRuns?: CodeGraphSnapshot["providerRuns"];
+    unresolvedPhpMethodCalls?: CodeGraphSnapshot["unresolvedPhpMethodCalls"];
+  },
+): { graphDigest: string; providerRunFingerprint?: string } {
+  const hash = createHash("sha256");
+  hash.update("merkle-v1\0");
+  hash.update(JSON.stringify([
+    metadata.schemaVersion,
+    metadata.projectId,
+    metadata.rootPath,
+    metadata.indexedAt,
+    metadata.coverage ?? null,
+    metadata.unresolvedPhpMethodCalls ?? null,
+  ]));
+  hash.update("\0");
+  for (const entry of bucketHashes) {
+    hash.update(entry.path);
+    hash.update("\0");
+    hash.update(entry.bucketSha256);
+    hash.update("\n");
+  }
+  const graphDigest = hash.digest("hex");
+  const runs = [...(metadata.providerRuns ?? [])]
+    .map(({ providerId, nativeArtifactSha256, indexedAt, fingerprint }) =>
+      ({ providerId, nativeArtifactSha256, indexedAt, fingerprint }))
+    .sort((a, b) => a.providerId.localeCompare(b.providerId));
+  const providerRunFingerprint = runs.length ? sha256Text(JSON.stringify(runs)) : undefined;
+  return {
+    graphDigest,
+    ...(providerRunFingerprint ? { providerRunFingerprint } : {}),
+  };
+}
+
+export function computeMerkleCodeMapSnapshotId(input: {
+  projectId: string;
+  rootIdentity: string;
+  providerConfigFingerprint: string;
+  sourceManifestFingerprint?: string | undefined;
+  indexedAt: string;
+  graphDigest: string;
+  providerRunFingerprint?: string | undefined;
+}): string {
+  return sha256Text(JSON.stringify([
+    "merkle-v1",
+    input.projectId,
+    input.rootIdentity,
+    input.providerConfigFingerprint,
+    input.sourceManifestFingerprint ?? null,
+    input.indexedAt,
+    input.graphDigest,
+    input.providerRunFingerprint ?? null,
+  ]));
+}
+
+/** Verifiable Merkle snapshot identity over a full graph (for merkle-v1 hydration verification). */
+export function computeMerkleCodeMapSnapshotIdentity(input: {
+  projectId: string;
+  rootIdentity: string;
+  providerConfigFingerprint: string;
+  sourceManifestFingerprint?: string | undefined;
+  graph: CodeGraphSnapshot;
+}): CodeMapSnapshotIdentity {
+  for (const run of input.graph.providerRuns ?? []) {
+    const expected = createHash("sha256")
+      .update(JSON.stringify([run.providerId, run.nativeArtifactSha256, run.indexedAt]))
+      .digest("hex");
+    if (expected !== run.fingerprint) throw new Error("Invalid native provider run fingerprint");
+  }
+  const buckets = new Map<string, { nodes: CodeNode[]; relations: CodeRelation[] }>();
+  const ensure = (path: string) => {
+    let bucket = buckets.get(path);
+    if (!bucket) {
+      bucket = { nodes: [], relations: [] };
+      buckets.set(path, bucket);
+    }
+    return bucket;
+  };
+  const nodePath = new Map<string, string>();
+  for (const node of input.graph.nodes) {
+    const path = node.location?.path || CODE_MAP_EXTERNAL_BUCKET_PATH;
+    nodePath.set(node.id, path);
+    ensure(path).nodes.push(node);
+  }
+  for (const relation of input.graph.relations) {
+    const fromPath = nodePath.get(relation.from) ?? CODE_MAP_EXTERNAL_BUCKET_PATH;
+    ensure(fromPath).relations.push(relation);
+  }
+  const bucketHashes = [...buckets.keys()].sort().map((path) => {
+    const bucket = buckets.get(path)!;
+    return { path, bucketSha256: computeCodeMapBucketSha256(path, bucket.nodes, bucket.relations) };
+  });
+  const { graphDigest, providerRunFingerprint } = computeMerkleCodeMapGraphDigest(bucketHashes, {
+    schemaVersion: input.graph.schemaVersion,
+    projectId: input.graph.projectId,
+    rootPath: input.graph.rootPath,
+    indexedAt: input.graph.indexedAt,
+    ...(input.graph.coverage ? { coverage: input.graph.coverage } : {}),
+    ...(input.graph.providerRuns ? { providerRuns: input.graph.providerRuns } : {}),
+    ...(input.graph.unresolvedPhpMethodCalls ? { unresolvedPhpMethodCalls: input.graph.unresolvedPhpMethodCalls } : {}),
+  });
+  const snapshotId = computeMerkleCodeMapSnapshotId({
+    projectId: input.projectId,
+    rootIdentity: input.rootIdentity,
+    providerConfigFingerprint: input.providerConfigFingerprint,
+    ...(input.sourceManifestFingerprint ? { sourceManifestFingerprint: input.sourceManifestFingerprint } : {}),
+    indexedAt: input.graph.indexedAt,
+    graphDigest,
+    ...(providerRunFingerprint ? { providerRunFingerprint } : {}),
   });
   return {
     graphDigest,
